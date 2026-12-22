@@ -48,7 +48,7 @@ fn crowd_differs_and_motion_is_finite() {
         }
         let mesh = p.mesh(&p.animate(Motion::Walk, 0.3).unwrap());
         assert_eq!(mesh.positions.len(), mesh.uvs.len());
-        assert_eq!(mesh.indices.len(), 36_874 * 3);
+        assert!(mesh.indices.len() > 36_874 * 3);
     }
 }
 
@@ -91,5 +91,72 @@ fn cc0_head_sculpts_load_and_are_small() {
     for d in h.female.iter().chain(&h.male) {
         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         assert!(l < 0.02, "offset {l} m");
+    }
+}
+
+/// Adults are about 7 to 8 heads tall; the scan mean alone is about 8.4.
+#[test]
+fn heads_are_adult_sized() {
+    let base = &foreplay_people::basis::Basis::builtin().base;
+    let chin = [0.0, 1.52, 0.137];
+    let d2 = |p: &[f32; 3]| -> f32 { p.iter().zip(&chin).map(|(a, b)| (a - b).powi(2)).sum() };
+    let chin = (0..base.len())
+        .min_by(|&a, &b| d2(&base[a]).total_cmp(&d2(&base[b])))
+        .unwrap();
+    for r in [
+        PersonRecipe::woman(1, 1.68, 59.0),
+        PersonRecipe::man(1, 1.79, 77.0),
+    ] {
+        let skin = Person::new(&r).unwrap().rest_skin();
+        let top = skin.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        let low = skin.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+        let heads = (top - low) / (top - skin[chin][1]);
+        assert!((7.0..8.0).contains(&heads), "{heads} heads tall");
+    }
+}
+
+#[test]
+fn real_hands_and_feet_follow_every_body_and_pose() {
+    use foreplay_people::extremities::{self, LimbEnd};
+    let parts = extremities::builtin();
+    assert_eq!(parts.iter().filter(|e| e.end == LimbEnd::Hand).count(), 2);
+    assert_eq!(parts.iter().filter(|e| e.end == LimbEnd::Foot).count(), 2);
+    for r in [
+        PersonRecipe::woman(3, 1.5, 48.0),
+        PersonRecipe::man(5, 1.95, 120.0),
+    ] {
+        let mut p = Person::new(&r).unwrap();
+        for m in [Motion::Idle, Motion::Run] {
+            let skin = p.animate(m, 0.2).unwrap();
+            for e in parts {
+                // Every new vertex stays close to the glove or sock it replaces.
+                let hidden: Vec<[f32; 3]> = e
+                    .hidden
+                    .iter()
+                    .map(|&t| skin[p.triangles()[t as usize][0] as usize])
+                    .collect();
+                let (pos, nrm) = e.place(&skin);
+                for (q, n) in pos.iter().zip(&nrm).step_by(7) {
+                    let d = hidden
+                        .iter()
+                        .map(|h| (0..3).map(|k| (h[k] - q[k]).powi(2)).sum::<f32>())
+                        .fold(f32::MAX, f32::min)
+                        .sqrt();
+                    assert!(d < 0.03, "{:?} vertex {d} m from the body", e.end);
+                    let l: f32 = n.iter().map(|v| v * v).sum();
+                    assert!((l - 1.0).abs() < 1e-3);
+                }
+            }
+        }
+        // Feet show only without shoes; switched off, the scan mesh comes back.
+        let skin = p.rest_skin();
+        let shod = p.mesh(&skin).positions.len();
+        let mut o = p.outfit.clone();
+        o.barefoot = true;
+        p.set_outfit(o);
+        assert!(p.mesh(&skin).positions.len() > shod);
+        p.outfit.barefoot = false;
+        p.real_hands = false;
+        assert_eq!(p.mesh(&skin).indices.len(), 36_874 * 3);
     }
 }

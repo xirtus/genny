@@ -51,6 +51,8 @@ pub struct Outfit {
     pub sleeves: Sleeves,
     pub legs: Legs,
     pub hair: Hair,
+    /// No shoes: the feet show, with toes and nails.
+    pub barefoot: bool,
 }
 
 fn srgb(c: u32) -> [f32; 3] {
@@ -62,14 +64,15 @@ impl Outfit {
     /// A random everyday outfit (more long hair for female builds).
     pub fn random(seed: u64, sex: f32) -> Self {
         let mut r = Rng::new(seed ^ 0x00C1_07E5);
+        // Bright, neon-leaning colours; no browns.
         let tops = [
-            0xf2f0ea, 0x2b3a55, 0x8a1c2b, 0x3f6b4a, 0xd9b44a, 0x6b7f99, 0x1d1d1f, 0xc96f53,
-            0x5d4a7a, 0x9fc4d8,
+            0xff2d95, 0x00e5ff, 0xc6ff00, 0xff6b00, 0x7a2bff, 0xffe600, 0x00ff85, 0xff3b3b,
+            0x2f6bff, 0xf7f7ff,
         ];
-        let bottoms = [0x2c3e5c, 0x1f1f22, 0x6e6250, 0xb9ad94, 0x3b4a3a, 0x4a5a78];
-        let shoes = [0xf4f4f0, 0x202020, 0x5a3a24, 0x8c8c8c];
+        let bottoms = [0x1a1aff, 0x111118, 0x5b1fd6, 0x00a6a6, 0xf4f4fa, 0xe6007e];
+        let shoes = [0xf7f7ff, 0x111118, 0x39ff14, 0xff2d95];
         let hair = [
-            0x1a1410, 0x2e2018, 0x4a3020, 0x7a5532, 0xb08850, 0xd8c49a, 0x8c8c88,
+            0xff1fa2, 0x00d9ff, 0x9b30ff, 0x2bff5e, 0xffd000, 0x2a6cff, 0xff5a1f, 0x101018,
         ];
         let pick =
             |r: &mut Rng, xs: &[u32]| xs[(r.uniform() * xs.len() as f32) as usize % xs.len()];
@@ -97,6 +100,7 @@ impl Outfit {
                 (false, h) if h < 0.92 => Hair::Short,
                 _ => Hair::Long,
             },
+            barefoot: false,
         }
     }
 
@@ -162,7 +166,11 @@ impl Outfit {
                     || has("subtalar")
                     || has("transversetarsal")
                 {
-                    return Region::Shoes;
+                    return if self.barefoot {
+                        Region::Skin
+                    } else {
+                        Region::Shoes
+                    };
                 }
                 if has("lowleg") {
                     return match self.legs {

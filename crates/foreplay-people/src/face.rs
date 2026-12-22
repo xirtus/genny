@@ -207,7 +207,10 @@ impl FaceMuscles {
         }
     }
 
-    /// Weights of MHR's 72 expression shapes for these activations.
+    /// Upper-lid rest (MHR blink weight) for an unstaring neutral face.
+pub const LID_REST: f32 = 0.2;
+
+/// Weights of MHR's 72 expression shapes for these activations.
     pub fn mhr_weights(&self) -> [f32; MHR_EXPRESSIONS] {
         let mut w = [0.0f32; MHR_EXPRESSIONS];
         let c = |v: f32| v.clamp(0.0, 1.0);
@@ -222,6 +225,10 @@ impl FaceMuscles {
         pair(&mut w, 28, 29, self.orbicularis_oculi, 1.0);
         pair(&mut w, 12, 13, self.orbicularis_oculi, 0.3);
         pair(&mut w, 14, 15, self.blink, 1.0);
+        // Relaxed upper lids rest a little over the iris; the scan mean stares.
+        // Raising the lids (surprise) lifts them out of this rest.
+        w[14] += Self::LID_REST * (1.0 - c(self.levator_palpebrae[0]));
+        w[15] += Self::LID_REST * (1.0 - c(self.levator_palpebrae[1]));
         pair(&mut w, 60, 61, self.levator_labii_alaeque_nasi, 1.0);
         pair(&mut w, 70, 71, self.levator_labii, 1.0);
         // A full MHR smile shape reads as a grimace; 0.6 is the natural top.

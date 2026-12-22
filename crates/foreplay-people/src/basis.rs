@@ -307,6 +307,28 @@ impl Basis {
     }
 }
 
+/// Offset (metres) that gives the scan head its real size, for a point `p`
+/// of the mean mesh and a `sex` (0 female .. 1 male).
+///
+/// The scan mean is about 8.4 heads tall because its skull is low above the
+/// eyes; real adults are near 7.5. The head grows a little about the top of
+/// the neck and the skull rises above the brows. The shoulders stay.
+#[must_use]
+pub fn head_size_offset(p: [f32; 3], sex: f32) -> [f32; 3] {
+    let ease = |lo: f32, hi: f32| {
+        let t = ((p[1] - lo) / (hi - lo)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let m = sex.clamp(0.0, 1.0);
+    let grow = (0.055 * (1.0 - m) + 0.03 * m) * ease(1.43, 1.54);
+    let crown = (0.011 * (1.0 - m) + 0.006 * m) * ease(1.65, 1.728);
+    [
+        p[0] * grow,
+        (p[1] - 1.48) * grow + crown,
+        (p[2] - 0.02) * grow,
+    ]
+}
+
 impl SparseBlock {
     /// Adds `scale * sum(w_k * shape_k)` into `out`.
     pub fn add_into(&self, out: &mut [[f32; 3]], w: &[f32], scale: f32) {

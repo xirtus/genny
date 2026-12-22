@@ -55,11 +55,17 @@ lashes and brows in these pictures come from Foreplay's Persona layer, not this 
 
 Measured in a cloud container (one CPU core, release build):
 - Building a person takes about 120 ms (shape, skeleton fit, rig). Do it at load time.
-- Posing and skinning 18,439 vertices takes 0.13 ms; building the render mesh takes 0.25 ms.
+- Posing and skinning 18,439 vertices takes 0.13 ms; building the render mesh takes 1.3 ms (0.5 ms without the detailed hands).
 - The tissue solver on a scanned body: under 2 mm error in T-pose; in a deep squat, 41 mm of tissue
   motion at most and 5 mm on average, with no tearing (`docs/renders/persona_*.jpg`).
 
+Every person has hands with knuckles, tendons and nails, and `Outfit::barefoot` shows feet with real
+toes. Both are our own anatomy skins that ride on the body, so they fit every shape and pose. Heads are
+an adult's size (7.2 to 8 heads tall).
+
 Known gaps, in the order we plan to close them:
+
+0. Fingers do not bend yet: hands stay open in every pose.
 1. **Eyes**: the lod1 scan mesh has flat eye regions. A real eyeball, lids and lashes are next.
 2. **Hair and clothes**: painted on for now. Strand hair and real cloth come from the Persona layer.
 3. **Face muscles**: today they are a control layer that mixes learned expression shapes. Next is a

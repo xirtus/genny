@@ -157,7 +157,9 @@ pub fn mhr_joint_to_genny(name: &str) -> Option<(String, Segment)> {
         let (bone, seg) = match first {
             "upleg" => ("femur", Segment::Thigh(l)),
             "lowleg" => ("tibia", Segment::Shin(l)),
-            "foot" | "talocrural" | "subtalar" | "transversetarsal" | "ball" => ("talus", Segment::Foot(l)),
+            "foot" | "talocrural" | "subtalar" | "transversetarsal" => ("talus", Segment::Foot(l)),
+            // The toes bend on their own, so a heel can lift off a planted foot.
+            "ball" => ("toe_phalanx_proximal_3", Segment::Foot(l)),
             "clavicle" => ("clavicle", Segment::Clavicle(l)),
             "uparm" => ("humerus", Segment::UpperArm(l)),
             "lowarm" => ("radius", Segment::Forearm(l)),

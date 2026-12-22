@@ -4,6 +4,7 @@
 //! [`PersonRecipe`] -> [`Person`]: a realistic, rigged, posable human.
 
 use crate::basis::Basis;
+use crate::extremities::{self, LimbEnd};
 use crate::face::{FaceMuscles, MHR_EXPRESSIONS};
 use crate::motion::Motion;
 use crate::outfit::{Outfit, Region};
@@ -40,6 +41,9 @@ pub struct PersonRecipe {
     /// How far the face moves toward the artist-sculpted CC0 heads
     /// (Blender Studio Human Base Meshes): 0 = the scan average, 1 = full.
     pub sculpted_head: f32,
+    /// Head size against the body: 1 is a real adult's (about 7.6 heads
+    /// tall), 0 the small-headed scan mean, more is stylised.
+    pub head_size: f32,
 }
 
 impl Default for PersonRecipe {
@@ -55,6 +59,7 @@ impl Default for PersonRecipe {
             face_variety: 0.8,
             skin_tone: 0.35,
             sculpted_head: 1.0,
+            head_size: 1.0,
         }
     }
 }
@@ -116,6 +121,7 @@ impl PersonRecipe {
             face_variety: 0.85,
             skin_tone: r.uniform(),
             sculpted_head: 1.0,
+            head_size: 1.0,
         }
     }
 
@@ -230,6 +236,9 @@ pub struct Person {
     pub height_m: f32,
     /// Painted-on clothes and hair (change it, then call [`Person::set_outfit`]).
     pub outfit: Outfit,
+    /// Hands with knuckles, tendons and nails in [`Person::mesh`] (on by
+    /// default); off gives the scan's smooth gloves, for far-away crowds.
+    pub real_hands: bool,
     regions: Vec<Region>,
     /// Rest skin -> Genny space scale (head uses it for expressions).
     head_scale: f32,
@@ -243,11 +252,16 @@ struct SeamSplit {
     source: Vec<u32>,
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
+    /// One texture point per source vertex.
+    uv_of: Vec<[f32; 2]>,
 }
 
 fn seam_split(b: &Basis) -> SeamSplit {
     let mut map = std::collections::HashMap::new();
-    let mut s = SeamSplit::default();
+    let mut s = SeamSplit {
+        uv_of: vec![[0.0; 2]; b.base.len()],
+        ..SeamSplit::default()
+    };
     for (t, ut) in b.triangles.iter().zip(&b.uv_triangles) {
         for k in 0..3 {
             let key = (t[k], ut[k]);
@@ -260,6 +274,9 @@ fn seam_split(b: &Basis) -> SeamSplit {
             });
             s.indices.push(id);
         }
+    }
+    for (&v, &uv) in s.source.iter().zip(&s.uvs) {
+        s.uv_of[v as usize] = uv;
     }
     s
 }
@@ -335,6 +352,15 @@ impl Person {
                     recipe.sculpted_head,
                 );
             }
+            if recipe.head_size != 0.0 {
+                let means = basis.base.iter().chain(&basis.joint_rest);
+                for (p, m) in v.iter_mut().chain(j.iter_mut()).zip(means) {
+                    let d = crate::basis::head_size_offset(*m, recipe.sex);
+                    for a in 0..3 {
+                        p[a] += d[a] * recipe.head_size;
+                    }
+                }
+            }
             let (lo, hi) = y_range(&v);
             let s = recipe.height_m / (hi - lo).max(1e-3);
             for p in v.iter_mut().chain(j.iter_mut()) {
@@ -392,6 +418,7 @@ impl Person {
         Ok(Person {
             recipe: *recipe,
             outfit,
+            real_hands: true,
             regions,
             body_coefficients: body_c,
             head_coefficients: head_c,
@@ -400,7 +427,7 @@ impl Person {
             mass_kg: vol * recipe.density(),
             height_m: recipe.height_m,
             head_scale,
-            face: [0.0; MHR_EXPRESSIONS],
+            face: FaceMuscles::default().mhr_weights(),
             seam: seam_split(basis),
         })
     }
@@ -536,16 +563,50 @@ impl Person {
             let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
             *v = [v[0] / l, v[1] / l, v[2] / l];
         }
-        PersonMesh {
-            positions: self.seam.source.iter().map(|&s| skin[s as usize]).collect(),
-            normals: self.seam.source.iter().map(|&s| n[s as usize]).collect(),
+        let colors = self.vertex_colors();
+        let source = &self.seam.source;
+        let mut m = PersonMesh {
+            positions: source.iter().map(|&s| skin[s as usize]).collect(),
+            normals: source.iter().map(|&s| n[s as usize]).collect(),
             uvs: self.seam.uvs.clone(),
-            colors: {
-                let c = self.vertex_colors();
-                self.seam.source.iter().map(|&s| c[s as usize]).collect()
-            },
-            indices: self.seam.indices.clone(),
+            colors: source.iter().map(|&s| colors[s as usize]).collect(),
+            indices: Vec::new(),
+        };
+        let parts: Vec<_> = extremities::builtin()
+            .iter()
+            .filter(|e| match e.end {
+                LimbEnd::Hand => self.real_hands,
+                LimbEnd::Foot => self.outfit.barefoot,
+            })
+            .collect();
+        let mut hidden = vec![false; tris.len()];
+        for &t in parts.iter().flat_map(|e| &e.hidden) {
+            hidden[t as usize] = true;
         }
+        m.indices = self
+            .seam
+            .indices
+            .chunks_exact(3)
+            .zip(&hidden)
+            .filter(|(_, h)| !**h)
+            .flat_map(|(t, _)| t.iter().copied())
+            .collect();
+        for e in parts {
+            let first = m.positions.len() as u32;
+            let (p, n) = e.place(skin);
+            m.positions.extend(p);
+            m.normals.extend(n);
+            for ((&v, &nail), c) in e.nearest.iter().zip(&e.nail).zip(e.blend_colors(&colors)) {
+                m.uvs.push(self.seam.uv_of[v as usize]);
+                // Nail plates are a little lighter and pinker than the skin.
+                let tint = [1.12, 1.02, 1.06];
+                m.colors
+                    .push([0, 1, 2].map(|k| c[k] * (1.0 + (tint[k] - 1.0) * nail)));
+            }
+            m.indices
+                .extend(e.triangles.iter().flatten().map(|i| i + first));
+        }
+        m
     }
 
     /// Triangles of the welded skin (same vertex order as [`Person::skin`]).

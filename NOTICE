@@ -4,6 +4,8 @@ Copyright (c) Andreas Xirtus and the Genny contributors. Licensed under GPL-3.0-
 This repository includes data derived from the Momentum Human Rig (MHR) release
 (https://github.com/facebookresearch/MHR), Copyright (c) Meta Platforms, Inc. and affiliates,
 licensed under the Apache License 2.0 (crates/foreplay-people/data/LICENSE-MHR.txt).
+crates/foreplay-people/data/hands_feet.fphf is our own hand and foot anatomy grown on the MHR mean
+body, so the same notice applies to it.
 
 crates/foreplay-people/data/cc0_heads.bin is fitted from the realistic female and male base
 bodies of Blender Studio's "Human Base Meshes" bundle v1.4.1 (sculpted by Dan Ulrich), released
