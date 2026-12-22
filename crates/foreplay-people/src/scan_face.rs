@@ -21,8 +21,21 @@ pub static BUILTIN_SCAN_FACES: &[u8] = include_bytes!("../data/gnm_face.fpgf");
 pub const IDENTITY: usize = 170;
 /// Scanned expressions, see [`ScanExpression`].
 pub const SCAN_EXPRESSIONS: usize = 21;
+/// Stream of each person's own shade.
+const OWN: u64 = 0x78DD_E6E5_FD29_F054;
 /// Average faces in the data: two sexes by four regional groups.
 const GROUPS: usize = 4;
+
+/// The regional groups GNM's scans are labelled with. They are broad: each
+/// covers many peoples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum ScanGroup {
+    MiddleEastern,
+    Asian,
+    White,
+    Black,
+}
 
 /// Whole expressions averaged from scans of real people. Unlike a mix of
 /// single muscles, each one moves the brows, eyes, cheeks and mouth together.
@@ -177,17 +190,70 @@ impl ScanFaces {
         out
     }
 
+    /// A face for `sex` that is `strength` of the way from the average of all
+    /// groups to the average of `group`. Averages wash out what sets faces
+    /// apart, so 1 looks mild and 1.5 to 2 looks like a person of the group.
+    #[must_use]
+    pub fn leaning(&self, sex: f32, group: ScanGroup, strength: f32) -> Vec<f32> {
+        let mut one = [0.0; GROUPS];
+        one[group as usize] = 1.0;
+        let mut face = self.average(sex, [1.0; GROUPS]);
+        for (o, g) in face.iter_mut().zip(self.average(sex, one)) {
+            *o += strength * (g - *o);
+        }
+        face
+    }
+
+    /// Moves the face `c` away from where it is by `variety` times the
+    /// spread of real people. Same seed, same change.
+    pub fn vary(&self, c: &mut [f32], seed: u64, variety: f32) {
+        self.vary_with(c, &mut Rng::new(seed), variety);
+    }
+
+    fn vary_with(&self, c: &mut [f32], r: &mut Rng, variety: f32) {
+        for (o, s) in c.iter_mut().zip(&self.spread) {
+            *o += variety * s * r.normal().clamp(-2.5, 2.5);
+        }
+    }
+
+    /// The mix of groups (see [`ScanFaces::average`]) behind a seed's face.
+    #[must_use]
+    pub fn groups(seed: u64) -> [f32; GROUPS] {
+        Self::draw(seed).0
+    }
+
+    /// A seed's groups, and its random numbers from there on.
+    fn draw(seed: u64) -> ([f32; GROUPS], Rng) {
+        let mut r = Rng::new(seed ^ 0x6A09_E667_F3BC_C908);
+        // Cubed, so most people lean clearly toward one or two groups.
+        (std::array::from_fn(|_| r.uniform().powi(3) + 1e-3), r)
+    }
+
+    /// A skin tone (0 very fair .. 1 very deep) that goes with a seed's face.
+    ///
+    /// GNM has no skin colours, so the middle tone for each group is our own
+    /// choice, and people vary around it. Deep tones only come with a clear
+    /// share of the group they are common in; other mixes run fair to tan.
+    #[must_use]
+    pub fn skin_tone(seed: u64) -> f32 {
+        const OTHERS: [f32; 3] = [0.48, 0.30, 0.16];
+        const DEEP: f32 = 0.85;
+        let g = Self::groups(seed);
+        let rest = g[0] + g[1] + g[2];
+        let light: f32 = OTHERS.iter().zip(&g).map(|(t, w)| t * w / rest).sum();
+        // Rises early: a third of a person's mix already shows.
+        let deep = (g[3] / (rest + g[3])).powf(0.6);
+        let own = Rng::new(seed ^ OWN).normal().clamp(-2.0, 2.0);
+        (light + (DEEP - light) * deep + 0.06 * own).clamp(0.02, 0.95)
+    }
+
     /// A random face: an average for `sex` and a random mix of groups, plus
     /// `variety` times the spread of real people. Same seed, same face.
     #[must_use]
     pub fn random(&self, seed: u64, sex: f32, variety: f32) -> Vec<f32> {
-        let mut r = Rng::new(seed ^ 0x6A09_E667_F3BC_C908);
-        // Cubed, so most people lean clearly toward one or two groups.
-        let groups = std::array::from_fn(|_| r.uniform().powi(3) + 1e-3);
+        let (groups, mut r) = Self::draw(seed);
         let mut c = self.average(sex, groups);
-        for (o, s) in c.iter_mut().zip(&self.spread) {
-            *o += variety * s * r.normal().clamp(-2.5, 2.5);
-        }
+        self.vary_with(&mut c, &mut r, variety);
         c
     }
 

@@ -4,12 +4,13 @@ Faces learned from real head scans, from Google's [GNM](https://github.com/googl
 the people mesh. The data ships in the crate (about 7 MB); see [its notes](../../crates/foreplay-people/data/README.md).
 
 ```rust
-let p = Person::new(&PersonRecipe { scan_face: 1.0, ..PersonRecipe::random(seed) })?; // a face by seed
+let p = Person::new(&PersonRecipe::random_scanned(seed))?;   // a face by seed, with a skin tone that suits it
+let m = scan_person("Mina").unwrap().person()?;             // one of the eight named people (SCAN_CAST)
 let q = Person::with_scan_face(&recipe, &numbers)?;                                   // your own 170 numbers
 hero.set_scan_expression(ScanExpression::Smile, 0.9);                                 // 21 scanned expressions
 ```
 
-![Four generated people without and with scanned faces](scan-faces.jpg)
+![The eight named people](scan-faces.jpg)
 ![A muscle-mix smile and the scanned smile](scan-smile.jpg)
 ![The average woman's and man's face at four body mass indexes](scan-weight.jpg)
 
@@ -17,4 +18,4 @@ The pictures use Persona's skin, eyes and hair from the Foreplay engine, which a
 
 `scan_face` defaults to 0, which keeps every existing person as they were. Scanned faces get fuller or leaner with
 body mass. Google's labels cover two sexes and four broad groups, and the scans do not cover the whole world
-evenly. There are no age labels.
+evenly. There are no age labels and no skin colours: the usual tone for each group is our own choice.
