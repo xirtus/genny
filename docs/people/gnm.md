@@ -7,6 +7,7 @@ the people mesh. The data ships in the crate (about 7 MB); see [its notes](../..
 let p = Person::new(&PersonRecipe::random_scanned(seed))?;   // a face by seed, with a skin tone that suits it
 let m = scan_person("Mina").unwrap().person()?;             // one of the eight named people (SCAN_CAST)
 let q = Person::with_scan_face(&recipe, &numbers)?;                                   // your own 170 numbers
+ScanFaces::builtin().shape(&mut numbers, &[(ScanFeature::JawWidth, -2.0)]);          // 16 sliders, in standard deviations
 hero.set_scan_expression(ScanExpression::Smile, 0.9);                                 // 21 scanned expressions
 ```
 
