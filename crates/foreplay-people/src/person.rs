@@ -37,11 +37,25 @@ pub struct PersonRecipe {
     pub face_variety: f32,
     /// Skin tone, 0 = very fair .. 1 = very deep.
     pub skin_tone: f32,
+    /// How far the face moves toward the artist-sculpted CC0 heads
+    /// (Blender Studio Human Base Meshes): 0 = the scan average, 1 = full.
+    pub sculpted_head: f32,
 }
 
 impl Default for PersonRecipe {
     fn default() -> Self {
-        Self { seed: 1, sex: 0.5, height_m: 1.70, mass_kg: None, body_fat: 0.25, muscle: 1.0, variety: 0.6, face_variety: 0.8, skin_tone: 0.35 }
+        Self {
+            seed: 1,
+            sex: 0.5,
+            height_m: 1.70,
+            mass_kg: None,
+            body_fat: 0.25,
+            muscle: 1.0,
+            variety: 0.6,
+            face_variety: 0.8,
+            skin_tone: 0.35,
+            sculpted_head: 1.0,
+        }
     }
 }
 
@@ -78,11 +92,19 @@ impl PersonRecipe {
     pub fn random(seed: u64) -> Self {
         let mut r = Rng::new(seed);
         let male = r.uniform() < 0.5;
-        let sex = if male { 0.9 + 0.1 * r.uniform() } else { 0.1 * r.uniform() };
+        let sex = if male {
+            0.9 + 0.1 * r.uniform()
+        } else {
+            0.1 * r.uniform()
+        };
         let (h_mean, h_sd) = if male { (1.76, 0.07) } else { (1.63, 0.065) };
         let height_m = (h_mean + h_sd * r.normal().clamp(-2.5, 2.5)).clamp(1.45, 2.05);
         let bmi = (23.5 + 3.2 * r.normal().clamp(-1.4, 2.8)).clamp(18.5, 34.0);
-        let body_fat = if male { 0.10 + (bmi - 18.5) * 0.012 } else { 0.20 + (bmi - 18.5) * 0.013 };
+        let body_fat = if male {
+            0.10 + (bmi - 18.5) * 0.012
+        } else {
+            0.20 + (bmi - 18.5) * 0.013
+        };
         Self {
             seed,
             sex,
@@ -93,17 +115,32 @@ impl PersonRecipe {
             variety: 0.6,
             face_variety: 0.85,
             skin_tone: r.uniform(),
+            sculpted_head: 1.0,
         }
     }
 
     /// An everyday woman of this height and mass.
     pub fn woman(seed: u64, height_m: f32, mass_kg: f32) -> Self {
-        Self { seed, sex: 0.0, height_m, mass_kg: Some(mass_kg), body_fat: 0.28, ..Default::default() }
+        Self {
+            seed,
+            sex: 0.0,
+            height_m,
+            mass_kg: Some(mass_kg),
+            body_fat: 0.28,
+            ..Default::default()
+        }
     }
 
     /// An everyday man of this height and mass.
     pub fn man(seed: u64, height_m: f32, mass_kg: f32) -> Self {
-        Self { seed, sex: 1.0, height_m, mass_kg: Some(mass_kg), body_fat: 0.18, ..Default::default() }
+        Self {
+            seed,
+            sex: 1.0,
+            height_m,
+            mass_kg: Some(mass_kg),
+            body_fat: 0.18,
+            ..Default::default()
+        }
     }
 
     /// Whole-body density, kg/m^3 (Siri two-compartment: fat 0.90, lean 1.10).
@@ -217,7 +254,8 @@ fn seam_split(b: &Basis) -> SeamSplit {
             let next = s.source.len() as u32;
             let id = *map.entry(key).or_insert_with(|| {
                 s.source.push(t[k]);
-                s.uvs.push(b.uvs.get(ut[k] as usize).copied().unwrap_or([0.0, 0.0]));
+                s.uvs
+                    .push(b.uvs.get(ut[k] as usize).copied().unwrap_or([0.0, 0.0]));
                 next
             });
             s.indices.push(id);
@@ -227,7 +265,9 @@ fn seam_split(b: &Basis) -> SeamSplit {
 }
 
 fn y_range(v: &[[f32; 3]]) -> (f32, f32) {
-    v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])))
+    v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+        (lo.min(p[1]), hi.max(p[1]))
+    })
 }
 
 /// Enclosed volume, m^3.
@@ -236,7 +276,11 @@ pub fn mesh_volume(v: &[[f32; 3]], tris: &[[u32; 3]]) -> f32 {
         .iter()
         .map(|t| {
             let (a, b, c) = (v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
-            let cr = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+            let cr = [
+                b[1] * c[2] - b[2] * c[1],
+                b[2] * c[0] - b[0] * c[2],
+                b[0] * c[1] - b[1] * c[0],
+            ];
             (a[0] * cr[0] + a[1] * cr[1] + a[2] * cr[2]) as f64
         })
         .sum();
@@ -251,15 +295,46 @@ impl Person {
 
     /// A crowd of `n` different people.
     pub fn crowd(n: usize, seed: u64) -> Result<Vec<Self>, PersonError> {
-        (0..n).map(|i| Self::random(seed.wrapping_mul(1_000_003).wrapping_add(i as u64))).collect()
+        (0..n)
+            .map(|i| Self::random(seed.wrapping_mul(1_000_003).wrapping_add(i as u64)))
+            .collect()
     }
 
     /// Build a person from a recipe (about 10-30 ms).
     pub fn new(recipe: &PersonRecipe) -> Result<Self, PersonError> {
+        let (body_c, _) = recipe.coefficients();
+        Self::build(recipe, body_c, recipe.mass_kg)
+    }
+
+    /// A person with explicit body shape coefficients (for example from a
+    /// tape-measure fit); the head still comes from the recipe. The
+    /// recipe's `mass_kg` is not re-matched.
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn from_body_coefficients(
+        recipe: &PersonRecipe,
+        body: [f32; BODY_COMPONENTS],
+    ) -> Result<Self, PersonError> {
+        Self::build(recipe, body, None)
+    }
+
+    fn build(
+        recipe: &PersonRecipe,
+        mut body_c: [f32; BODY_COMPONENTS],
+        match_mass: Option<f32>,
+    ) -> Result<Self, PersonError> {
         let basis = Basis::builtin();
-        let (mut body_c, head_c) = recipe.coefficients();
+        let (_, head_c) = recipe.coefficients();
         let shape = |c: &[f32]| -> (Vec<[f32; 3]>, Vec<[f32; 3]>, f32) {
             let (mut v, mut j) = basis.evaluate(c, &head_c);
+            if recipe.sculpted_head != 0.0 {
+                crate::basis::HeadSculpts::builtin().add_into(
+                    &mut v,
+                    recipe.sex,
+                    recipe.sculpted_head,
+                );
+            }
             let (lo, hi) = y_range(&v);
             let s = recipe.height_m / (hi - lo).max(1e-3);
             for p in v.iter_mut().chain(j.iter_mut()) {
@@ -272,13 +347,17 @@ impl Person {
             (v, j, vol)
         };
         // Component 0 is overall mass: bisect it to the requested mass.
-        if let Some(m) = recipe.mass_kg {
+        if let Some(m) = match_mass {
             let want = m / recipe.density();
             let (mut lo, mut hi) = (-3.0f32, 3.5f32);
             for _ in 0..22 {
                 let mid = 0.5 * (lo + hi);
                 body_c[0] = mid;
-                if shape(&body_c).2 < want { lo = mid } else { hi = mid }
+                if shape(&body_c).2 < want {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
             }
             body_c[0] = 0.5 * (lo + hi);
         }
@@ -290,7 +369,11 @@ impl Person {
                 .joints
                 .iter()
                 .zip(&joints)
-                .map(|(bj, &rest)| RigJoint { name: bj.name.clone(), parent: bj.parent, rest })
+                .map(|(bj, &rest)| RigJoint {
+                    name: bj.name.clone(),
+                    parent: bj.parent,
+                    rest,
+                })
                 .collect(),
             skin_joints: basis.skin_joints.iter().map(|j| j.map(u16::from)).collect(),
             skin_weights: basis.skin_weights.clone(),
@@ -348,6 +431,33 @@ impl Person {
             .collect()
     }
 
+    /// Moves the rest skin (Genny T-pose space, welded vertex order) by
+    /// `offsets`; for sculpting tools such as Persona's face sculpt. The
+    /// painted outfit regions are recomputed.
+    ///
+    /// # Panics
+    /// If `offsets` is not one per skin vertex.
+    pub fn add_rest_offsets(&mut self, offsets: &[[f32; 3]]) {
+        assert_eq!(
+            offsets.len(),
+            self.body.rest_positions.len(),
+            "one offset per skin vertex"
+        );
+        for (p, d) in self.body.rest_positions.iter_mut().zip(offsets) {
+            for a in 0..3 {
+                p[a] += d[a];
+            }
+        }
+        self.regions = self.outfit.regions(&self.body.rest_positions);
+    }
+
+    /// Rest skin height in Genny space (its units per metre of `height_m`
+    /// are `rest_height() / height_m`).
+    pub fn rest_height(&self) -> f32 {
+        let (lo, hi) = y_range(&self.body.rest_positions);
+        hi - lo
+    }
+
     /// Set the face from muscle activations.
     pub fn set_face(&mut self, m: &FaceMuscles) {
         self.face = m.mhr_weights();
@@ -357,7 +467,9 @@ impl Person {
     pub fn rest_skin(&self) -> Vec<[f32; 3]> {
         let mut v = self.body.rest_positions.clone();
         if self.face.iter().any(|&w| w != 0.0) {
-            Basis::builtin().expressions.add_into(&mut v, &self.face, self.head_scale);
+            Basis::builtin()
+                .expressions
+                .add_into(&mut v, &self.face, self.head_scale);
         }
         v
     }
@@ -402,10 +514,18 @@ impl Person {
         let tris = &Basis::builtin().triangles;
         let mut n = vec![[0.0f32; 3]; skin.len()];
         for t in tris {
-            let (a, b, c) = (skin[t[0] as usize], skin[t[1] as usize], skin[t[2] as usize]);
+            let (a, b, c) = (
+                skin[t[0] as usize],
+                skin[t[1] as usize],
+                skin[t[2] as usize],
+            );
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let f = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let f = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
             for &i in t {
                 for k in 0..3 {
                     n[i as usize][k] += f[k];
@@ -440,7 +560,15 @@ impl Person {
         let fair = [0.80, 0.58, 0.48];
         let deep = [0.18, 0.10, 0.065];
         let mid = [0.55, 0.36, 0.25];
-        let (a, b, s) = if t < 0.5 { (fair, mid, t * 2.0) } else { (mid, deep, (t - 0.5) * 2.0) };
-        [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s]
+        let (a, b, s) = if t < 0.5 {
+            (fair, mid, t * 2.0)
+        } else {
+            (mid, deep, (t - 0.5) * 2.0)
+        };
+        [
+            a[0] + (b[0] - a[0]) * s,
+            a[1] + (b[1] - a[1]) * s,
+            a[2] + (b[2] - a[2]) * s,
+        ]
     }
 }

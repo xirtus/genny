@@ -62,11 +62,17 @@ impl Outfit {
     /// A random everyday outfit (more long hair for female builds).
     pub fn random(seed: u64, sex: f32) -> Self {
         let mut r = Rng::new(seed ^ 0x00C1_07E5);
-        let tops = [0xf2f0ea, 0x2b3a55, 0x8a1c2b, 0x3f6b4a, 0xd9b44a, 0x6b7f99, 0x1d1d1f, 0xc96f53, 0x5d4a7a, 0x9fc4d8];
+        let tops = [
+            0xf2f0ea, 0x2b3a55, 0x8a1c2b, 0x3f6b4a, 0xd9b44a, 0x6b7f99, 0x1d1d1f, 0xc96f53,
+            0x5d4a7a, 0x9fc4d8,
+        ];
         let bottoms = [0x2c3e5c, 0x1f1f22, 0x6e6250, 0xb9ad94, 0x3b4a3a, 0x4a5a78];
         let shoes = [0xf4f4f0, 0x202020, 0x5a3a24, 0x8c8c8c];
-        let hair = [0x1a1410, 0x2e2018, 0x4a3020, 0x7a5532, 0xb08850, 0xd8c49a, 0x8c8c88];
-        let pick = |r: &mut Rng, xs: &[u32]| xs[(r.uniform() * xs.len() as f32) as usize % xs.len()];
+        let hair = [
+            0x1a1410, 0x2e2018, 0x4a3020, 0x7a5532, 0xb08850, 0xd8c49a, 0x8c8c88,
+        ];
+        let pick =
+            |r: &mut Rng, xs: &[u32]| xs[(r.uniform() * xs.len() as f32) as usize % xs.len()];
         let female = sex < 0.5;
         let hl = r.uniform();
         Outfit {
@@ -74,8 +80,16 @@ impl Outfit {
             bottom: srgb(pick(&mut r, &bottoms)),
             shoes: srgb(pick(&mut r, &shoes)),
             hair_color: srgb(pick(&mut r, &hair)),
-            sleeves: if r.uniform() < 0.6 { Sleeves::Short } else { Sleeves::Long },
-            legs: if r.uniform() < 0.35 { Legs::Shorts } else { Legs::Long },
+            sleeves: if r.uniform() < 0.6 {
+                Sleeves::Short
+            } else {
+                Sleeves::Long
+            },
+            legs: if r.uniform() < 0.35 {
+                Legs::Shorts
+            } else {
+                Legs::Long
+            },
             hair: match (female, hl) {
                 (true, h) if h < 0.75 => Hair::Long,
                 (true, _) => Hair::Short,
@@ -97,11 +111,15 @@ impl Outfit {
         };
         let top_y = rest.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
         // Head centre: mean of head-bone vertices.
-        let head: Vec<usize> = (0..rest.len()).filter(|&v| dominant(v).starts_with("c_head")).collect();
+        let head: Vec<usize> = (0..rest.len())
+            .filter(|&v| dominant(v).starts_with("c_head"))
+            .collect();
         let hc = if head.is_empty() {
             [0.0, top_y - 0.1, 0.0]
         } else {
-            let s = head.iter().fold([0.0f32; 3], |a, &v| [a[0] + rest[v][0], a[1] + rest[v][1], a[2] + rest[v][2]]);
+            let s = head.iter().fold([0.0f32; 3], |a, &v| {
+                [a[0] + rest[v][0], a[1] + rest[v][1], a[2] + rest[v][2]]
+            });
             let n = head.len() as f32;
             [s[0] / n, s[1] / n, s[2] / n]
         };
@@ -117,16 +135,33 @@ impl Outfit {
                     let side = (p[0] - hc[0]).abs() / head_h.max(1e-3);
                     let hair = match self.hair {
                         Hair::Shaved => up > 0.55 && back > -0.2,
-                        Hair::Short => up > 0.35 + 0.2 * (-back).clamp(0.0, 1.0) || (back > 0.25 && up > -0.2) || (side > 0.62 && up > 0.15),
-                        Hair::Long => up > 0.3 + 0.2 * (-back).clamp(0.0, 1.0) || back > 0.1 || (side > 0.6 && up > -0.3),
+                        Hair::Short => {
+                            up > 0.35 + 0.2 * (-back).clamp(0.0, 1.0)
+                                || (back > 0.25 && up > -0.2)
+                                || (side > 0.62 && up > 0.15)
+                        }
+                        Hair::Long => {
+                            up > 0.3 + 0.2 * (-back).clamp(0.0, 1.0)
+                                || back > 0.1
+                                || (side > 0.6 && up > -0.3)
+                        }
                     };
                     return if hair { Region::Hair } else { Region::Skin };
                 }
                 if has("c_neck") {
                     let long_back = self.hair == Hair::Long && p[2] < hc[2] - 0.02;
-                    return if long_back { Region::Hair } else { Region::Skin };
+                    return if long_back {
+                        Region::Hair
+                    } else {
+                        Region::Skin
+                    };
                 }
-                if has("foot") || has("ball") || has("talocrural") || has("subtalar") || has("transversetarsal") {
+                if has("foot")
+                    || has("ball")
+                    || has("talocrural")
+                    || has("subtalar")
+                    || has("transversetarsal")
+                {
                     return Region::Shoes;
                 }
                 if has("lowleg") {
@@ -144,7 +179,13 @@ impl Outfit {
                         Sleeves::Short => Region::Skin,
                     };
                 }
-                if has("wrist") || has("thumb") || has("index") || has("middle") || has("ring") || has("pinky") {
+                if has("wrist")
+                    || has("thumb")
+                    || has("index")
+                    || has("middle")
+                    || has("ring")
+                    || has("pinky")
+                {
                     return Region::Skin;
                 }
                 Region::Top

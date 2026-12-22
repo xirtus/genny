@@ -106,21 +106,72 @@ impl Expression {
         match self {
             Expression::Neutral => n,
             // AU6 + AU12, lips closed.
-            Expression::Smile => FaceMuscles { zygomaticus_major: b(0.7), orbicularis_oculi: b(0.35), ..n },
-            Expression::BigSmile => FaceMuscles { zygomaticus_major: b(1.0), orbicularis_oculi: b(0.6), levator_labii: b(0.25), jaw_open: 0.15, ..n },
+            Expression::Smile => FaceMuscles {
+                zygomaticus_major: b(0.7),
+                orbicularis_oculi: b(0.35),
+                ..n
+            },
+            Expression::BigSmile => FaceMuscles {
+                zygomaticus_major: b(1.0),
+                orbicularis_oculi: b(0.6),
+                levator_labii: b(0.25),
+                jaw_open: 0.15,
+                ..n
+            },
             // AU1 + AU4 + AU15.
-            Expression::Sad => FaceMuscles { frontalis_inner: b(0.8), corrugator: b(0.4), depressor_anguli_oris: b(0.8), mentalis: 0.3, ..n },
+            Expression::Sad => FaceMuscles {
+                frontalis_inner: b(0.8),
+                corrugator: b(0.4),
+                depressor_anguli_oris: b(0.8),
+                mentalis: 0.3,
+                ..n
+            },
             // AU4 + AU5 + AU7 + AU23-ish press.
-            Expression::Angry => FaceMuscles { corrugator: b(1.0), levator_palpebrae: b(0.4), orbicularis_oculi: b(0.3), mentalis: 0.4, levator_labii: b(0.2), ..n },
+            Expression::Angry => FaceMuscles {
+                corrugator: b(1.0),
+                levator_palpebrae: b(0.4),
+                orbicularis_oculi: b(0.3),
+                mentalis: 0.4,
+                levator_labii: b(0.2),
+                ..n
+            },
             // AU1 + AU2 + AU5 + AU26.
-            Expression::Surprised => FaceMuscles { frontalis_inner: b(1.0), frontalis_outer: b(1.0), levator_palpebrae: b(0.8), jaw_open: 0.45, ..n },
+            Expression::Surprised => FaceMuscles {
+                frontalis_inner: b(1.0),
+                frontalis_outer: b(1.0),
+                levator_palpebrae: b(0.8),
+                jaw_open: 0.45,
+                ..n
+            },
             // AU9 + AU10 + AU15.
-            Expression::Disgusted => FaceMuscles { levator_labii_alaeque_nasi: b(1.0), levator_labii: b(0.7), corrugator: b(0.4), depressor_anguli_oris: b(0.4), ..n },
+            Expression::Disgusted => FaceMuscles {
+                levator_labii_alaeque_nasi: b(1.0),
+                levator_labii: b(0.7),
+                corrugator: b(0.4),
+                depressor_anguli_oris: b(0.4),
+                ..n
+            },
             // AU1 + AU2 + AU4 + AU5 + AU20 + AU26.
-            Expression::Afraid => FaceMuscles { frontalis_inner: b(0.9), frontalis_outer: b(0.5), corrugator: b(0.4), levator_palpebrae: b(0.9), risorius: b(0.7), jaw_open: 0.25, ..n },
+            Expression::Afraid => FaceMuscles {
+                frontalis_inner: b(0.9),
+                frontalis_outer: b(0.5),
+                corrugator: b(0.4),
+                levator_palpebrae: b(0.9),
+                risorius: b(0.7),
+                jaw_open: 0.25,
+                ..n
+            },
             Expression::Blink => FaceMuscles { blink: b(1.0), ..n },
-            Expression::TalkAh => FaceMuscles { jaw_open: 0.55, depressor_labii: b(0.3), ..n },
-            Expression::TalkOo => FaceMuscles { orbicularis_oris: b(0.9), jaw_open: 0.2, ..n },
+            Expression::TalkAh => FaceMuscles {
+                jaw_open: 0.55,
+                depressor_labii: b(0.3),
+                ..n
+            },
+            Expression::TalkOo => FaceMuscles {
+                orbicularis_oris: b(0.9),
+                jaw_open: 0.2,
+                ..n
+            },
         }
     }
 }
@@ -140,7 +191,10 @@ impl FaceMuscles {
             levator_palpebrae: l2(self.levator_palpebrae, other.levator_palpebrae),
             orbicularis_oculi: l2(self.orbicularis_oculi, other.orbicularis_oculi),
             blink: l2(self.blink, other.blink),
-            levator_labii_alaeque_nasi: l2(self.levator_labii_alaeque_nasi, other.levator_labii_alaeque_nasi),
+            levator_labii_alaeque_nasi: l2(
+                self.levator_labii_alaeque_nasi,
+                other.levator_labii_alaeque_nasi,
+            ),
             levator_labii: l2(self.levator_labii, other.levator_labii),
             zygomaticus_major: l2(self.zygomaticus_major, other.zygomaticus_major),
             buccinator: l2(self.buccinator, other.buccinator),

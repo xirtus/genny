@@ -62,7 +62,16 @@ struct Rd<'a> {
 
 impl<'a> Rd<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], BasisError> {
-        let s = self.b.get(self.o..self.o.checked_add(n).ok_or_else(|| BasisError("size overflow".into()))?).ok_or_else(|| BasisError("truncated".into()))?;
+        let s = self
+            .b
+            .get(
+                self.o
+                    ..self
+                        .o
+                        .checked_add(n)
+                        .ok_or_else(|| BasisError("size overflow".into()))?,
+            )
+            .ok_or_else(|| BasisError("truncated".into()))?;
         self.o += n;
         Ok(s)
     }
@@ -70,16 +79,32 @@ impl<'a> Rd<'a> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn f32s(&mut self, n: usize) -> Result<Vec<f32>, BasisError> {
-        Ok(self.take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(self
+            .take(n * 4)?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
     }
     fn i16s(&mut self, n: usize) -> Result<Vec<i16>, BasisError> {
-        Ok(self.take(n * 2)?.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
+        Ok(self
+            .take(n * 2)?
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect())
     }
     fn u16s(&mut self, n: usize) -> Result<Vec<u16>, BasisError> {
-        Ok(self.take(n * 2)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        Ok(self
+            .take(n * 2)?
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect())
     }
     fn u32s(&mut self, n: usize) -> Result<Vec<u32>, BasisError> {
-        Ok(self.take(n * 4)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(self
+            .take(n * 4)?
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
     }
     /// `k` quantized shapes of `n` vertices.
     fn shapes(&mut self, k: usize, n: usize) -> Result<Vec<Vec<[f32; 3]>>, BasisError> {
@@ -89,7 +114,13 @@ impl<'a> Rd<'a> {
             .map(|c| {
                 q[c * n * 3..(c + 1) * n * 3]
                     .chunks_exact(3)
-                    .map(|v| [v[0] as f32 * scale[c], v[1] as f32 * scale[c], v[2] as f32 * scale[c]])
+                    .map(|v| {
+                        [
+                            v[0] as f32 * scale[c],
+                            v[1] as f32 * scale[c],
+                            v[2] as f32 * scale[c],
+                        ]
+                    })
                     .collect()
             })
             .collect())
@@ -101,7 +132,10 @@ fn vec3s(f: Vec<f32>) -> Vec<[f32; 3]> {
 }
 
 fn tris(u: Vec<u16>, max: usize) -> Result<Vec<[u32; 3]>, BasisError> {
-    let t: Vec<[u32; 3]> = u.chunks_exact(3).map(|c| [c[0] as u32, c[1] as u32, c[2] as u32]).collect();
+    let t: Vec<[u32; 3]> = u
+        .chunks_exact(3)
+        .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32])
+        .collect();
     if t.iter().flatten().any(|&i| i as usize >= max) {
         return Err(BasisError("triangle index out of range".into()));
     }
@@ -121,23 +155,48 @@ impl Basis {
         if r.take(8)? != b"FPPL0001" {
             return Err(BasisError("not an FPPL0001 file".into()));
         }
-        let (nv, nt, nuv, nj, kb, nblocks) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
-        if nv == 0 || nv > 65_535 || nt == 0 || nt > 1 << 20 || nuv > 65_535 || nj == 0 || nj > 255 || kb > 64 || nblocks > 8 {
+        let (nv, nt, nuv, nj, kb, nblocks) = (
+            r.u32()? as usize,
+            r.u32()? as usize,
+            r.u32()? as usize,
+            r.u32()? as usize,
+            r.u32()? as usize,
+            r.u32()? as usize,
+        );
+        if nv == 0
+            || nv > 65_535
+            || nt == 0
+            || nt > 1 << 20
+            || nuv > 65_535
+            || nj == 0
+            || nj > 255
+            || kb > 64
+            || nblocks > 8
+        {
             return Err(BasisError("header out of range".into()));
         }
         let base = vec3s(r.f32s(nv * 3)?);
         let body = r.shapes(kb, nv)?;
         let joint_rest = vec3s(r.f32s(nj * 3)?);
-        let joint_delta = (0..kb).map(|_| r.f32s(nj * 3).map(vec3s)).collect::<Result<Vec<_>, _>>()?;
+        let joint_delta = (0..kb)
+            .map(|_| r.f32s(nj * 3).map(vec3s))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut joints = Vec::with_capacity(nj);
         for _ in 0..nj {
             let parent = r.u32()? as i32;
             let raw = r.take(24)?;
             let end = raw.iter().position(|&c| c == 0).unwrap_or(24);
-            joints.push(BasisJoint { name: String::from_utf8_lossy(&raw[..end]).into_owned(), parent });
+            joints.push(BasisJoint {
+                name: String::from_utf8_lossy(&raw[..end]).into_owned(),
+                parent,
+            });
         }
         let triangles = tris(r.u16s(nt * 3)?, nv)?;
-        let uvs: Vec<[f32; 2]> = r.f32s(nuv * 2)?.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        let uvs: Vec<[f32; 2]> = r
+            .f32s(nuv * 2)?
+            .chunks_exact(2)
+            .map(|c| [c[0], c[1]])
+            .collect();
         let uv_triangles = tris(r.u16s(nt * 3)?, nuv.max(1))?;
         let sj = r.take(nv * 8)?;
         let sw = r.take(nv * 8)?;
@@ -181,11 +240,42 @@ impl Basis {
         // Arm/hand weight per vertex; tape triangles keep the torso and legs.
         let arm: Vec<bool> = joints
             .iter()
-            .map(|j| ["uparm", "lowarm", "wrist", "pinky", "ring", "middle", "index", "thumb"].iter().any(|s| j.name.contains(s)))
+            .map(|j| {
+                [
+                    "uparm", "lowarm", "wrist", "pinky", "ring", "middle", "index", "thumb",
+                ]
+                .iter()
+                .any(|s| j.name.contains(s))
+            })
             .collect();
-        let armw: Vec<f32> = (0..nv).map(|v| (0..8).filter(|&k| arm[skin_joints[v][k] as usize]).map(|k| skin_weights[v][k]).sum()).collect();
-        let tape_triangles = triangles.iter().copied().filter(|t| t.iter().all(|&i| armw[i as usize] < 0.2)).collect();
-        Ok(Basis { base, body, joint_rest, joint_delta, joints, triangles, uvs, uv_triangles, skin_joints, skin_weights, head, expressions, tape_triangles })
+        let armw: Vec<f32> = (0..nv)
+            .map(|v| {
+                (0..8)
+                    .filter(|&k| arm[skin_joints[v][k] as usize])
+                    .map(|k| skin_weights[v][k])
+                    .sum()
+            })
+            .collect();
+        let tape_triangles = triangles
+            .iter()
+            .copied()
+            .filter(|t| t.iter().all(|&i| armw[i as usize] < 0.2))
+            .collect();
+        Ok(Basis {
+            base,
+            body,
+            joint_rest,
+            joint_delta,
+            joints,
+            triangles,
+            uvs,
+            uv_triangles,
+            skin_joints,
+            skin_weights,
+            head,
+            expressions,
+            tape_triangles,
+        })
     }
 
     /// Vertex count.
@@ -230,6 +320,81 @@ impl SparseBlock {
                 o[0] += d[0] * s;
                 o[1] += d[1] * s;
                 o[2] += d[2] * s;
+            }
+        }
+    }
+}
+
+/// Artist-sculpted head shapes on the people mesh: Blender Studio's CC0
+/// "Human Base Meshes" realistic female and male heads (by Dan Ulrich),
+/// wrapped onto the MHR topology by `scripts/people/fit_cc0_heads.py`.
+/// Offsets are metres in basis space; head size and placement stay MHR's.
+#[derive(Debug, Clone)]
+pub struct HeadSculpts {
+    pub index: Vec<u32>,
+    pub female: Vec<[f32; 3]>,
+    pub male: Vec<[f32; 3]>,
+}
+
+/// The built-in head sculpts.
+pub static BUILTIN_HEADS: &[u8] = include_bytes!("../data/cc0_heads.bin");
+
+impl HeadSculpts {
+    /// Reads the `FPHD0001` format.
+    ///
+    /// # Errors
+    /// On a bad header or short data.
+    pub fn from_bytes(b: &[u8]) -> Result<Self, BasisError> {
+        if b.len() < 12 || &b[..8] != b"FPHD0001" {
+            return Err(BasisError("not an FPHD0001 head sculpt file".into()));
+        }
+        let n = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
+        if b.len() != 12 + n * 4 + 2 * n * 12 {
+            return Err(BasisError("head sculpt file has the wrong size".into()));
+        }
+        let f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let index = (0..n)
+            .map(|i| {
+                u32::from_le_bytes([b[12 + i * 4], b[13 + i * 4], b[14 + i * 4], b[15 + i * 4]])
+            })
+            .collect();
+        let vecs = |start: usize| -> Vec<[f32; 3]> {
+            (0..n)
+                .map(|i| {
+                    [
+                        f(start + i * 12),
+                        f(start + i * 12 + 4),
+                        f(start + i * 12 + 8),
+                    ]
+                })
+                .collect()
+        };
+        let female = vecs(12 + n * 4);
+        let male = vecs(12 + n * 4 + n * 12);
+        Ok(Self {
+            index,
+            female,
+            male,
+        })
+    }
+
+    /// The built-in sculpts (parsed once).
+    ///
+    /// # Panics
+    /// Never for the shipped data (checked by tests).
+    pub fn builtin() -> &'static HeadSculpts {
+        static H: OnceLock<HeadSculpts> = OnceLock::new();
+        H.get_or_init(|| HeadSculpts::from_bytes(BUILTIN_HEADS).expect("built-in head sculpts"))
+    }
+
+    /// Adds `amount *` the head for `sex` (0 female .. 1 male, blended).
+    pub fn add_into(&self, out: &mut [[f32; 3]], sex: f32, amount: f32) {
+        let m = sex.clamp(0.0, 1.0);
+        for ((&i, f), mm) in self.index.iter().zip(&self.female).zip(&self.male) {
+            if let Some(o) = out.get_mut(i as usize) {
+                for a in 0..3 {
+                    o[a] += amount * (f[a] * (1.0 - m) + mm[a] * m);
+                }
             }
         }
     }

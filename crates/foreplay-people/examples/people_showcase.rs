@@ -16,7 +16,11 @@ struct Cam {
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -55,12 +59,26 @@ impl Canvas {
                 rgb[y * w + x] = [0.20 - 0.08 * t, 0.21 - 0.08 * t, 0.24 - 0.08 * t];
             }
         }
-        Canvas { w, h, z: vec![f32::INFINITY; w * h], rgb }
+        Canvas {
+            w,
+            h,
+            z: vec![f32::INFINITY; w * h],
+            rgb,
+        }
     }
 
     /// Ortho draw: `scale` px per metre, `origin` = pixel of world `target`.
     #[allow(clippy::too_many_arguments)]
-    fn draw(&mut self, pos: &[[f32; 3]], tris: &[[u32; 3]], cam: &Cam, target: [f32; 3], origin: [f32; 2], scale: f32, colors: &[[f32; 3]]) {
+    fn draw(
+        &mut self,
+        pos: &[[f32; 3]],
+        tris: &[[u32; 3]],
+        cam: &Cam,
+        target: [f32; 3],
+        origin: [f32; 2],
+        scale: f32,
+        colors: &[[f32; 3]],
+    ) {
         let mut nrm = vec![[0.0f32; 3]; pos.len()];
         for t in tris {
             let (a, b, c) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
@@ -75,7 +93,11 @@ impl Canvas {
             .iter()
             .map(|p| {
                 let d = sub(*p, target);
-                [origin[0] + dot(d, cam.right) * scale, origin[1] - dot(d, cam.up) * scale, dot(d, cam.fwd)]
+                [
+                    origin[0] + dot(d, cam.right) * scale,
+                    origin[1] - dot(d, cam.up) * scale,
+                    dot(d, cam.fwd),
+                ]
             })
             .collect();
         let key = norm([0.45, 0.65, 0.6]);
@@ -130,7 +152,9 @@ impl Canvas {
                     let sss: [f32; 3] = [1.0, 0.82, 0.75];
                     let mut c = [0.0; 3];
                     for ch in 0..3 {
-                        c[ch] = albedo[ch] * (0.12 + 1.1 * k * sss[ch].powf(1.0 - k) + f) + spec + rim * albedo[ch];
+                        c[ch] = albedo[ch] * (0.12 + 1.1 * k * sss[ch].powf(1.0 - k) + f)
+                            + spec
+                            + rim * albedo[ch];
                     }
                     self.rgb[idx] = c;
                 }
@@ -141,8 +165,14 @@ impl Canvas {
     fn save(&self, path: &std::path::Path) {
         let mut img = image::RgbImage::new(self.w as u32, self.h as u32);
         for (i, c) in self.rgb.iter().enumerate() {
-            let f = |v: f32| ((v.max(0.0) / (1.0 + v.max(0.0) * 0.15)).powf(1.0 / 2.2) * 255.0).min(255.0) as u8;
-            img.put_pixel((i % self.w) as u32, (i / self.w) as u32, image::Rgb([f(c[0]), f(c[1]), f(c[2])]));
+            let f = |v: f32| {
+                ((v.max(0.0) / (1.0 + v.max(0.0) * 0.15)).powf(1.0 / 2.2) * 255.0).min(255.0) as u8
+            };
+            img.put_pixel(
+                (i % self.w) as u32,
+                (i / self.w) as u32,
+                image::Rgb([f(c[0]), f(c[1]), f(c[2])]),
+            );
         }
         img.save(path).expect("save png");
         println!("wrote {}", path.display());
@@ -159,16 +189,27 @@ fn main() {
     let t0 = Instant::now();
     let crowd = Person::crowd(n, seed).expect("crowd");
     let build_ms = t0.elapsed().as_secs_f32() * 1000.0;
-    println!("built {n} people in {build_ms:.0} ms ({:.1} ms each)", build_ms / n as f32);
+    println!(
+        "built {n} people in {build_ms:.0} ms ({:.1} ms each)",
+        build_ms / n as f32
+    );
     for (i, p) in crowd.iter().enumerate() {
         println!(
             "  #{i}: sex {:.2} height {:.2} m mass {:.1} kg (asked {:?}) fat {:.2} tone {:.2}",
-            p.recipe.sex, p.height_m, p.mass_kg, p.recipe.mass_kg.map(|m| (m * 10.0).round() / 10.0), p.recipe.body_fat, p.recipe.skin_tone
+            p.recipe.sex,
+            p.height_m,
+            p.mass_kg,
+            p.recipe.mass_kg.map(|m| (m * 10.0).round() / 10.0),
+            p.recipe.body_fat,
+            p.recipe.skin_tone
         );
     }
 
     // Lineups: idle and walking, 3/4 view.
-    for (name, motion, tm) in [("lineup_idle", Motion::Idle, 0.0f32), ("lineup_walk", Motion::Walk, 0.2)] {
+    for (name, motion, tm) in [
+        ("lineup_idle", Motion::Idle, 0.0f32),
+        ("lineup_walk", Motion::Walk, 0.2),
+    ] {
         let spacing = 0.75f32;
         let scale = 260.0;
         let w = ((n as f32 * spacing + 0.6) * scale) as usize;
@@ -180,9 +221,20 @@ fn main() {
         for (i, p) in crowd.iter().enumerate() {
             let skin = p.animate(motion, tm + i as f32 * 0.13).expect("pose");
             let x = (i as f32 + 0.5) * spacing * scale + 0.3 * scale;
-            cv.draw(&skin, p.triangles(), &c, [0.0, 0.0, 0.0], [x, h as f32 - 0.12 * scale], scale, &p.vertex_colors());
+            cv.draw(
+                &skin,
+                p.triangles(),
+                &c,
+                [0.0, 0.0, 0.0],
+                [x, h as f32 - 0.12 * scale],
+                scale,
+                &p.vertex_colors(),
+            );
         }
-        println!("{name}: posed+drawn in {:.0} ms", t1.elapsed().as_secs_f32() * 1000.0);
+        println!(
+            "{name}: posed+drawn in {:.0} ms",
+            t1.elapsed().as_secs_f32() * 1000.0
+        );
         cv.save(&out.join(format!("{name}.png")));
     }
 
@@ -212,10 +264,21 @@ fn main() {
             p.set_face(&e.muscles());
             let skin = p.animate(Motion::Idle, 0.0).expect("pose");
             let mut cell_cv = Canvas::new(cell, cell);
-            let hx = skin.iter().filter(|v| v[1] > top - 0.25).fold([0.0f32; 3], |a, v| [a[0] + v[0], a[1], a[2] + v[2]]);
+            let hx = skin
+                .iter()
+                .filter(|v| v[1] > top - 0.25)
+                .fold([0.0f32; 3], |a, v| [a[0] + v[0], a[1], a[2] + v[2]]);
             let cnt = skin.iter().filter(|v| v[1] > top - 0.25).count().max(1) as f32;
             let t = [hx[0] / cnt, neck[1], hx[2] / cnt];
-            cell_cv.draw(&skin, p.triangles(), &c, t, [cell as f32 * 0.5, cell as f32 * 0.5], scale, &p.vertex_colors());
+            cell_cv.draw(
+                &skin,
+                p.triangles(),
+                &c,
+                t,
+                [cell as f32 * 0.5, cell as f32 * 0.5],
+                scale,
+                &p.vertex_colors(),
+            );
             for y in 0..cell {
                 for x in 0..cell {
                     cv.rgb[(row * cell + y) * cv.w + col * cell + x] = cell_cv.rgb[y * cell + x];
@@ -224,5 +287,8 @@ fn main() {
         }
     }
     cv.save(&out.join("faces_expressions.png"));
-    println!("expression columns: {}", ex.iter().map(|e| e.name()).collect::<Vec<_>>().join(", "));
+    println!(
+        "expression columns: {}",
+        ex.iter().map(|e| e.name()).collect::<Vec<_>>().join(", ")
+    );
 }

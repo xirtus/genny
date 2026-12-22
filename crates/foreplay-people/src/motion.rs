@@ -58,7 +58,12 @@ impl Motion {
             Motion::TPose => PoseSpec::rest(),
             Motion::Idle => idle(phase),
             Motion::Walk => walk(asset, phase),
-            Motion::Run => protocol_pose(asset, ProtocolPose::Run { phase: phase * 16.0 }),
+            Motion::Run => protocol_pose(
+                asset,
+                ProtocolPose::Run {
+                    phase: phase * 16.0,
+                },
+            ),
         }
     }
 }

@@ -24,9 +24,15 @@ fn same_seed_same_person_and_hits_height_and_mass() {
     assert_eq!(a.body.rest_positions, b.body.rest_positions);
     assert!((a.mass_kg - 60.0).abs() < 0.5, "mass {}", a.mass_kg);
     let skin = a.animate(Motion::Idle, 0.0).unwrap();
-    let (lo, hi) = skin.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[1]), h.max(p[1])));
+    let (lo, hi) = skin
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[1]), h.max(p[1])));
     // Genny re-fits the skeleton, so allow a couple of centimetres.
-    assert!(((hi - lo) - 1.66).abs() < 0.05, "standing height {}", hi - lo);
+    assert!(
+        ((hi - lo) - 1.66).abs() < 0.05,
+        "standing height {}",
+        hi - lo
+    );
 }
 
 #[test]
@@ -58,12 +64,32 @@ fn expressions_move_only_the_face() {
         for (a, b) in rest.iter().zip(&s) {
             let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
             if d > 1e-5 {
-                assert!(a[1] > top - 0.35, "{} moved a vertex below the head", e.name());
+                assert!(
+                    a[1] > top - 0.35,
+                    "{} moved a vertex below the head",
+                    e.name()
+                );
             }
             moved = moved.max(d);
         }
         if e != Expression::Neutral {
-            assert!(moved > 0.002 && moved < 0.05, "{} max move {moved}", e.name());
+            assert!(
+                moved > 0.002 && moved < 0.05,
+                "{} max move {moved}",
+                e.name()
+            );
         }
+    }
+}
+
+#[test]
+fn cc0_head_sculpts_load_and_are_small() {
+    let h = foreplay_people::basis::HeadSculpts::builtin();
+    assert!(h.index.len() > 3000);
+    let n = foreplay_people::basis::Basis::builtin().vertex_count() as u32;
+    assert!(h.index.iter().all(|&i| i < n));
+    for d in h.female.iter().chain(&h.male) {
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        assert!(l < 0.02, "offset {l} m");
     }
 }
