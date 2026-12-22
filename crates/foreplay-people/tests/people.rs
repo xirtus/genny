@@ -304,3 +304,30 @@ fn the_scan_cast_builds_and_nobody_shares_a_face() {
         seen.push((p.name, skin));
     }
 }
+
+/// Each scanned-face slider moves its own measurement and no other.
+#[test]
+fn scan_feature_sliders_keep_to_their_own_measurement() {
+    use foreplay_people::{ScanFaces, ScanFeature};
+    let faces = ScanFaces::builtin();
+    let measure = |c: &[f32]| {
+        let mut v = foreplay_people::basis::Basis::builtin().base.clone();
+        faces.add_into(&mut v, c, 1.0);
+        ScanFeature::ALL.map(|f| f.measure(&v))
+    };
+    let mean = faces.average(0.0, [1.0; 4]);
+    let before = measure(&mean);
+    for f in ScanFeature::ALL {
+        let mut c = mean.clone();
+        faces.shape(&mut c, &[(f, 2.0)]);
+        let after = measure(&c);
+        for g in ScanFeature::ALL {
+            let mm = (after[g as usize] - before[g as usize]) * 1000.0;
+            if g == f {
+                assert!(mm > 1.0 && mm < 8.0, "{f:?} moved {mm} mm");
+            } else {
+                assert!(mm.abs() < 0.4, "{f:?} moved {g:?} by {mm} mm");
+            }
+        }
+    }
+}
