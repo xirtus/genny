@@ -212,6 +212,40 @@ def close_lips(move, p, n):
     return move
 
 
+def curl_lips(move, p, n):
+    """Turns the inside of parted lips away from the opening.
+
+    The people mesh has no inside of the mouth: its lips run back to a weld.
+    GNM's partner points thin out in there, so the back of each lip lags and
+    hangs in the gap like a skirt. Behind the rim, each lip is lifted off the
+    opening, more the further back it is and only where the lips have parted.
+    `p` and `n` are the mean head's vertices (cm) and normals.
+    """
+    ax = np.abs(p[:, 0])
+    u = np.clip(ax / 2.45, 0, 1)
+    high = p[:, 1] - (155.77 - 0.29 * u * u)
+    side = np.sign(high / 0.3 - n[:, 1])
+    rim = np.interp(ax, [0, 0.5, 1, 1.4, 1.73, 2.1, 2.4], [13.9, 13.85, 13.7, 13.5, 13.3, 13.0, 12.75])
+    lips = (ax < 2.5) & (np.abs(high) < 0.25) & (p[:, 2] > 11.5)
+    depth = rim - p[:, 2]
+    x, y = np.linspace(-2.5, 2.5, 41), p[:, 1] + move[:, 1]
+
+    def edge(s):
+        near = lips & (side == s) & (np.abs(depth) < 0.12)
+        w = np.exp(-(((x[:, None] - p[near, 0]) / 0.12) ** 2)) + 1e-9
+        return w @ y[near] / w.sum(1)
+
+    upper, lower = edge(1), edge(-1)
+    parted = np.interp(p[:, 0], x, np.clip((upper - lower - 0.15) / 0.3, 0, 1))
+    out = move.copy()
+    for s, at in ((1, upper), (-1, lower)):
+        back = lips & (side == s) & (depth > 0)
+        clear = np.interp(p[:, 0], x, at) + s * 0.35 * depth
+        lift = np.maximum(s * (clear - y), 0) * parted
+        out[back, 1] += s * lift[back]
+    return out
+
+
 def body_weight(path, template, ident, skin, sexes):
     """Head coefficients per BMI point, and the BMI of the average body.
 
@@ -324,7 +358,9 @@ def main():
     exprs = np.tensordot(exprs, z["expression_basis"].astype(float) * 100, 1)
     moves = carry(exprs)
     # A twenty-first: "happy" with the lips closed, the everyday smile.
-    moves = np.concatenate([moves, close_lips(moves[5], mean, normals(mean, f))[None]])
+    facing = normals(mean, f)
+    smile = close_lips(moves[5] * 100, mean, facing) / 100
+    moves = np.stack([curl_lips(m * 100, mean, facing) / 100 for m in moves] + [smile])
 
     keep = np.flatnonzero(np.abs(ours).max((0, 2)) > 0)
     blob = [b"FPGF0002", struct.pack("<4I", len(keep), K, len(labels), len(moves)), used[keep].astype("<u4").tobytes()]
