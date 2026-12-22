@@ -10,3 +10,8 @@ body, so the same notice applies to it.
 crates/foreplay-people/data/cc0_heads.bin is fitted from the realistic female and male base
 bodies of Blender Studio's "Human Base Meshes" bundle v1.4.1 (sculpted by Dan Ulrich), released
 under CC0 1.0. No attribution is required; credited here with thanks.
+
+crates/foreplay-people/data/gnm_face.fpgf is derived from GNM (https://github.com/google/GNM),
+Copyright Google LLC, licensed under the Apache License 2.0
+(crates/foreplay-people/data/LICENSE-GNM.txt). The changes are listed in
+crates/foreplay-people/data/README.md.

@@ -55,13 +55,13 @@ impl std::fmt::Display for BasisError {
 }
 impl std::error::Error for BasisError {}
 
-struct Rd<'a> {
-    b: &'a [u8],
-    o: usize,
+pub(crate) struct Rd<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) o: usize,
 }
 
 impl<'a> Rd<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], BasisError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], BasisError> {
         let s = self
             .b
             .get(
@@ -75,31 +75,31 @@ impl<'a> Rd<'a> {
         self.o += n;
         Ok(s)
     }
-    fn u32(&mut self) -> Result<u32, BasisError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, BasisError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn f32s(&mut self, n: usize) -> Result<Vec<f32>, BasisError> {
+    pub(crate) fn f32s(&mut self, n: usize) -> Result<Vec<f32>, BasisError> {
         Ok(self
             .take(n * 4)?
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect())
     }
-    fn i16s(&mut self, n: usize) -> Result<Vec<i16>, BasisError> {
+    pub(crate) fn i16s(&mut self, n: usize) -> Result<Vec<i16>, BasisError> {
         Ok(self
             .take(n * 2)?
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
-    fn u16s(&mut self, n: usize) -> Result<Vec<u16>, BasisError> {
+    pub(crate) fn u16s(&mut self, n: usize) -> Result<Vec<u16>, BasisError> {
         Ok(self
             .take(n * 2)?
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect())
     }
-    fn u32s(&mut self, n: usize) -> Result<Vec<u32>, BasisError> {
+    pub(crate) fn u32s(&mut self, n: usize) -> Result<Vec<u32>, BasisError> {
         Ok(self
             .take(n * 4)?
             .chunks_exact(4)
@@ -107,7 +107,7 @@ impl<'a> Rd<'a> {
             .collect())
     }
     /// `k` quantized shapes of `n` vertices.
-    fn shapes(&mut self, k: usize, n: usize) -> Result<Vec<Vec<[f32; 3]>>, BasisError> {
+    pub(crate) fn shapes(&mut self, k: usize, n: usize) -> Result<Vec<Vec<[f32; 3]>>, BasisError> {
         let scale = self.f32s(k)?;
         let q = self.i16s(k * n * 3)?;
         Ok((0..k)

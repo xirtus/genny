@@ -37,3 +37,32 @@ Format `FPHD0001`: u32 count, u32 vertex indices, then female and male f32 xyz o
 blender -b human_base_meshes_bundle.blend --python scripts/people/export_blender_base_meshes.py -- OUT
 python3 -I scripts/people/fit_cc0_heads.py lod1.npz rig.npz OUT crates/foreplay-people/data/cc0_heads.bin
 ```
+
+# Scanned faces (`gnm_face.fpgf`)
+
+Cooked from Google's [GNM Head v4](https://github.com/google/GNM) (weights:
+[huggingface.co/google/gnm-head-v4](https://huggingface.co/google/gnm-head-v4)), Copyright Google LLC, Apache
+License 2.0 ([LICENSE-GNM.txt](LICENSE-GNM.txt)), a head model Google learned from 3D scans.
+
+Foreplay's changes: GNM is fitted to the MHR mean head (0.24 mm rms over the face) and its first 170 identity
+shapes are read off at the MHR head vertices, smoothed where the two meshes have no matching point (eyeball
+cover, ear folds) and faded out down the neck. The averages of its sampler's 20 expressions are carried over the
+same way, plus a closed-lip version of "happy". How body mass changes the face is read
+off GNM Body, whose first two shapes are mostly mass and sex (GNM has no weight labels; the BMI is ours, from the
+volume of its skin). GNM's teeth, eyes, tongue, skeleton and pose shapes are left out.
+Format `FPGF0002`: u32 vertex, identity, average-face and expression counts, u32 vertex indices, f32 `origin`
+(the mean head's own coefficients), f32 average faces (female then male; Middle Eastern, Asian, white, black, as
+GNM labels them), f32 spread, f32 change per BMI point, f32 average BMI, then f32 scales and int16 shapes (metres) for identity and expressions.
+
+| Input | SHA-256 |
+| --- | --- |
+| `gnm_head.npz` | `89bfb586614cf9baf7afbbe552877d6e96ea9d1877117fb8d01ebca0b0a2fc44` |
+| `gnm_body.npz` | `262c7a3ff1a3b28926b3b251324a58c465eace7a8d1950c9da28f41db3556353` |
+| `identity_decoder_model.npz` | `8fea40438bcf168a4e921964900576f45b480fad5bb7bd73601aab6f7b2ea309` |
+| `expression_decoder_model.npz` | `c49f8c409bb179ead7765aaea1606eaf3b7d2220064f8bdfe3db4a1b833eec4a` |
+| Cooked `gnm_face.fpgf` | `d60e32275e61a001da13aed3790671c068884c3541328fd2f83b899129013888` |
+
+```sh
+python3 -I scripts/people/cook_gnm_face.py gnm_head.npz gnm_body.npz GNM/gnm/shape/data \
+    crates/foreplay-people/data/mhr_people.fpb crates/foreplay-people/data/gnm_face.fpgf
+```

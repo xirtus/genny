@@ -8,6 +8,7 @@ use crate::extremities::{self, LimbEnd};
 use crate::face::{FaceMuscles, MHR_EXPRESSIONS};
 use crate::motion::Motion;
 use crate::outfit::{Outfit, Region};
+use crate::scan_face::{SCAN_EXPRESSIONS, ScanExpression, ScanFaces};
 use foreplay_anatomy::pose::{Affine, PoseSpec, affine_point, skinning_matrices};
 use foreplay_anatomy::rigged::{GennyBody, RigJoint, RiggedMesh, fit_dna, mhr_landmarks};
 use foreplay_anatomy::{AnatomyAsset, AnatomyDna, AnatomyError, generate_anatomy};
@@ -44,6 +45,11 @@ pub struct PersonRecipe {
     /// Head size against the body: 1 is a real adult's (about 7.6 heads
     /// tall), 0 the small-headed scan mean, more is stylised.
     pub head_size: f32,
+    /// How much of the face is a scanned one ([`ScanFaces`]) picked by
+    /// `seed`, `sex`, `face_variety` and body mass (heavier people have
+    /// fuller faces): 0 = none, 1 = all of it, replacing
+    /// the scan mean's own variety and `sculpted_head`.
+    pub scan_face: f32,
 }
 
 impl Default for PersonRecipe {
@@ -60,6 +66,7 @@ impl Default for PersonRecipe {
             skin_tone: 0.35,
             sculpted_head: 1.0,
             head_size: 1.0,
+            scan_face: 0.0,
         }
     }
 }
@@ -122,6 +129,7 @@ impl PersonRecipe {
             skin_tone: r.uniform(),
             sculpted_head: 1.0,
             head_size: 1.0,
+            scan_face: 0.0,
         }
     }
 
@@ -243,6 +251,7 @@ pub struct Person {
     /// Rest skin -> Genny space scale (head uses it for expressions).
     head_scale: f32,
     face: [f32; MHR_EXPRESSIONS],
+    scan_expression: [f32; SCAN_EXPRESSIONS],
     seam: SeamSplit,
 }
 
@@ -279,6 +288,17 @@ fn seam_split(b: &Basis) -> SeamSplit {
         s.uv_of[v as usize] = uv;
     }
     s
+}
+
+/// MHR expression weights for `m`. A scanned face's lids already rest where
+/// that person's do, so it goes without the scan mean's lid correction.
+fn face_weights(m: &FaceMuscles, scan_face: f32) -> [f32; MHR_EXPRESSIONS] {
+    let mut w = m.mhr_weights();
+    for (k, raised) in [14, 15].into_iter().zip(m.levator_palpebrae) {
+        let rest = FaceMuscles::LID_REST * (1.0 - raised.clamp(0.0, 1.0));
+        w[k] = (w[k] - rest * scan_face.clamp(0.0, 1.0)).max(0.0);
+    }
+    w
 }
 
 fn y_range(v: &[[f32; 3]]) -> (f32, f32) {
@@ -320,7 +340,18 @@ impl Person {
     /// Build a person from a recipe (about 10-30 ms).
     pub fn new(recipe: &PersonRecipe) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
-        Self::build(recipe, body_c, recipe.mass_kg)
+        Self::build(recipe, body_c, recipe.mass_kg, None)
+    }
+
+    /// A person with this exact scanned face (up to
+    /// [`IDENTITY`](crate::scan_face::IDENTITY) numbers) instead of one picked
+    /// by the seed. `recipe.scan_face` still says how much of it to use.
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn with_scan_face(recipe: &PersonRecipe, face: &[f32]) -> Result<Self, PersonError> {
+        let (body_c, _) = recipe.coefficients();
+        Self::build(recipe, body_c, recipe.mass_kg, Some(face))
     }
 
     /// A person with explicit body shape coefficients (for example from a
@@ -333,24 +364,48 @@ impl Person {
         recipe: &PersonRecipe,
         body: [f32; BODY_COMPONENTS],
     ) -> Result<Self, PersonError> {
-        Self::build(recipe, body, None)
+        Self::build(recipe, body, None, None)
     }
 
     fn build(
         recipe: &PersonRecipe,
         mut body_c: [f32; BODY_COMPONENTS],
         match_mass: Option<f32>,
+        face: Option<&[f32]>,
     ) -> Result<Self, PersonError> {
         let basis = Basis::builtin();
-        let (_, head_c) = recipe.coefficients();
+        let (_, mut head_c) = recipe.coefficients();
+        let scanned = recipe.scan_face.clamp(0.0, 1.0);
+        let mut scan_offsets = Vec::new();
+        if scanned > 0.0 {
+            let faces = ScanFaces::builtin();
+            let mut own;
+            let c = match face {
+                Some(c) => c,
+                None => {
+                    own = faces.random(recipe.seed, recipe.sex, recipe.face_variety);
+                    if let Some(kg) = recipe.mass_kg {
+                        faces.set_weight(&mut own, kg / recipe.height_m.powi(2));
+                    }
+                    &own
+                }
+            };
+            scan_offsets = vec![[0.0; 3]; basis.base.len()];
+            faces.add_into(&mut scan_offsets, c, scanned);
+            for h in &mut head_c {
+                *h *= 1.0 - scanned;
+            }
+        }
+        let sculpted = recipe.sculpted_head * (1.0 - scanned);
         let shape = |c: &[f32]| -> (Vec<[f32; 3]>, Vec<[f32; 3]>, f32) {
             let (mut v, mut j) = basis.evaluate(c, &head_c);
-            if recipe.sculpted_head != 0.0 {
-                crate::basis::HeadSculpts::builtin().add_into(
-                    &mut v,
-                    recipe.sex,
-                    recipe.sculpted_head,
-                );
+            if sculpted != 0.0 {
+                crate::basis::HeadSculpts::builtin().add_into(&mut v, recipe.sex, sculpted);
+            }
+            for (p, d) in v.iter_mut().zip(&scan_offsets) {
+                for a in 0..3 {
+                    p[a] += d[a];
+                }
             }
             if recipe.head_size != 0.0 {
                 let means = basis.base.iter().chain(&basis.joint_rest);
@@ -427,7 +482,8 @@ impl Person {
             mass_kg: vol * recipe.density(),
             height_m: recipe.height_m,
             head_scale,
-            face: FaceMuscles::default().mhr_weights(),
+            face: face_weights(&FaceMuscles::default(), recipe.scan_face),
+            scan_expression: [0.0; SCAN_EXPRESSIONS],
             seam: seam_split(basis),
         })
     }
@@ -487,7 +543,13 @@ impl Person {
 
     /// Set the face from muscle activations.
     pub fn set_face(&mut self, m: &FaceMuscles) {
-        self.face = m.mhr_weights();
+        self.face = face_weights(m, self.recipe.scan_face);
+    }
+
+    /// Set how strongly a scanned expression shows (0 = off, 1 = as scanned).
+    /// They add to each other and to [`Person::set_face`].
+    pub fn set_scan_expression(&mut self, e: ScanExpression, amount: f32) {
+        self.scan_expression[e as usize] = amount;
     }
 
     /// Rest skin with the current face, Genny T-pose space.
@@ -497,6 +559,13 @@ impl Person {
             Basis::builtin()
                 .expressions
                 .add_into(&mut v, &self.face, self.head_scale);
+        }
+        if self.scan_expression.iter().any(|&w| w != 0.0) {
+            ScanFaces::builtin().expressions.add_into(
+                &mut v,
+                &self.scan_expression,
+                self.head_scale,
+            );
         }
         v
     }

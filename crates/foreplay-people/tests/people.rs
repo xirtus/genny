@@ -160,3 +160,103 @@ fn real_hands_and_feet_follow_every_body_and_pose() {
         assert_eq!(p.mesh(&skin).indices.len(), 36_874 * 3);
     }
 }
+
+#[test]
+fn scan_faces_change_the_head_only_and_are_the_seeds_own() {
+    use foreplay_people::ScanFaces;
+    let plain = PersonRecipe::woman(3, 1.68, 61.0);
+    let recipe = PersonRecipe {
+        scan_face: 1.0,
+        ..plain
+    };
+    let far = |a: &Person, b: &Person| -> (f32, f32) {
+        // Without the expression: scanned faces rest their lids differently.
+        let (a, b) = (&a.body.rest_positions, &b.body.rest_positions);
+        let top = a.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        let mut m = (0.0f32, 0.0f32);
+        for (p, q) in a.iter().zip(b) {
+            let d = (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt();
+            let side = if p[1] > top - 0.33 { &mut m.0 } else { &mut m.1 };
+            *side = side.max(d);
+        }
+        m
+    };
+    let a = Person::new(&recipe).unwrap();
+    assert_eq!(a.rest_skin(), Person::new(&recipe).unwrap().rest_skin());
+    let other = Person::new(&PersonRecipe { seed: 4, ..recipe }).unwrap();
+    assert!(far(&a, &other).0 > 0.003, "two seeds, two faces");
+
+    // The mean head's own numbers give the mean head back.
+    let faces = ScanFaces::builtin();
+    let bare = PersonRecipe {
+        face_variety: 0.0,
+        sculpted_head: 0.0,
+        sex: 1.0,
+        ..plain
+    };
+    let same = PersonRecipe {
+        scan_face: 1.0,
+        ..bare
+    };
+    let mean = Person::with_scan_face(&same, &faces.origin).unwrap();
+    let (head, body) = far(&Person::new(&bare).unwrap(), &mean);
+    assert!(head < 1e-3 && body < 1e-3, "{head} {body}");
+}
+
+#[test]
+fn scan_expressions_move_the_face_and_switch_off() {
+    use foreplay_people::ScanExpression;
+    let mut p = Person::new(&PersonRecipe::man(5, 1.8, 78.0)).unwrap();
+    let rest = p.rest_skin();
+    let top = rest.iter().map(|v| v[1]).fold(f32::MIN, f32::max);
+    for e in ScanExpression::ALL {
+        p.set_scan_expression(e, 1.0);
+        let mut most = 0.0f32;
+        for (a, b) in rest.iter().zip(&p.rest_skin()) {
+            let d = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+            assert!(d < 1e-4 || a[1] > top - 0.33, "{e:?} moved the body");
+            most = most.max(d);
+        }
+        assert!((0.002..0.06).contains(&most), "{e:?} moves {most} m");
+        p.set_scan_expression(e, 0.0);
+        assert_eq!(rest, p.rest_skin());
+    }
+}
+
+#[test]
+fn damaged_scan_face_files_are_errors() {
+    use foreplay_people::scan_face::{BUILTIN_SCAN_FACES as B, ScanFaces};
+    assert!(ScanFaces::from_bytes(&B[..B.len() - 1]).is_err());
+    assert!(ScanFaces::from_bytes(b"FPGF0001").is_err());
+    let mut b = B.to_vec();
+    b[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(ScanFaces::from_bytes(&b).is_err());
+}
+
+/// Cheeks and jaw widen with body mass; the skull does not follow as much.
+#[test]
+fn heavier_people_have_fuller_scanned_faces() {
+    let base = &foreplay_people::basis::Basis::builtin().base;
+    let nearest = |q: [f32; 3]| {
+        let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>();
+        (0..base.len())
+            .min_by(|&a, &b| d2(&base[a]).total_cmp(&d2(&base[b])))
+            .unwrap()
+    };
+    let (cheek, skull) = (nearest([0.06, 1.55, 0.08]), nearest([0.08, 1.68, 0.03]));
+    let faces = foreplay_people::ScanFaces::builtin();
+    assert!((20.0..30.0).contains(&faces.average_bmi));
+    for sex in [0.0, 1.0] {
+        let wide = |bmi: f32| {
+            let mut c = faces.average(sex, [1.0; 4]);
+            faces.set_weight(&mut c, bmi);
+            let mut v = base.clone();
+            faces.add_into(&mut v, &c, 1.0);
+            (v[cheek][0], v[skull][0])
+        };
+        let (lean, heavy) = (wide(19.0), wide(38.0));
+        let (grown, bone) = (heavy.0 - lean.0, heavy.1 - lean.1);
+        assert!((0.004..0.03).contains(&grown), "cheek {grown} m");
+        assert!(bone < 0.6 * grown, "skull {bone} m, cheek {grown} m");
+    }
+}
