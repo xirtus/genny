@@ -133,6 +133,16 @@ impl PersonRecipe {
         }
     }
 
+    /// [`PersonRecipe::random`] with a face from real head scans
+    /// ([`PersonRecipe::scan_face`]) and a skin tone that goes with it.
+    pub fn random_scanned(seed: u64) -> Self {
+        Self {
+            scan_face: 1.0,
+            skin_tone: ScanFaces::skin_tone(seed),
+            ..Self::random(seed)
+        }
+    }
+
     /// An everyday woman of this height and mass.
     pub fn woman(seed: u64, height_m: f32, mass_kg: f32) -> Self {
         Self {

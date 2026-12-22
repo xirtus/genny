@@ -47,6 +47,7 @@ pub mod face;
 pub mod motion;
 pub mod outfit;
 pub mod person;
+pub mod scan_cast;
 pub mod scan_face;
 
 pub use face::{Expression, FaceMuscles};
@@ -54,4 +55,5 @@ pub use foreplay_anatomy::pose::PoseSpec;
 pub use motion::Motion;
 pub use outfit::{Hair, Legs, Outfit, Region, Sleeves};
 pub use person::{Person, PersonError, PersonMesh, PersonRecipe};
-pub use scan_face::{ScanExpression, ScanFaces};
+pub use scan_cast::{GroupFace, SCAN_CAST, ScanPerson, scan_person};
+pub use scan_face::{ScanExpression, ScanFaces, ScanGroup};

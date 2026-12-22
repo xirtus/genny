@@ -260,3 +260,47 @@ fn heavier_people_have_fuller_scanned_faces() {
         assert!(bone < 0.6 * grown, "skull {bone} m, cheek {grown} m");
     }
 }
+
+/// Skin tone goes with the scanned face, and every tone still turns up.
+#[test]
+fn scanned_people_have_a_skin_tone_that_fits_their_face() {
+    use foreplay_people::ScanFaces;
+    let (mut fair, mut tan, mut deep) = (0, 0, 0);
+    for seed in 0..2000 {
+        let r = PersonRecipe::random_scanned(seed);
+        assert_eq!(r.skin_tone, ScanFaces::skin_tone(seed));
+        let g = ScanFaces::groups(seed);
+        let black = g[3] / g.iter().sum::<f32>();
+        if black < 0.05 {
+            assert!(r.skin_tone < 0.72, "seed {seed}: {}", r.skin_tone);
+        }
+        if black > 0.8 {
+            assert!(r.skin_tone > 0.6, "seed {seed}: {}", r.skin_tone);
+        }
+        match r.skin_tone {
+            t if t < 0.3 => fair += 1,
+            t if t < 0.6 => tan += 1,
+            _ => deep += 1,
+        }
+    }
+    assert!(fair > 150 && tan > 600 && deep > 300, "{fair} {tan} {deep}");
+}
+
+/// Everyone in the scanned cast builds, has a name of their own and a face
+/// of their own.
+#[test]
+fn the_scan_cast_builds_and_nobody_shares_a_face() {
+    use foreplay_people::{SCAN_CAST, scan_person};
+    let mut seen: Vec<(&str, Vec<[f32; 3]>)> = Vec::new();
+    for p in SCAN_CAST {
+        assert_eq!(scan_person(&p.name.to_uppercase()), Some(p));
+        let person = p.person().unwrap();
+        assert_eq!(person.recipe.skin_tone, p.skin_tone);
+        let skin = person.rest_skin();
+        for (name, other) in &seen {
+            assert_ne!(*name, p.name);
+            assert!(skin != *other, "{name} and {} look the same", p.name);
+        }
+        seen.push((p.name, skin));
+    }
+}
