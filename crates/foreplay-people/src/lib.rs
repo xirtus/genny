@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+
+//! # foreplay-people: realistic people in one call
+//!
+//! ```no_run
+//! use foreplay_people::{Expression, Motion, Person, PersonRecipe};
+//!
+//! // A crowd of 12 different everyday adults (same seed, same crowd).
+//! let crowd = Person::crowd(12, 7).unwrap();
+//!
+//! // Or exactly who you want.
+//! let mut hero = Person::new(&PersonRecipe::woman(42, 1.68, 61.0)).unwrap();
+//! hero.set_face(&Expression::Smile.muscles());
+//!
+//! // Each frame: skin positions for a looping motion, then a render mesh.
+//! let skin = hero.animate(Motion::Walk, 0.25).unwrap();
+//! let mesh = hero.mesh(&skin); // positions, normals, uvs, indices
+//! # let _ = (crowd, mesh);
+//! ```
+//!
+//! * **Bodies** come from Meta's MHR scan space (Apache-2.0, cooked into
+//!   `data/mhr_people.fpb`): 20 body and 20 face-shape components learned
+//!   from real people, matched to the height and mass you ask for.
+//! * **Skeleton** is Genny's anatomy ([`foreplay_anatomy`]): bones, 86
+//!   muscles and a tissue cage fitted to each body, so
+//!   `foreplay_render::anatomy::GennyCharacter` can add muscle and fat
+//!   motion on top (`Person::anatomy`).
+//! * **Faces** are driven by named facial muscles ([`FaceMuscles`], FACS
+//!   action units) or ready [`Expression`]s.
+//! * **Clothes**: [`Outfit`] paints everyday clothes and hair onto the skin
+//!   (vertex colours in [`PersonMesh::colors`]) so crowds read as dressed.
+//! * **Motion**: [`Motion::Idle`], [`Motion::Walk`], [`Motion::Run`], or any
+//!   [`foreplay_anatomy::pose::PoseSpec`].
+//!
+//! Space: metres, +Y up, the person faces +Z, +X is their left.
+
+#![forbid(unsafe_code)]
+
+pub mod basis;
+pub mod face;
+pub mod motion;
+pub mod outfit;
+pub mod person;
+
+pub use face::{Expression, FaceMuscles};
+pub use foreplay_anatomy::pose::PoseSpec;
+pub use motion::Motion;
+pub use outfit::{Hair, Legs, Outfit, Region, Sleeves};
+pub use person::{Person, PersonError, PersonMesh, PersonRecipe};

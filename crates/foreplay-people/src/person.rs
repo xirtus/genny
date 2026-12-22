@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+
+//! [`PersonRecipe`] -> [`Person`]: a realistic, rigged, posable human.
+
+use crate::basis::Basis;
+use crate::face::{FaceMuscles, MHR_EXPRESSIONS};
+use crate::motion::Motion;
+use crate::outfit::{Outfit, Region};
+use foreplay_anatomy::pose::{Affine, PoseSpec, affine_point, skinning_matrices};
+use foreplay_anatomy::rigged::{GennyBody, RigJoint, RiggedMesh, fit_dna, mhr_landmarks};
+use foreplay_anatomy::{AnatomyAsset, AnatomyDna, AnatomyError, generate_anatomy};
+
+/// Body components used for body shape.
+pub const BODY_COMPONENTS: usize = 20;
+/// Head identity components (face shape).
+pub const HEAD_COMPONENTS: usize = 20;
+
+/// Everything that decides how a person looks. Cheap to copy and store.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PersonRecipe {
+    /// Same seed, same person.
+    pub seed: u64,
+    /// 0 = female build .. 1 = male build (values between blend).
+    pub sex: f32,
+    /// Standing height, metres.
+    pub height_m: f32,
+    /// Body mass, kg. `None` keeps whatever the shape gives.
+    pub mass_kg: Option<f32>,
+    /// Body fat fraction (0.05..0.5), sets tissue density and Genny fat.
+    pub body_fat: f32,
+    /// Muscle mass multiplier for Genny's anatomy (1 = average).
+    pub muscle: f32,
+    /// How far from the average body the shape may wander (0 = mean body).
+    pub variety: f32,
+    /// How far from the average face (0 = mean face).
+    pub face_variety: f32,
+    /// Skin tone, 0 = very fair .. 1 = very deep.
+    pub skin_tone: f32,
+}
+
+impl Default for PersonRecipe {
+    fn default() -> Self {
+        Self { seed: 1, sex: 0.5, height_m: 1.70, mass_kg: None, body_fat: 0.25, muscle: 1.0, variety: 0.6, face_variety: 0.8, skin_tone: 0.35 }
+    }
+}
+
+/// Small deterministic RNG (SplitMix64 + Box-Muller).
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    /// Uniform in [0, 1).
+    pub fn uniform(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    /// Standard normal.
+    pub fn normal(&mut self) -> f32 {
+        let u1 = self.uniform().max(1e-7);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+}
+
+impl PersonRecipe {
+    /// A random adult from everyday population ranges (heights by sex
+    /// from adult anthropometric means, BMI about 19..33).
+    pub fn random(seed: u64) -> Self {
+        let mut r = Rng::new(seed);
+        let male = r.uniform() < 0.5;
+        let sex = if male { 0.9 + 0.1 * r.uniform() } else { 0.1 * r.uniform() };
+        let (h_mean, h_sd) = if male { (1.76, 0.07) } else { (1.63, 0.065) };
+        let height_m = (h_mean + h_sd * r.normal().clamp(-2.5, 2.5)).clamp(1.45, 2.05);
+        let bmi = (23.5 + 3.2 * r.normal().clamp(-1.4, 2.8)).clamp(18.5, 34.0);
+        let body_fat = if male { 0.10 + (bmi - 18.5) * 0.012 } else { 0.20 + (bmi - 18.5) * 0.013 };
+        Self {
+            seed,
+            sex,
+            height_m,
+            mass_kg: Some(bmi * height_m * height_m),
+            body_fat: body_fat.clamp(0.06, 0.48),
+            muscle: (1.0 + 0.12 * r.normal()).clamp(0.75, 1.35),
+            variety: 0.6,
+            face_variety: 0.85,
+            skin_tone: r.uniform(),
+        }
+    }
+
+    /// An everyday woman of this height and mass.
+    pub fn woman(seed: u64, height_m: f32, mass_kg: f32) -> Self {
+        Self { seed, sex: 0.0, height_m, mass_kg: Some(mass_kg), body_fat: 0.28, ..Default::default() }
+    }
+
+    /// An everyday man of this height and mass.
+    pub fn man(seed: u64, height_m: f32, mass_kg: f32) -> Self {
+        Self { seed, sex: 1.0, height_m, mass_kg: Some(mass_kg), body_fat: 0.18, ..Default::default() }
+    }
+
+    /// Whole-body density, kg/m^3 (Siri two-compartment: fat 0.90, lean 1.10).
+    pub fn density(&self) -> f32 {
+        let f = self.body_fat.clamp(0.02, 0.7);
+        1000.0 / (f / 0.90 + (1.0 - f) / 1.10)
+    }
+
+    /// Body and head coefficients for this recipe (mass not yet matched).
+    fn coefficients(&self) -> ([f32; BODY_COMPONENTS], [f32; HEAD_COMPONENTS]) {
+        let mut r = Rng::new(self.seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let mut body = [0.0f32; BODY_COMPONENTS];
+        for (i, c) in body.iter_mut().enumerate() {
+            // Higher components carry finer detail and get less spread.
+            let sd = self.variety * if i < 6 { 0.8 } else { 0.55 };
+            *c = sd * r.normal().clamp(-2.5, 2.5);
+        }
+        body[1] = build_axis_value(self.sex) + 0.25 * self.variety * r.normal().clamp(-2.0, 2.0);
+        let mut head = [0.0f32; HEAD_COMPONENTS];
+        for (i, c) in head.iter_mut().enumerate() {
+            let sd = self.face_variety * if i < 8 { 0.75 } else { 0.55 };
+            *c = sd * r.normal().clamp(-2.5, 2.5);
+        }
+        // MHR head components 0 and 1 carry most of the female/male face
+        // difference (Persona's face work found a female head near -1.6, -1.4).
+        let s = self.sex.clamp(0.0, 1.0);
+        head[0] += -1.6 * (1.0 - s);
+        head[1] += -1.4 * (1.0 - s);
+        (body, head)
+    }
+}
+
+/// MHR body component 1 runs female (+) to male (-); this is its value
+/// for a sex setting (0 female .. 1 male), from Persona's fitted presets.
+pub fn build_axis_value(sex: f32) -> f32 {
+    1.8 * (1.0 - 2.0 * sex.clamp(0.0, 1.0))
+}
+
+/// Why a person could not be made.
+#[derive(Debug)]
+pub enum PersonError {
+    Anatomy(AnatomyError),
+    Pose(String),
+}
+
+impl std::fmt::Display for PersonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PersonError::Anatomy(e) => write!(f, "anatomy: {e:?}"),
+            PersonError::Pose(s) => write!(f, "pose: {s}"),
+        }
+    }
+}
+impl std::error::Error for PersonError {}
+impl From<AnatomyError> for PersonError {
+    fn from(e: AnatomyError) -> Self {
+        PersonError::Anatomy(e)
+    }
+}
+
+/// A render-ready mesh, split on UV seams.
+#[derive(Clone, Debug, Default)]
+pub struct PersonMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    /// Linear RGB per vertex: skin tone, painted clothes and hair.
+    pub colors: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+/// A realistic, rigged person on Genny's anatomy skeleton.
+///
+/// Space: metres, +Y up, +Z front (the person faces +Z), +X the person's
+/// left, feet on y = 0 at rest.
+#[derive(Clone, Debug)]
+pub struct Person {
+    pub recipe: PersonRecipe,
+    pub body_coefficients: [f32; BODY_COMPONENTS],
+    pub head_coefficients: [f32; HEAD_COMPONENTS],
+    /// Genny anatomy (skeleton, muscles, tissue cage) fitted to this body.
+    pub anatomy: AnatomyAsset,
+    /// The skin, rigged to Genny's bones, in Genny's T-pose.
+    pub body: GennyBody,
+    /// Measured from the final mesh.
+    pub mass_kg: f32,
+    pub height_m: f32,
+    /// Painted-on clothes and hair (change it, then call [`Person::set_outfit`]).
+    pub outfit: Outfit,
+    regions: Vec<Region>,
+    /// Rest skin -> Genny space scale (head uses it for expressions).
+    head_scale: f32,
+    face: [f32; MHR_EXPRESSIONS],
+    seam: SeamSplit,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SeamSplit {
+    /// Source vertex of each render vertex.
+    source: Vec<u32>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+fn seam_split(b: &Basis) -> SeamSplit {
+    let mut map = std::collections::HashMap::new();
+    let mut s = SeamSplit::default();
+    for (t, ut) in b.triangles.iter().zip(&b.uv_triangles) {
+        for k in 0..3 {
+            let key = (t[k], ut[k]);
+            let next = s.source.len() as u32;
+            let id = *map.entry(key).or_insert_with(|| {
+                s.source.push(t[k]);
+                s.uvs.push(b.uvs.get(ut[k] as usize).copied().unwrap_or([0.0, 0.0]));
+                next
+            });
+            s.indices.push(id);
+        }
+    }
+    s
+}
+
+fn y_range(v: &[[f32; 3]]) -> (f32, f32) {
+    v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])))
+}
+
+/// Enclosed volume, m^3.
+pub fn mesh_volume(v: &[[f32; 3]], tris: &[[u32; 3]]) -> f32 {
+    let s: f64 = tris
+        .iter()
+        .map(|t| {
+            let (a, b, c) = (v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
+            let cr = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+            (a[0] * cr[0] + a[1] * cr[1] + a[2] * cr[2]) as f64
+        })
+        .sum();
+    (s / 6.0).abs() as f32
+}
+
+impl Person {
+    /// A random everyday adult. Same seed, same person.
+    pub fn random(seed: u64) -> Result<Self, PersonError> {
+        Self::new(&PersonRecipe::random(seed))
+    }
+
+    /// A crowd of `n` different people.
+    pub fn crowd(n: usize, seed: u64) -> Result<Vec<Self>, PersonError> {
+        (0..n).map(|i| Self::random(seed.wrapping_mul(1_000_003).wrapping_add(i as u64))).collect()
+    }
+
+    /// Build a person from a recipe (about 10-30 ms).
+    pub fn new(recipe: &PersonRecipe) -> Result<Self, PersonError> {
+        let basis = Basis::builtin();
+        let (mut body_c, head_c) = recipe.coefficients();
+        let shape = |c: &[f32]| -> (Vec<[f32; 3]>, Vec<[f32; 3]>, f32) {
+            let (mut v, mut j) = basis.evaluate(c, &head_c);
+            let (lo, hi) = y_range(&v);
+            let s = recipe.height_m / (hi - lo).max(1e-3);
+            for p in v.iter_mut().chain(j.iter_mut()) {
+                p[1] -= lo;
+                for a in p.iter_mut() {
+                    *a *= s;
+                }
+            }
+            let vol = mesh_volume(&v, &basis.triangles);
+            (v, j, vol)
+        };
+        // Component 0 is overall mass: bisect it to the requested mass.
+        if let Some(m) = recipe.mass_kg {
+            let want = m / recipe.density();
+            let (mut lo, mut hi) = (-3.0f32, 3.5f32);
+            for _ in 0..22 {
+                let mid = 0.5 * (lo + hi);
+                body_c[0] = mid;
+                if shape(&body_c).2 < want { lo = mid } else { hi = mid }
+            }
+            body_c[0] = 0.5 * (lo + hi);
+        }
+        let (pos, joints, vol) = shape(&body_c);
+        let rig = RiggedMesh {
+            positions: pos,
+            triangles: basis.triangles.clone(),
+            joints: basis
+                .joints
+                .iter()
+                .zip(&joints)
+                .map(|(bj, &rest)| RigJoint { name: bj.name.clone(), parent: bj.parent, rest })
+                .collect(),
+            skin_joints: basis.skin_joints.iter().map(|j| j.map(u16::from)).collect(),
+            skin_weights: basis.skin_weights.clone(),
+        };
+        let lm = mhr_landmarks(&rig)?;
+        let mut base = AnatomyDna::default().with_seed(recipe.seed);
+        base.body_fat = recipe.body_fat.clamp(0.04, 0.5);
+        base.muscle_mass = recipe.muscle.clamp(0.6, 1.6);
+        let dna = fit_dna(&lm, &base)?;
+        let anatomy = generate_anatomy(&dna)?;
+        let body = GennyBody::from_rigged(&anatomy, &rig)?;
+        let (glo, ghi) = y_range(&body.rest_positions);
+        let head_scale = (ghi - glo) / recipe.height_m;
+        let outfit = Outfit::random(recipe.seed, recipe.sex);
+        let regions = outfit.regions(&body.rest_positions);
+        Ok(Person {
+            recipe: *recipe,
+            outfit,
+            regions,
+            body_coefficients: body_c,
+            head_coefficients: head_c,
+            anatomy,
+            body,
+            mass_kg: vol * recipe.density(),
+            height_m: recipe.height_m,
+            head_scale,
+            face: [0.0; MHR_EXPRESSIONS],
+            seam: seam_split(basis),
+        })
+    }
+
+    /// Change the painted outfit.
+    pub fn set_outfit(&mut self, outfit: Outfit) {
+        self.outfit = outfit;
+        self.regions = outfit.regions(&self.body.rest_positions);
+    }
+
+    /// What covers each skin vertex.
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    /// Linear RGB per skin vertex (welded order).
+    pub fn vertex_colors(&self) -> Vec<[f32; 3]> {
+        let skin = self.skin_albedo();
+        self.regions
+            .iter()
+            .map(|r| match r {
+                Region::Skin => skin,
+                Region::Hair => self.outfit.hair_color,
+                Region::Top => self.outfit.top,
+                Region::Bottom => self.outfit.bottom,
+                Region::Shoes => self.outfit.shoes,
+            })
+            .collect()
+    }
+
+    /// Set the face from muscle activations.
+    pub fn set_face(&mut self, m: &FaceMuscles) {
+        self.face = m.mhr_weights();
+    }
+
+    /// Rest skin with the current face, Genny T-pose space.
+    pub fn rest_skin(&self) -> Vec<[f32; 3]> {
+        let mut v = self.body.rest_positions.clone();
+        if self.face.iter().any(|&w| w != 0.0) {
+            Basis::builtin().expressions.add_into(&mut v, &self.face, self.head_scale);
+        }
+        v
+    }
+
+    /// Bone matrices for a pose (pass to [`Person::skin`]).
+    pub fn bone_matrices(&self, pose: &PoseSpec) -> Result<Vec<Affine>, PersonError> {
+        skinning_matrices(&self.anatomy, pose).map_err(|e| PersonError::Pose(format!("{e:?}")))
+    }
+
+    /// Skin positions for bone matrices (linear blend, 4 bones per vertex).
+    pub fn skin(&self, mats: &[Affine]) -> Vec<[f32; 3]> {
+        let rest = self.rest_skin();
+        rest.iter()
+            .zip(self.body.bones.iter().zip(&self.body.weights))
+            .map(|(p, (b, w))| {
+                let mut acc = [0.0f32; 3];
+                for k in 0..4 {
+                    if w[k] > 0.0 {
+                        let q = affine_point(&mats[b[k] as usize], *p);
+                        for a in 0..3 {
+                            acc[a] += q[a] * w[k];
+                        }
+                    }
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// Skin positions for a pose.
+    pub fn pose(&self, pose: &PoseSpec) -> Result<Vec<[f32; 3]>, PersonError> {
+        Ok(self.skin(&self.bone_matrices(pose)?))
+    }
+
+    /// Skin positions for a motion at time `t` seconds.
+    pub fn animate(&self, motion: Motion, t: f32) -> Result<Vec<[f32; 3]>, PersonError> {
+        self.pose(&motion.pose(&self.anatomy, t))
+    }
+
+    /// Render mesh (split on UV seams, smooth normals) for skin positions.
+    pub fn mesh(&self, skin: &[[f32; 3]]) -> PersonMesh {
+        let tris = &Basis::builtin().triangles;
+        let mut n = vec![[0.0f32; 3]; skin.len()];
+        for t in tris {
+            let (a, b, c) = (skin[t[0] as usize], skin[t[1] as usize], skin[t[2] as usize]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let f = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            for &i in t {
+                for k in 0..3 {
+                    n[i as usize][k] += f[k];
+                }
+            }
+        }
+        for v in &mut n {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+            *v = [v[0] / l, v[1] / l, v[2] / l];
+        }
+        PersonMesh {
+            positions: self.seam.source.iter().map(|&s| skin[s as usize]).collect(),
+            normals: self.seam.source.iter().map(|&s| n[s as usize]).collect(),
+            uvs: self.seam.uvs.clone(),
+            colors: {
+                let c = self.vertex_colors();
+                self.seam.source.iter().map(|&s| c[s as usize]).collect()
+            },
+            indices: self.seam.indices.clone(),
+        }
+    }
+
+    /// Triangles of the welded skin (same vertex order as [`Person::skin`]).
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &Basis::builtin().triangles
+    }
+
+    /// A simple linear-sRGB skin albedo for the recipe's tone (stand-in
+    /// until the Matsynth skin layer is wired in).
+    pub fn skin_albedo(&self) -> [f32; 3] {
+        let t = self.recipe.skin_tone.clamp(0.0, 1.0);
+        let fair = [0.80, 0.58, 0.48];
+        let deep = [0.18, 0.10, 0.065];
+        let mid = [0.55, 0.36, 0.25];
+        let (a, b, s) = if t < 0.5 { (fair, mid, t * 2.0) } else { (mid, deep, (t - 0.5) * 2.0) };
+        [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s]
+    }
+}

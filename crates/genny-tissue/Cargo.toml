@@ -1,0 +1,18 @@
+[package]
+name = "genny-tissue"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Genny's GPU tissue solver (wgpu/WGSL): VBD Neo-Hookean soft tissue with Hill-type muscle fibres, skinned anchors, and the one-call GennyCharacter game entry point"
+publish = false
+
+[dependencies]
+foreplay-anatomy = { path = "../foreplay-anatomy" }
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }
+image = { workspace = true }

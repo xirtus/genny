@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+
+//! Procedural body motion on Genny's skeleton: idle, walk, run.
+//!
+//! Angles are written from gait references (sagittal hip about +-20 deg and
+//! knee to about 60 deg in swing when walking); they are hand-tuned curves,
+//! not captured data.
+
+use foreplay_anatomy::AnatomyAsset;
+use foreplay_anatomy::pose::{PoseSpec, ProtocolPose, Side, protocol_pose, segment_length};
+
+const X: [f32; 3] = [1.0, 0.0, 0.0];
+const Y: [f32; 3] = [0.0, 1.0, 0.0];
+const Z: [f32; 3] = [0.0, 0.0, 1.0];
+/// Humerus from T-pose down to the side.
+const ARMS_DOWN_DEG: f32 = 78.0;
+use std::f32::consts::{PI, TAU};
+
+/// A looping body motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    /// Arms-out rest pose (Genny's bind pose).
+    TPose,
+    /// Standing, breathing, arms relaxed.
+    Idle,
+    /// Walking at about 1.3 m/s, 1.05 s per stride.
+    Walk,
+    /// Running, 0.67 s per stride.
+    Run,
+}
+
+impl Motion {
+    /// Seconds per loop.
+    pub fn period(self) -> f32 {
+        match self {
+            Motion::TPose => 1.0,
+            Motion::Idle => 4.0,
+            Motion::Walk => 1.05,
+            Motion::Run => 0.67,
+        }
+    }
+
+    /// Ground speed in metres per second (scaled by body height / 1.75 m).
+    pub fn speed(self, stature_m: f32) -> f32 {
+        let k = stature_m / 1.75;
+        match self {
+            Motion::Walk => 1.3 * k,
+            Motion::Run => 3.6 * k,
+            _ => 0.0,
+        }
+    }
+
+    /// The pose at time `t` seconds (loops).
+    pub fn pose(self, asset: &AnatomyAsset, t: f32) -> PoseSpec {
+        let phase = (t / self.period()).rem_euclid(1.0);
+        match self {
+            Motion::TPose => PoseSpec::rest(),
+            Motion::Idle => idle(phase),
+            Motion::Walk => walk(asset, phase),
+            Motion::Run => protocol_pose(asset, ProtocolPose::Run { phase: phase * 16.0 }),
+        }
+    }
+}
+
+fn relaxed_arms(p: &mut PoseSpec, swing: [f32; 2], elbow: f32) {
+    for (side, s) in [(Side::Left, swing[0]), (Side::Right, swing[1])] {
+        p.rotate_side("humerus", side, Z, -ARMS_DOWN_DEG);
+        p.rotate_side("humerus", side, X, s);
+        for b in ["ulna", "radius"] {
+            p.rotate_side(b, side, Y, -elbow);
+        }
+    }
+}
+
+fn idle(phase: f32) -> PoseSpec {
+    let mut p = PoseSpec::rest();
+    let breath = (TAU * phase).sin();
+    p.root_translation = [0.0, -0.004 + 0.002 * breath, 0.0];
+    p.rotate("thoracic_4", X, -1.0 * breath);
+    p.rotate("cervical_5", X, 2.0 + 0.6 * breath);
+    // Weight a little on the left leg.
+    p.rotate_sym("femur", Z, 2.0);
+    relaxed_arms(&mut p, [3.0 + 1.0 * breath, 3.0 + 1.0 * breath], 12.0);
+    p
+}
+
+fn walk(asset: &AnatomyAsset, phase: f32) -> PoseSpec {
+    let mut p = PoseSpec::rest();
+    let w = TAU * phase;
+    let thigh = segment_length(asset, "femur.L").unwrap_or(0.41);
+    // Two dips per stride (double support), highest at mid-stance.
+    let bob = 0.018 * (thigh / 0.41) * (2.0 * w).cos();
+    p.root_translation = [0.0, bob - 0.012, 0.0];
+    p.rotate("lumbar_1", X, 3.0);
+    p.rotate("lumbar_1", Y, 4.0 * w.sin());
+    for (side, off) in [(Side::Left, 0.0f32), (Side::Right, PI)] {
+        let a = w + off;
+        // Hip: +20 flexed at heel strike (a = 0), -12 extended at push-off.
+        let hip = 4.0 + 16.0 * a.cos();
+        // Knee: small bump in loading, ~60 in swing (around a = 4.0).
+        let swing = (0.5 - 0.5 * (a - 4.0).cos()).powf(3.0);
+        let load = (0.5 - 0.5 * (a - 0.6).cos()).powf(8.0);
+        let knee = 4.0 + 56.0 * swing + 12.0 * load;
+        let ankle = 8.0 * (a + 0.9).sin();
+        p.rotate_side("femur", side, X, -hip);
+        p.rotate_side("tibia", side, X, knee);
+        p.rotate_side("talus", side, X, -ankle);
+    }
+    // Arms swing opposite the same-side leg.
+    relaxed_arms(&mut p, [14.0 * w.cos(), -14.0 * w.cos()], 18.0);
+    p
+}

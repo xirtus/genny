@@ -1,0 +1,6 @@
+Genny
+Copyright (c) Andreas Xirtus and the Genny contributors. Licensed under GPL-3.0-only (see LICENSE).
+
+This repository includes data derived from the Momentum Human Rig (MHR) release
+(https://github.com/facebookresearch/MHR), Copyright (c) Meta Platforms, Inc. and affiliates,
+licensed under the Apache License 2.0 (crates/foreplay-people/data/LICENSE-MHR.txt).
