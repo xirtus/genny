@@ -1,0 +1,16 @@
+[package]
+name = "foreplay-motion"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+description = "Data-driven character locomotion for Foreplay: motion matching over our own motion database, inertialized transitions, foot locking IK, measured against a looping-clip baseline"
+repository = "https://github.com/xirtus/genny"
+publish = false
+
+[dependencies]
+bevy_math = { workspace = true }
+
+[dev-dependencies]
+foreplay-anatomy = { path = "../foreplay-anatomy" }
+foreplay-people = { path = "../foreplay-people" }

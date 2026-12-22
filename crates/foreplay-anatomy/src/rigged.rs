@@ -19,7 +19,7 @@
 //! their own shape (uniform scale), the torso, neck and head are mapped by a
 //! uniform stature scale.
 
-use crate::pose::{Affine, affine_point, bone_index};
+use crate::pose::{Affine, affine_mul, affine_point, bone_index};
 use crate::{AnatomyAsset, AnatomyDna, AnatomyError, generate_anatomy};
 
 /// One joint of a [`RiggedMesh`].
@@ -164,10 +164,23 @@ pub fn mhr_joint_to_genny(name: &str) -> Option<(String, Segment)> {
             "uparm" => ("humerus", Segment::UpperArm(l)),
             "lowarm" => ("radius", Segment::Forearm(l)),
             "wrist" if rest.starts_with("wrist_twist") => ("radius", Segment::Forearm(l)),
-            "wrist" | "pinky" | "pinky0" | "ring" | "middle" | "index" | "thumb" => ("carpal_proximal", Segment::Hand(l)),
-            _ if rest.starts_with("pinky") || rest.starts_with("ring") || rest.starts_with("middle") || rest.starts_with("index") || rest.starts_with("thumb") => {
-                ("carpal_proximal", Segment::Hand(l))
-            }
+            "wrist" => ("carpal_proximal", Segment::Hand(l)),
+            "thumb0" | "thumb1" => ("metacarpal_1", Segment::Hand(l)),
+            "thumb2" => ("finger_proximal_1", Segment::Hand(l)),
+            "thumb3" | "thumb" => ("finger_distal_1", Segment::Hand(l)),
+            "index1" => ("finger_proximal_2", Segment::Hand(l)),
+            "index2" => ("finger_middle_2", Segment::Hand(l)),
+            "index3" | "index" => ("finger_distal_2", Segment::Hand(l)),
+            "middle1" => ("finger_proximal_3", Segment::Hand(l)),
+            "middle2" => ("finger_middle_3", Segment::Hand(l)),
+            "middle3" | "middle" => ("finger_distal_3", Segment::Hand(l)),
+            "ring1" => ("finger_proximal_4", Segment::Hand(l)),
+            "ring2" => ("finger_middle_4", Segment::Hand(l)),
+            "ring3" | "ring" => ("finger_distal_4", Segment::Hand(l)),
+            "pinky0" => ("metacarpal_5", Segment::Hand(l)),
+            "pinky1" => ("finger_proximal_5", Segment::Hand(l)),
+            "pinky2" => ("finger_middle_5", Segment::Hand(l)),
+            "pinky3" | "pinky" => ("finger_distal_5", Segment::Hand(l)),
             "eye" => return Some(("skull".into(), Segment::Torso)),
             _ => return None,
         };
@@ -207,6 +220,32 @@ impl SegMap {
         let local = add(scale(along, self.k_axial), scale(radial, self.k_radial));
         add(self.big_a, mat_vec(&self.rot, local))
     }
+
+    /// The inverse as (matrix rows, offset).
+    fn inverse(&self) -> ([[f32; 3]; 3], [f32; 3]) {
+        // q -> a + (radial/k_radial + axial/k_axial) of R^T (q - A)
+        let (r, u) = (&self.rot, self.axis);
+        let kr = 1.0 / self.k_radial;
+        let ka = 1.0 / self.k_axial - kr;
+        let mut m = [[0.0f32; 3]; 3];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, o) in row.iter_mut().enumerate() {
+                let ut = u[0] * r[j][0] + u[1] * r[j][1] + u[2] * r[j][2];
+                *o = kr * r[j][i] + ka * u[i] * ut;
+            }
+        }
+        (m, sub(self.a, mat_vec(&m, self.big_a)))
+    }
+}
+
+/// Solves `m x = v`; `None` if the matrix is close to singular.
+fn solve3(m: &[[f32; 3]; 3], v: [f32; 3]) -> Option<[f32; 3]> {
+    let col = |c: usize| [m[0][c], m[1][c], m[2][c]];
+    let (a, b, c) = (col(0), col(1), col(2));
+    let det = dot(a, cross(b, c));
+    (det.abs() > 0.2).then(|| {
+        [dot(v, cross(b, c)) / det, dot(a, cross(v, c)) / det, dot(a, cross(b, v)) / det]
+    })
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -326,9 +365,46 @@ pub struct GennyBody {
     /// Up to 4 Genny bones per vertex.
     pub bones: Vec<[u32; 4]>,
     pub weights: Vec<[f32; 4]>,
+    /// Where this body's own finger joints sit, parents first.
+    pub finger_pivots: Vec<FingerPivot>,
 }
 
+/// A finger bone turning about the scanned hand's joint. Genny's generated
+/// hand has other finger lengths, so its own bone heads would shear the skin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FingerPivot {
+    pub bone: u32,
+    pub parent: u32,
+    /// The joint in Genny's rest space.
+    pub at: [f32; 3],
+}
+
+/// MHR finger joints that carry a Genny bone, parents first.
+const FINGER_JOINTS: [&str; 16] = [
+    "thumb1", "thumb2", "thumb3", "index1", "index2", "index3", "middle1", "middle2", "middle3", "ring1", "ring2",
+    "ring3", "pinky0", "pinky1", "pinky2", "pinky3",
+];
+
 impl GennyBody {
+    /// Move the finger matrices from
+    /// [`skinning_matrices`](crate::pose::skinning_matrices) onto this body's
+    /// own finger joints. Call it before skinning a pose that bends fingers.
+    pub fn seat_fingers(&self, mats: &mut [Affine]) {
+        let raw = mats.to_vec();
+        for f in &self.finger_pivots {
+            let (parent, bone) = (&raw[f.parent as usize], &raw[f.bone as usize]);
+            // The bone's own rotation: parent^T * bone.
+            let mut local: Affine = [[0.0; 4]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    local[i][j] = (0..3).map(|k| parent[k][i] * bone[k][j]).sum();
+                }
+                local[i][3] = f.at[i] - (0..3).map(|j| local[i][j] * f.at[j]).sum::<f32>();
+            }
+            mats[f.bone as usize] = affine_mul(&mats[f.parent as usize], &local);
+        }
+    }
+
     /// Map an MHR-named rigged mesh onto `asset` (which should come from
     /// [`fit_dna`] of the same body).
     pub fn from_rigged(asset: &AnatomyAsset, m: &RiggedMesh) -> Result<Self, AnatomyError> {
@@ -385,9 +461,24 @@ impl GennyBody {
                 Some((bi, *maps.get(&seg)?))
             })
             .collect();
-        let mut out = GennyBody { triangles: m.triangles.clone(), ..Default::default() };
+        let mut finger_pivots = Vec::new();
+        for side in ["l_", "r_"] {
+            for name in FINGER_JOINTS {
+                let Some(j) = m.joint(&format!("{side}{name}")) else { continue };
+                let Some((bone, map)) = joint_info[j] else { continue };
+                finger_pivots.push(FingerPivot { bone, parent: asset.bones()[bone as usize].parent, at: map.apply(m.joints[j].rest) });
+            }
+        }
+        let mut out = GennyBody { triangles: m.triangles.clone(), finger_pivots, ..Default::default() };
+        // The scan stands with its arms half lowered. The rest skin is the one
+        // whose blend in that pose gives the scan back, so shoulders and
+        // armpits keep their real shape near the poses people stand in
+        // (blending into the T-pose instead makes lowered shoulders slump).
+        let back: Vec<_> = joint_info.iter().map(|j| j.map(|(_, map)| map.inverse())).collect();
         for (vi, p) in m.positions.iter().enumerate() {
             let mut q = [0.0f32; 3];
+            let mut blend = [[0.0f32; 3]; 3];
+            let mut offset = [0.0f32; 3];
             let mut wsum = 0.0;
             let mut per_bone: Vec<(u32, f32)> = Vec::with_capacity(8);
             for k in 0..8 {
@@ -395,7 +486,14 @@ impl GennyBody {
                 if w <= 0.0 {
                     continue;
                 }
-                let Some((bi, map)) = joint_info[m.skin_joints[vi][k] as usize] else { continue };
+                let ji = m.skin_joints[vi][k] as usize;
+                let Some((bi, map)) = joint_info[ji] else { continue };
+                if let Some((inv, o)) = &back[ji] {
+                    for r in 0..3 {
+                        blend[r] = add(blend[r], scale(inv[r], w));
+                    }
+                    offset = add(offset, scale(*o, w));
+                }
                 q = add(q, scale(map.apply(*p), w));
                 wsum += w;
                 if let Some(e) = per_bone.iter_mut().find(|e| e.0 == bi) {
@@ -409,6 +507,12 @@ impl GennyBody {
                 per_bone = vec![(bone_index(asset, "sacrum").unwrap_or(0) as u32, 1.0)];
             } else {
                 q = scale(q, 1.0 / wsum);
+                let target = sub(scale(*p, wsum), offset);
+                // Scales are near 1 / k_h; bring the matrix near 1 to judge it.
+                let near = blend.map(|r| scale(r, k_h / wsum));
+                if let Some(x) = solve3(&near, scale(target, k_h / wsum)) {
+                    q = x;
+                }
             }
             per_bone.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             per_bone.truncate(4);

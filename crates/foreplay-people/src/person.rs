@@ -4,6 +4,7 @@
 //! [`PersonRecipe`] -> [`Person`]: a realistic, rigged, posable human.
 
 use crate::basis::Basis;
+use crate::body_shape::{BodyShape, BodyTape};
 use crate::extremities::{self, LimbEnd};
 use crate::face::{FaceMuscles, MHR_EXPRESSIONS};
 use crate::motion::Motion;
@@ -50,6 +51,9 @@ pub struct PersonRecipe {
     /// fuller faces): 0 = none, 1 = all of it, replacing
     /// the scan mean's own variety and `sculpted_head`.
     pub scan_face: f32,
+    /// Sliders per body area, on top of the height and mass above (the mass
+    /// changes with them; [`Person::mass_kg`] is the result).
+    pub body: BodyShape,
 }
 
 impl Default for PersonRecipe {
@@ -67,6 +71,7 @@ impl Default for PersonRecipe {
             sculpted_head: 1.0,
             head_size: 1.0,
             scan_face: 0.0,
+            body: BodyShape::SCAN,
         }
     }
 }
@@ -126,10 +131,15 @@ impl PersonRecipe {
             muscle: (1.0 + 0.12 * r.normal()).clamp(0.75, 1.35),
             variety: 0.6,
             face_variety: 0.85,
-            skin_tone: r.uniform(),
+            // Fair to light tan for most, deep for about one in seven.
+            skin_tone: {
+                let t = r.uniform();
+                if t < 0.85 { 0.1 + t * 0.44 } else { 0.56 + (t - 0.85) * 2.2 }
+            },
             sculpted_head: 1.0,
             head_size: 1.0,
             scan_face: 0.0,
+            body: BodyShape::SCAN,
         }
     }
 
@@ -252,6 +262,8 @@ pub struct Person {
     /// Measured from the final mesh.
     pub mass_kg: f32,
     pub height_m: f32,
+    /// Tape measurements of the finished body, in its scan rest pose.
+    pub tape: BodyTape,
     /// Painted-on clothes and hair (change it, then call [`Person::set_outfit`]).
     pub outfit: Outfit,
     /// Hands with knuckles, tendons and nails in [`Person::mesh`] (on by
@@ -350,7 +362,7 @@ impl Person {
     /// Build a person from a recipe (about 10-30 ms).
     pub fn new(recipe: &PersonRecipe) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
-        Self::build(recipe, body_c, recipe.mass_kg, None)
+        Self::build(recipe, body_c, recipe.mass_kg, None, None)
     }
 
     /// A person with this exact scanned face (up to
@@ -361,7 +373,7 @@ impl Person {
     /// If the anatomy fit fails.
     pub fn with_scan_face(recipe: &PersonRecipe, face: &[f32]) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
-        Self::build(recipe, body_c, recipe.mass_kg, Some(face))
+        Self::build(recipe, body_c, recipe.mass_kg, Some(face), None)
     }
 
     /// A person with explicit body shape coefficients (for example from a
@@ -374,7 +386,36 @@ impl Person {
         recipe: &PersonRecipe,
         body: [f32; BODY_COMPONENTS],
     ) -> Result<Self, PersonError> {
-        Self::build(recipe, body, None, None)
+        Self::build(recipe, body, None, None, None)
+    }
+
+    /// [`Person::new`] with a last pass over the finished body before the
+    /// skeleton is fitted: `finish(skin, joints)` gets the skin in the scan's
+    /// rest pose (metres, basis vertex order) and the joints (basis order).
+    /// Persona's muscle definition goes in here. `face` is as in
+    /// [`Person::with_scan_face`].
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn sculpted(
+        recipe: &PersonRecipe,
+        face: Option<&[f32]>,
+        finish: &dyn Fn(&mut [[f32; 3]], &[[f32; 3]]),
+    ) -> Result<Self, PersonError> {
+        let (body_c, _) = recipe.coefficients();
+        Self::build(recipe, body_c, recipe.mass_kg, face, Some(finish))
+    }
+
+    /// As [`Person::from_body_coefficients`], with this exact scanned face.
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn from_body_and_scan_face(
+        recipe: &PersonRecipe,
+        body: [f32; BODY_COMPONENTS],
+        face: &[f32],
+    ) -> Result<Self, PersonError> {
+        Self::build(recipe, body, None, Some(face), None)
     }
 
     fn build(
@@ -382,6 +423,7 @@ impl Person {
         mut body_c: [f32; BODY_COMPONENTS],
         match_mass: Option<f32>,
         face: Option<&[f32]>,
+        finish: Option<&dyn Fn(&mut [[f32; 3]], &[[f32; 3]])>,
     ) -> Result<Self, PersonError> {
         let basis = Basis::builtin();
         let (_, mut head_c) = recipe.coefficients();
@@ -452,7 +494,15 @@ impl Person {
             }
             body_c[0] = 0.5 * (lo + hi);
         }
-        let (pos, joints, vol) = shape(&body_c);
+        let (mut pos, mut joints, mut vol) = shape(&body_c);
+        if !recipe.body.is_scan() || finish.is_some() {
+            recipe.body.apply(&mut pos, &mut joints);
+            if let Some(f) = finish {
+                f(&mut pos, &joints);
+            }
+            vol = mesh_volume(&pos, &basis.triangles);
+        }
+        let tape = BodyTape::measure(&pos, &joints);
         let rig = RiggedMesh {
             positions: pos,
             triangles: basis.triangles.clone(),
@@ -491,6 +541,7 @@ impl Person {
             body,
             mass_kg: vol * recipe.density(),
             height_m: recipe.height_m,
+            tape,
             head_scale,
             face: face_weights(&FaceMuscles::default(), recipe.scan_face),
             scan_expression: [0.0; SCAN_EXPRESSIONS],
@@ -582,7 +633,10 @@ impl Person {
 
     /// Bone matrices for a pose (pass to [`Person::skin`]).
     pub fn bone_matrices(&self, pose: &PoseSpec) -> Result<Vec<Affine>, PersonError> {
-        skinning_matrices(&self.anatomy, pose).map_err(|e| PersonError::Pose(format!("{e:?}")))
+        let mut mats = skinning_matrices(&self.anatomy, pose)
+            .map_err(|e| PersonError::Pose(format!("{e:?}")))?;
+        self.body.seat_fingers(&mut mats);
+        Ok(mats)
     }
 
     /// Skin positions for bone matrices (linear blend, 4 bones per vertex).
