@@ -13,6 +13,7 @@ hero.set_scan_expression(ScanExpression::Smile, 0.9);                           
 
 ![The eight named people](scan-faces.jpg)
 ![A muscle-mix smile and the scanned smile](scan-smile.jpg)
+![Scanned open smiles, before and after the backs of the lips were moved out of the gap](scan-open-smiles.jpg)
 ![The average woman's and man's face at four body mass indexes](scan-weight.jpg)
 
 The pictures use Persona's skin, eyes and hair from the Foreplay engine, which are not in this repository.
