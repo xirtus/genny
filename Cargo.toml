@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/foreplay-anatomy", "crates/foreplay-people", "crates/genny-tissue"]
+members = ["crates/foreplay-anatomy", "crates/foreplay-motion", "crates/foreplay-people", "crates/genny-tissue"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/xirtus/genny"
 
 [workspace.dependencies]
+bevy_math = { version = "0.20.1", default-features = false, features = ["std", "alloc"] }
 wgpu = "30.0.2"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 pollster = "1.0.1"

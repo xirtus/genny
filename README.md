@@ -22,9 +22,10 @@ let mesh = hero.mesh(&skin);                               // positions, normals
 | --- | --- |
 | [`foreplay-people`](crates/foreplay-people) | **Start here.** `Person::random(seed)`, `Person::crowd(n, seed)`, `Person::new(&recipe)` (sex, height, mass, body fat, muscle, skin tone). Bodies and face shapes from Meta's MHR scan space (Apache-2.0, shipped cooked in the crate); every head starts from Blender Studio's CC0 artist-sculpted realistic female/male heads wrapped onto that mesh (crisper noses, jaws and lids than the scan average), matched to the height and mass you ask for, rigged onto Genny's skeleton. Face controls named after the facial muscles (FACS: frontalis, corrugator, orbicularis oculi/oris, zygomaticus major, levator labii, depressor anguli oris, risorius, mentalis, jaw) plus 11 ready expressions, and [scanned faces and expressions](docs/people/gnm.md) from Google's GNM (Apache-2.0). Idle, walk and run. Painted everyday clothes and hair so a crowd reads as dressed. |
 | [`foreplay-anatomy`](crates/foreplay-anatomy) | The anatomy generator. A 64-byte `AnatomyDna` becomes an `AnatomyAsset`: 222 bones, 86 muscle lofts with fibre directions, 17 fascia/tissue groups, a tetrahedral tissue cage and a skin bound to it. Forward kinematics and protocol poses (`pose`), and the bridge that maps a scanned body onto the skeleton (`rigged`). No external assets. |
+| [`foreplay-motion`](crates/foreplay-motion) | Movement learned from example clips: it picks the moment that best fits where the person wants to go, and plants the feet. Ships with our own walking and running motion, and reads BVH clips. |
 | [`genny-tissue`](crates/genny-tissue) | The GPU soft-tissue solver (wgpu + WGSL): Vertex Block Descent with stable Neo-Hookean tissue and Hill-type active muscle fibres, skinned anchors, crowd LOD. `GennyCharacter` is the one-call entry point: `new → settle → step(pose, activation, dt) → read_skin / correction_for`, so bodies bulge, jiggle and slide under the skin. |
 
-Names: the two `foreplay-*` crates keep the names they have inside the Foreplay engine, so code moves
+Names: the three `foreplay-*` crates keep the names they have inside the Foreplay engine, so code moves
 between the two repositories unchanged.
 
 ## Try it
@@ -63,9 +64,12 @@ Every person has hands with knuckles, tendons and nails, and `Outfit::barefoot` 
 toes. Both are our own anatomy skins that ride on the body, so they fit every shape and pose. Heads are
 an adult's size (7.2 to 8 heads tall).
 
+`PersonRecipe::body` has a slider for each area of the body (waist, hips, chest, thighs and more), and
+`BODY_TYPES` holds 16 named builds to start from. Fingers bend with each motion. `Mover` walks, turns and
+stops a person from a stick or AI wish, and keeps planted feet still.
+
 Known gaps, in the order we plan to close them:
 
-0. Fingers do not bend yet: hands stay open in every pose.
 1. **Eyes**: the lod1 scan mesh has flat eye regions. A real eyeball, lids and lashes are next.
 2. **Hair and clothes**: painted on for now. Strand hair and real cloth come from the Persona layer.
 3. **Face muscles**: today they are a control layer that mixes learned expression shapes. Next is a
