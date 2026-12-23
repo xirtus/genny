@@ -1,8 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use foreplay_people::basis::Basis;
-use foreplay_people::{Expression, Motion, Person, PersonRecipe};
+use foreplay_people::{Expression, Motion, Person, PersonRecipe, Region};
 
 #[test]
 fn builtin_basis_reads() {
@@ -136,6 +137,7 @@ fn movers_keep_planted_feet_still_and_stay_with_the_game() {
             let (dt, mut pos, mut yaw, mut speed) =
                 (1.0f32 / 60.0, [5.0f32, 0.0, -3.0], 0.4f32, 0.0f32);
             let (mut slide, mut planted, mut last) = (0.0f32, 0.0f32, m.feet());
+            let mut bend = [0.0f32; 4];
             for i in 0..60 * 14 {
                 let t = i as f32 * dt;
                 // Stand, walk, bend round to the left, run, sprint, stop.
@@ -158,6 +160,12 @@ fn movers_keep_planted_feet_still_and_stay_with_the_game() {
                 pos = [pos[0] + vel[0] * dt, 0.0, pos[2] + vel[2] * dt];
                 m.follow(pos, yaw, vel, dt);
                 let feet = m.feet();
+                for a in m.ankles() {
+                    assert!(a.is_human(), "an ankle breaks at {t}: {a:?}");
+                    for (w, v) in bend.iter_mut().zip([a.up, -a.up, a.roll.abs(), a.twist.abs()]) {
+                        *w = w.max(v.to_degrees());
+                    }
+                }
                 for k in 0..2 {
                     let gone = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
                     let b = feet[k].ankle;
@@ -176,7 +184,7 @@ fn movers_keep_planted_feet_still_and_stay_with_the_game() {
                 last = feet;
             }
             let rate = slide / planted * 100.0;
-            eprintln!("slide {rate:.1} cm/s");
+            eprintln!("slide {rate:.1} cm/s, ankles up, down, roll, twist {bend:.0?}");
             assert!(rate < 8.0, "planted feet slide {rate:.1} cm/s");
             let skin = person.pose(&m.pose(0.0)).unwrap();
             let low = skin.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
@@ -275,7 +283,11 @@ fn scan_faces_change_the_head_only_and_are_the_seeds_own() {
         let mut m = (0.0f32, 0.0f32);
         for (p, q) in a.iter().zip(b) {
             let d = (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>().sqrt();
-            let side = if p[1] > top - 0.33 { &mut m.0 } else { &mut m.1 };
+            let side = if p[1] > top - 0.33 {
+                &mut m.0
+            } else {
+                &mut m.1
+            };
             *side = side.max(d);
         }
         m
@@ -427,6 +439,58 @@ fn scan_feature_sliders_keep_to_their_own_measurement() {
             } else {
                 assert!(mm.abs() < 0.4, "{f:?} moved {g:?} by {mm} mm");
             }
+        }
+    }
+}
+
+#[test]
+fn the_base_body_is_plain_skin_with_nothing_painted_on() {
+    let mut p = Person::new(&PersonRecipe::woman(4, 1.68, 62.0)).unwrap();
+    p.set_outfit(p.outfit.base_body());
+    assert!(p.regions().iter().all(|r| matches!(r, Region::Skin | Region::Hair)));
+    assert!(p.outfit.barefoot);
+}
+
+#[test]
+fn hands_hang_in_line_with_the_forearm() {
+    let p = Person::new(&PersonRecipe::woman(4, 1.68, 62.0)).unwrap();
+    let mats = p.bone_matrices(&Motion::Idle.pose(&p.anatomy, 0.0)).unwrap();
+    let at = |name: &str| -> [f32; 3] {
+        let i = foreplay_anatomy::pose::bone_index(&p.anatomy, name).unwrap();
+        let (m, h) = (&mats[i], p.anatomy.bones()[i].head);
+        std::array::from_fn(|r| m[r][0] * h[0] + m[r][1] * h[1] + m[r][2] * h[2] + m[r][3])
+    };
+    for s in ["L", "R"] {
+        let [elbow, wrist, knuckle] =
+            ["ulna", "carpal_proximal", "finger_proximal_3"].map(|b| at(&format!("{b}.{s}")));
+        // Seen from the side: how far each leans forward, degrees.
+        let lean = |a: [f32; 3], b: [f32; 3]| (b[2] - a[2]).atan2(a[1] - b[1]).to_degrees();
+        let bend = lean(wrist, knuckle) - lean(elbow, wrist);
+        assert!((-25.0..5.0).contains(&bend), "{s}: the hand is cocked {bend} degrees");
+    }
+}
+
+#[test]
+fn the_wrist_joint_sits_inside_the_wrist() {
+    for recipe in [PersonRecipe::woman(4, 1.68, 62.0), PersonRecipe::man(5, 1.80, 80.0)] {
+        let p = Person::new(&recipe).unwrap();
+        let head = |b: &str| {
+            let i = foreplay_anatomy::pose::bone_index(&p.anatomy, b).unwrap();
+            p.anatomy.bones()[i].head
+        };
+        let (elbow, wrist) = (head("ulna.L"), head("carpal_proximal.L"));
+        // The arm lies along X here. A ring of skin just above the wrist.
+        let x = wrist[0] - 0.12 * (wrist[0] - elbow[0]);
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for q in p.body.rest_positions.iter().filter(|q| (q[0] - x).abs() < 0.01) {
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k + 1]);
+                hi[k] = hi[k].max(q[k + 1]);
+            }
+        }
+        for k in 0..2 {
+            let off = 0.5 * (lo[k] + hi[k]) - wrist[k + 1];
+            assert!(off.abs() < 0.012, "the wrist joint is {off} m off the middle");
         }
     }
 }

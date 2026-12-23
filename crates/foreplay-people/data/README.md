@@ -38,6 +38,47 @@ blender -b human_base_meshes_bundle.blend --python scripts/people/export_blender
 python3 -I scripts/people/fit_cc0_heads.py lod1.npz rig.npz OUT crates/foreplay-people/data/cc0_heads.bin
 ```
 
+# Sculpted bodies (`body_form.fpbf`)
+
+What Blender Studio's realistic woman and man (the same CC0 bundle as the heads above) have that the scan average
+lacks: chest, collarbones, waist, back and seat. Our mesh is laid onto each sculpt in the sculpt's own stance and the
+difference is kept in our rest pose. Head, hands and feet stay ours, and the groin is smooth.
+
+| Output | SHA-256 |
+| --- | --- |
+| Cooked `body_form.fpbf` | `a589698b393ebc12f4a6040c432d8a53a25c8434437e9205bdb426fa8dfec627` |
+
+The steps are at the top of `scripts/people/cook_body_form.py`. Stance used, woman then man:
+`66,5.2,8,19,6` and `64.5,8.8,8.6,12,1`.
+
+# Athletic man (`athletic_man.fpbody`, `athletic_man.fpwrap`)
+
+`BodyPreset::athletic_man()`: our procedural body fitted and wrapped (`body_fit::fit`, `body_wrap::wrap_person` with our
+own head, hands and feet) onto the realistic male of the same CC0 bundle, 2.3 mm away on average. On top of that,
+in the same offsets: muscle relief from our own anatomy (stronger on chest and stomach), an even forearm taper, rounder
+buttocks and a calf that runs smoothly into the ankle. The groin is smooth.
+
+| Output | SHA-256 |
+| --- | --- |
+| `athletic_man.fpbody` | `a20c2e324e8d796c6724373e49c1b470be3f8729c95fdc7216ea0367fdc20061` |
+| `athletic_man.fpwrap` | `0417b83537ef3adae8c9a3335105985864610bea7a7821ea2c7664502ca49ed4` |
+
+# Muscle and weight (`body_build.fpbb`)
+
+How adult bodies change with muscle and weight, from MakeHuman's macro shapes (CC0 1.0, as shipped in MPFB2 and in
+the `anny` 0.6.2 wheel on PyPI), turned into offsets on our mesh. Only the young-adult shapes are read.
+
+| Output | SHA-256 |
+| --- | --- |
+| Cooked `body_build.fpbb` | `ed5f94a4604b8816e4e3c759e5b92a4eb944c8f5e442d919b0a2f67758afb6b7` |
+
+The steps are at the top of `scripts/people/cook_body_build.py`.
+
+# Body measurements (`src/measured.rs`)
+
+Slider amounts of our own, fitted so that average bodies meet the averages of the 2012 US Army survey ANSUR II
+(public domain). No record of the survey is included.
+
 # Scanned faces (`gnm_face.fpgf`)
 
 Cooked from Google's [GNM Head v4](https://github.com/google/GNM) (weights:
@@ -65,4 +106,22 @@ GNM labels them), f32 spread, f32 change per BMI point, f32 average BMI, then f3
 ```sh
 python3 -I scripts/people/cook_gnm_face.py gnm_head.npz gnm_body.npz GNM/gnm/shape/data \
     crates/foreplay-people/data/mhr_people.fpb crates/foreplay-people/data/gnm_face.fpgf
+```
+
+# What is under the skin (`inner_body.fpan`)
+
+Bones, muscles, ligaments, vessels, nerves and organs of one adult man, 897 named parts, cooked from
+[BodyParts3D](https://dbarchive.biosciencedbc.jp/en/bodyparts3d/desc.html) release 3.
+**BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International**
+([LICENSE-BODYPARTS3D.txt](LICENSE-BODYPARTS3D.txt), which also lists our changes). A game or film that shows the
+parts has to show that credit. The limb vessels in `src/vessels.rs` are our own and need none.
+
+This is the light version (`--detail 0.15`). Close-ups use the full one (`--detail 1.0`, 28 MB), which is not in the repository.
+
+| Output | SHA-256 |
+| --- | --- |
+| Cooked `inner_body.fpan` | `9fb2ef9b38c5dae75805c2ed7d6a66404cdcbe4244740d5a934489b840ef81dc` |
+
+```sh
+python3 -I scripts/anatomy/cook_bodyparts3d.py PARTS_DIR crates/foreplay-people/data/inner_body.fpan --detail 0.15
 ```

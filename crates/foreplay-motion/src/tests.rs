@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::control::{Simulation, Wish};
 use crate::database::{Database, Weights};
@@ -253,6 +254,7 @@ fn body_driver_puts_feet_where_the_motion_puts_them() {
         limbs: &[("Leg", "Leg", "Shin"), ("Shin", "Shin", "Foot"), ("Foot", "Foot", ""), ("ToeBase", "ToeBase", "")],
         leg: ["Leg", "Shin", "Foot", "ToeBase", "Heel"],
         arm: ["Arm", "ForeArm", "", "Hand"],
+        knuckle: "",
         sides: [".l", ".r"],
     };
     let mut d = BodyDriver::new(&sk, &names, bones).expect("all legs found");
@@ -295,4 +297,91 @@ fn side_steps_face_ahead_and_go_sideways() {
     // One second ahead: to the left (+X), still facing +Z.
     assert!(f.raw[19] > 1.0 && f.raw[20].abs() < 0.1, "goes to {} {}", f.raw[19], f.raw[20]);
     assert!(f.raw[26] > 0.99, "faces {} {}", f.raw[25], f.raw[26]);
+}
+
+#[test]
+fn joints_stop_where_people_do() {
+    use crate::joints::{Ankle, Joint, limit};
+    use Joint::*;
+    let bone = |j: Joint, left: bool| match j {
+        Neck => Vec3::Y,
+        Shoulder | Elbow | Wrist => if left { Vec3::X } else { Vec3::NEG_X },
+        _ => Vec3::NEG_Y,
+    };
+    // Everyday poses come back untouched, on both sides.
+    for (j, axis, a) in [(Knee, Vec3::X, 2.0), (Hip, Vec3::X, -1.6), (Hip, Vec3::Z, 0.6), (Elbow, Vec3::Y, -2.0), (Shoulder, Vec3::Z, -1.4), (Shoulder, Vec3::Y, -1.6), (Neck, Vec3::Y, 1.0), (Ankle, Vec3::X, 0.4)] {
+        for left in [true, false] {
+            let mirrored = !left && axis != Vec3::X && j != Neck;
+            let q = Quat::from_axis_angle(axis, if mirrored { -a } else { a });
+            assert!(limit(j, left, q).angle_between(q) < 1e-3, "{j:?} left {left} changed {axis} {a}");
+        }
+    }
+    // A knee and an elbow never fold backwards.
+    assert!((limit(Knee, true, Quat::from_rotation_x(-1.2)) * Vec3::NEG_Y).z < 0.07);
+    for (left, s) in [(true, 1.0), (false, -1.0)] {
+        assert!((limit(Elbow, left, Quat::from_rotation_y(1.2 * s)) * bone(Elbow, left)).z > -0.09);
+    }
+    // Any turn at all ends up human, evenly for left and right.
+    for i in 1..4000 {
+        let r = |k: f32| (i as f32 * k).sin();
+        let q = Quat::from_xyzw(r(1.31), r(2.17), r(3.71), r(0.77)).normalize();
+        let m = Quat::from_xyzw(q.x, -q.y, -q.z, q.w);
+        for j in [Neck, Shoulder, Elbow, Wrist, Hip, Knee, Ankle, Toes] {
+            let (l, rr) = (limit(j, true, q), limit(j, false, m));
+            assert!(l.is_finite() && (l.length() - 1.0).abs() < 1e-3, "{j:?} {q}");
+            let way = |q: Quat, left| q * bone(j, left);
+            let (a, b) = (way(l, true), way(rr, false));
+            assert!((a - Vec3::new(-b.x, b.y, b.z)).length() < 0.01, "{j:?} {q}: {a} {b}");
+        }
+        assert!(Ankle::of(limit(Ankle, true, q)).is_human());
+        assert!((limit(Shoulder, true, q) * Vec3::X).z > -0.85);
+    }
+}
+
+/// Thrown off at any speed, over a step or not: it stands in the end, a foot
+/// that is down stays where it is, and nothing jumps.
+#[test]
+fn running_it_out_ends_on_both_feet() {
+    use crate::runout::Runout;
+    let sk = crate::own::skeleton();
+    let rig = Rig::detect(&sk).unwrap();
+    let dt = 1.0 / 120.0;
+    for (speed, side, kerb) in [(4.4f32, true, 0.17f32), (2.0, true, 0.0), (6.5, false, 0.0), (0.0, false, 0.0), (5.0, true, 0.0)] {
+        // Crouched, across the way it goes.
+        let mut rot = vec![Quat::IDENTITY; sk.len()];
+        rot[0] = Quat::from_rotation_y(if side { -1.2 } else { 0.0 });
+        for l in rig.legs {
+            rot[l.hip] = Quat::from_rotation_x(-0.8);
+            rot[l.knee] = Quat::from_rotation_x(1.4);
+            rot[l.ankle] = Quat::from_rotation_x(-0.6);
+        }
+        let mut g = Globals::default();
+        sk.fk(Vec3::new(0.0, 0.85, 0.0), &rot, &mut g);
+        let ground = move |p: Vec3| if p.z > 0.45 { kerb } else { 0.0 };
+        let mut r = Runout::new(&sk, &g, Vec3::Z * speed).unwrap();
+        let (mut last, mut was, mut jolt, mut slide) = (g, [false; 2], 0.0f32, 0.0f32);
+        for i in 0..480 {
+            r.step(dt, &ground);
+            let now = r.pose();
+            for (j, (a, b)) in now.pos.iter().zip(&last.pos).enumerate() {
+                assert!(a.is_finite());
+                if a.distance(*b) / dt > jolt.max(8.0) { eprintln!("  {i} {} {:.1}", sk.names[j], a.distance(*b) / dt); }
+                jolt = jolt.max(a.distance(*b) / dt);
+            }
+            let down = r.planted();
+            for (k, l) in rig.legs.iter().enumerate() {
+                if down[k] && was[k] {
+                    slide = slide.max((now.pos[l.toe] - last.pos[l.toe]).with_y(0.0).length() / dt);
+                }
+                let low = now.pos[l.toe].y - ground(now.pos[l.toe]);
+                assert!(!down[k] || low > -0.01, "{speed}: foot {low} under the floor at step {i}");
+            }
+            (last, was) = (now, down);
+        }
+        eprintln!("{speed} m/s: stood after {:.2} m, fastest joint {jolt:.1} m/s, planted foot {slide:.2} m/s", r.hips().z);
+        assert!(r.stands(), "{speed} m/s still going at {:?}", r.velocity());
+        assert!(jolt < 9.0 + speed * 2.2, "{speed}: a joint moves at {jolt} m/s");
+        let feet = rig.legs.map(|l| last.pos[l.ankle]);
+        assert!((0.1..0.45).contains(&feet[0].distance(feet[1])), "stands with feet {} apart", feet[0].distance(feet[1]));
+    }
 }

@@ -1,0 +1,15 @@
+inner_body.fpan
+
+BodyParts3D, © The Database Center for Life Science
+licensed under CC Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/legalcode
+
+Source: https://dbarchive.biosciencedbc.jp/en/bodyparts3d/desc.html (release 3)
+
+This file is an adaptation of that data and keeps its licence. Changes made by
+Foreplay: fewer triangles, metres with +Y up and +Z front, a tissue kind per
+part, muscle fibre coordinates and tendon ends, joint positions read off the
+bones. Reproductive organs, hair and some small inner structures are left out.
+
+Anything that shows these parts, such as a game, film or picture, has to carry
+the credit in the first two lines above.

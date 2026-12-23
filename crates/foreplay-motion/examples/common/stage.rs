@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A small sunny stage for people on the CPU: skinned meshes, a tiled floor
 //! with footprints, one soft sun shadow and sky light. For motion studies.
@@ -63,7 +64,10 @@ impl ShadowMap {
     fn new(actor: &Actor, center: Vec3) -> Self {
         let sun = SUN.normalize();
         let x = sun.cross(Vec3::Y).normalize();
-        let mut m = Self { depth: vec![f32::NEG_INFINITY; SHADOW * SHADOW], center, x, y: x.cross(sun), half: 1.5 };
+        // One person fits the small map; a group needs a wider, softer one.
+        let far = actor.positions.iter().map(|p| Vec3::from(*p).distance(center)).fold(0.0, f32::max);
+        let half = if far > 2.2 { far } else { 1.5 };
+        let mut m = Self { depth: vec![f32::NEG_INFINITY; SHADOW * SHADOW], center, x, y: x.cross(sun), half };
         let p: Vec<Vec3> = actor.positions.iter().map(|p| m.project(Vec3::from(*p))).collect();
         for t in actor.triangles {
             let v = t.map(|i| p[i as usize]);
@@ -238,7 +242,7 @@ fn shade(eye: Vec3, ray: Vec3, t: &Texel, shadow: &ShadowMap, prints: &[Footprin
         }
     }
     let near = Vec2::new(p.x - mid.x, p.z - mid.z).length();
-    let lit = if near < 2.5 { shadow.lit(p, 0.004) } else { 1.0 };
+    let lit = if near < 2.5_f32.max(shadow.half * 1.2) { shadow.lit(p, 0.004) } else { 1.0 };
     let ao = 1.0 - 0.35 * (-(near / 0.35).powi(2)).exp();
     let col = c * (sun_c * sun.y * lit + sky_c * ao);
     let fog = (-(floor_t / 26.0).powi(2)).exp();

@@ -1,0 +1,705 @@
+{
+  "schema": "foreplay.moonshot.probes/1",
+  "generated_utc": "2026-12-22T04:58:26Z",
+  "interpreter": "3.13.14",
+  "numpy": "2.4.6",
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "kind": "synthetic-math-microprobe",
+  "note": "Not product benchmarks. All inputs synthetic and deterministic; no repo code imported or modified.",
+  "probes": [
+    {
+      "id": "P01",
+      "approach_ids": [
+        "M01"
+      ],
+      "status": "run",
+      "title": "Isochoric active-strain frame (F = F_e F_a) vs linear lateral-bulge estimate",
+      "metrics": {
+        "active_strain_rows": [
+          {
+            "lambda_a": 0.9,
+            "det_Fa": 1.0,
+            "area_ratio": 1.1111111,
+            "area_ratio_expected_lambda_inv": 1.1111111,
+            "len_stroke": 0.1
+          },
+          {
+            "lambda_a": 0.8,
+            "det_Fa": 1.0,
+            "area_ratio": 1.25,
+            "area_ratio_expected_lambda_inv": 1.25,
+            "len_stroke": 0.2
+          },
+          {
+            "lambda_a": 0.7,
+            "det_Fa": 1.0,
+            "area_ratio": 1.4285714,
+            "area_ratio_expected_lambda_inv": 1.4285714,
+            "len_stroke": 0.3
+          },
+          {
+            "lambda_a": 0.6,
+            "det_Fa": 1.0,
+            "area_ratio": 1.6666667,
+            "area_ratio_expected_lambda_inv": 1.6666667,
+            "len_stroke": 0.4
+          }
+        ],
+        "linear_elastic_volume": [
+          {
+            "poisson_nu": 0.3,
+            "linear_volume_ratio_at_20pct_shortening": 0.89888,
+            "linear_volume_error_pct": -10.11,
+            "linear_lateral_area_ratio": 1.1236,
+            "isochoric_lateral_area_ratio": 1.25
+          },
+          {
+            "poisson_nu": 0.4,
+            "linear_volume_ratio_at_20pct_shortening": 0.93312,
+            "linear_volume_error_pct": -6.688,
+            "linear_lateral_area_ratio": 1.1664,
+            "isochoric_lateral_area_ratio": 1.25
+          },
+          {
+            "poisson_nu": 0.45,
+            "linear_volume_ratio_at_20pct_shortening": 0.95048,
+            "linear_volume_error_pct": -4.952,
+            "linear_lateral_area_ratio": 1.1881,
+            "isochoric_lateral_area_ratio": 1.25
+          },
+          {
+            "poisson_nu": 0.49,
+            "linear_volume_ratio_at_20pct_shortening": 0.964483,
+            "linear_volume_error_pct": -3.552,
+            "linear_lateral_area_ratio": 1.2056,
+            "isochoric_lateral_area_ratio": 1.25
+          },
+          {
+            "poisson_nu": 0.5,
+            "linear_volume_ratio_at_20pct_shortening": 0.968,
+            "linear_volume_error_pct": -3.2,
+            "linear_lateral_area_ratio": 1.21,
+            "isochoric_lateral_area_ratio": 1.25
+          }
+        ],
+        "max_abs_det_Fa_error": 4.4408921e-16
+      },
+      "gate": "det(F_a)=1 for lambda_a in [0.6,0.9]; linear-elastic 20 % shortening at nu<=0.45 loses >2 % volume (fails a 2 % volume gate)",
+      "verdict": "go",
+      "interpretation": "F_a = lam m x m + lam^-1/2 (I-m x m) is exactly isochoric: det error 4.4e-16 and the transverse area grows 1/lam (1.25x at 20% shortening). Small-strain lateral contraction at nu=0.45 reaches only area 1.188 and loses ~4.95% volume at 20% stroke, so a linear-stiffness bulge cannot meet a 2% volume gate by itself.  The multiplicative frame makes activation one scalar rest-length change and yields the exact isochoric plateau.  Prototype still must show the passive solve attains it and stays stable at a=1.",
+      "limitations": "No solve performed: assumes the passive elastic response carries F_e; large-activation stability is the M01 prototype gate.",
+      "wall_s": 0.2043
+    },
+    {
+      "id": "P02",
+      "approach_ids": [
+        "M02",
+        "M12"
+      ],
+      "status": "run",
+      "title": "Spectral compression of a synthetic muscle->skin operator (16 muscles, 2048 skin verts, ell sweep)",
+      "metrics": {
+        "V": 2048,
+        "n_muscles": 16,
+        "smoothing_sweep": [
+          {
+            "ell": 0.0,
+            "ranks_for_energy": {
+              "0.9": 14,
+              "0.95": 15,
+              "0.99": 16,
+              "0.999": 16
+            },
+            "s1_over_s16": 1.776,
+            "singular_values": [
+              4.37,
+              4.22,
+              4.0,
+              3.67,
+              3.61,
+              3.59,
+              3.54,
+              3.5,
+              3.49,
+              3.41,
+              3.35,
+              3.25,
+              3.21,
+              2.94,
+              2.67,
+              2.46
+            ]
+          },
+          {
+            "ell": 0.01,
+            "ranks_for_energy": {
+              "0.9": 14,
+              "0.95": 15,
+              "0.99": 16,
+              "0.999": 16
+            },
+            "s1_over_s16": 1.918,
+            "singular_values": [
+              3.99,
+              3.84,
+              3.61,
+              3.29,
+              3.28,
+              3.26,
+              3.19,
+              3.15,
+              3.15,
+              3.05,
+              2.98,
+              2.87,
+              2.82,
+              2.56,
+              2.29,
+              2.08
+            ]
+          },
+          {
+            "ell": 0.03,
+            "ranks_for_energy": {
+              "0.9": 13,
+              "0.95": 14,
+              "0.99": 16,
+              "0.999": 16
+            },
+            "s1_over_s16": 2.735,
+            "singular_values": [
+              3.01,
+              2.85,
+              2.6,
+              2.58,
+              2.38,
+              2.33,
+              2.26,
+              2.25,
+              2.09,
+              1.96,
+              1.93,
+              1.75,
+              1.73,
+              1.56,
+              1.31,
+              1.1
+            ]
+          },
+          {
+            "ell": 0.06,
+            "ranks_for_energy": {
+              "0.9": 11,
+              "0.95": 13,
+              "0.99": 15,
+              "0.999": 16
+            },
+            "s1_over_s16": 4.764,
+            "singular_values": [
+              2.25,
+              2.04,
+              2.0,
+              1.76,
+              1.75,
+              1.66,
+              1.4,
+              1.35,
+              1.2,
+              1.11,
+              0.962,
+              0.843,
+              0.771,
+              0.762,
+              0.627,
+              0.473
+            ]
+          },
+          {
+            "ell": 0.12,
+            "ranks_for_energy": {
+              "0.9": 8,
+              "0.95": 10,
+              "0.99": 14,
+              "0.999": 16
+            },
+            "s1_over_s16": 11.17,
+            "singular_values": [
+              1.73,
+              1.62,
+              1.19,
+              1.09,
+              1.0,
+              0.999,
+              0.601,
+              0.566,
+              0.491,
+              0.455,
+              0.335,
+              0.309,
+              0.266,
+              0.243,
+              0.224,
+              0.155
+            ]
+          }
+        ],
+        "rank_at_ell_0p03": {
+          "0.9": 13,
+          "0.95": 14,
+          "0.99": 16,
+          "0.999": 16
+        },
+        "truncation_relative_L2_at_ell_0p03": {
+          "2": 0.886773,
+          "4": 0.865285,
+          "6": 0.68376,
+          "8": 0.492298,
+          "10": 0.480694,
+          "12": 0.436866,
+          "16": 0.0
+        },
+        "flops_direct_per_frame": 65536,
+        "flops_lowrank_99pct_per_frame": 66048,
+        "bytes_direct_f32": 262144,
+        "bytes_lowrank_99pct_f32": 263168
+      },
+      "gate": "rank for >=99% operator energy <=60% of muscle count AND truncation error <=2% at that rank",
+      "verdict": "no-go for the naive basis; conditional on a measured real operator",
+      "interpretation": "Synthetic localized per-muscle fields are NOT low-rank: at ell=0.03 the 99% energy rank is 16 of 16 (95% at 14), truncation error at 8 modes is 0.492, and low-rank storage is 1.0x direct bytes.  Only strong global coupling (ell=0.12) pulls 95% energy to rank 10 of 16.  So a K-SVD/SVD 'bake-free basis compression' must be justified on a real cooked operator; do not assume it.  Nested truncation is still a clean LOD axis, but with this spectrum an 8-mode crowd LOD would lose ~50% of the displacement.",
+      "limitations": "Synthetic geometry, Gaussian low-pass stands in for elastic coupling; no real mesh, contact or volume constraint; 12 columns of truncation measured only at ell=0.03.",
+      "wall_s": 0.05144
+    },
+    {
+      "id": "P03",
+      "approach_ids": [
+        "M03"
+      ],
+      "status": "run",
+      "title": "Streamfunction bulge operator: divergence-free analytic volume-preserving muscle bulge",
+      "metrics": {
+        "grid": [
+          321,
+          161
+        ],
+        "sigma_x": 0.06,
+        "sigma_r": 0.035,
+        "max_abs_discrete_divergence": 2.3715074e-09,
+        "side_flux": -0.83720608,
+        "cap_flux_sum": 0.83685258,
+        "closure_relative": -0.00042223731,
+        "mean_axial_strain_per_A": 724.839,
+        "mean_radial_strain_per_A": -362.573,
+        "axial_to_radial_ratio": -1.9992,
+        "belly_peak_ur_per_A": -288.789,
+        "peak_over_mean_radial": 22.757,
+        "amplitude_for_2mm_belly_bulge": -6.9254747e-06,
+        "axial_shortening_pct_for_2mm_belly_bulge": 0.502
+      },
+      "gate": "max |div u| <= 1e-6 (grid units), closure |flux| <= 1% of side flux, mean axial strain = -2 * mean radial strain within 1%",
+      "verdict": "go",
+      "interpretation": "An axisymmetric streamfunction gives an analytic, solver-free bulge: max discrete divergence 2.4e-09, closed-surface flux residual 4.22e-04 relative to the side flux, mean axial/radial strain = -1.999 (isochoric requires -2).  It is a quadrupole, unlike the source/sink doublet which is divergence-free too but has zero lateral field at the belly midplane (it is axial transport).  The peak is 22.8x the mean radial strain (localisation), so sigma_x is the shape knob: a 2 mm belly bulge with sigma_x=6 cm implies ~-0.50% mean shortening.  Cost is O(verts) per muscle kernel and the field is exact inside, not a solved equilibrium.",
+      "limitations": "Ideal homogeneous infinite medium, axisymmetric; no boundary/fascia; not a stress equilibrium (a kinematic field), so it must be blended with the elastic solver, not replace it wholesale.",
+      "wall_s": 0.004714
+    },
+    {
+      "id": "P04",
+      "approach_ids": [
+        "M04"
+      ],
+      "status": "run",
+      "title": "Anisotropic splat count for a smooth flat-top contraction bulge profile (1-D fit)",
+      "metrics": {
+        "fit_rows": [
+          {
+            "k": 1,
+            "relative_L2_error": 0.714802
+          },
+          {
+            "k": 2,
+            "relative_L2_error": 0.698106
+          },
+          {
+            "k": 3,
+            "relative_L2_error": 0.0981547
+          },
+          {
+            "k": 4,
+            "relative_L2_error": 0.0793204
+          },
+          {
+            "k": 6,
+            "relative_L2_error": 0.0166389
+          },
+          {
+            "k": 8,
+            "relative_L2_error": 0.00566085
+          }
+        ],
+        "first_k_within_5pct": 6
+      },
+      "gate": "<=4 anisotropic lobes per muscle reach <=5 % bulge-profile L2 error",
+      "verdict": "conditional",
+      "interpretation": "A single isotropic Gaussian lobe leaves 71.5% L2 error on the smooth flat-top belly profile; k=6 equal-width isotropic-lobe Gaussians reach <=5% (k=4 still leaves 7.9%).  So a single bulge sphere is not a crowd model; either anisotropic/variable-width lobes (untested here) or >=6 lobes per muscle would be the budget.  Direction/normal fidelity and perspective error are untested.",
+      "limitations": "1-D profile only; uniform-width Gaussian lobes with fixed centres; splat direction field not modelled.",
+      "wall_s": 0.0003958
+    },
+    {
+      "id": "P05",
+      "approach_ids": [
+        "M05",
+        "M10"
+      ],
+      "status": "run",
+      "title": "XPBD compound probe: 20 % fibre shortening on a 2-D rectangular bag with one global area constraint",
+      "metrics": {
+        "n_vertices": 48,
+        "area0": 0.0032,
+        "sweep_rows": [
+          {
+            "sweeps": 1,
+            "max_edge_residual_rel": 0.250038,
+            "area_error_rel": 7.48798e-07,
+            "height_ratio_vs_rest": 1.0017
+          },
+          {
+            "sweeps": 2,
+            "max_edge_residual_rel": 0.24999,
+            "area_error_rel": 3.6342e-07,
+            "height_ratio_vs_rest": 1.0029
+          },
+          {
+            "sweeps": 4,
+            "max_edge_residual_rel": 0.24937,
+            "area_error_rel": 2.87065e-07,
+            "height_ratio_vs_rest": 1.0049
+          },
+          {
+            "sweeps": 8,
+            "max_edge_residual_rel": 0.237528,
+            "area_error_rel": 3.20835e-07,
+            "height_ratio_vs_rest": 1.009
+          },
+          {
+            "sweeps": 16,
+            "max_edge_residual_rel": 0.191522,
+            "area_error_rel": 4.55437e-07,
+            "height_ratio_vs_rest": 1.0175
+          },
+          {
+            "sweeps": 32,
+            "max_edge_residual_rel": 0.124363,
+            "area_error_rel": 6.26583e-07,
+            "height_ratio_vs_rest": 1.0361
+          },
+          {
+            "sweeps": 64,
+            "max_edge_residual_rel": 0.0892267,
+            "area_error_rel": 5.59586e-07,
+            "height_ratio_vs_rest": 1.0718
+          },
+          {
+            "sweeps": 128,
+            "max_edge_residual_rel": 0.0593128,
+            "area_error_rel": 2.73214e-07,
+            "height_ratio_vs_rest": 1.1246
+          },
+          {
+            "sweeps": 256,
+            "max_edge_residual_rel": 0.0324016,
+            "area_error_rel": 8.11976e-08,
+            "height_ratio_vs_rest": 1.1815
+          },
+          {
+            "sweeps": 512,
+            "max_edge_residual_rel": 0.012774,
+            "area_error_rel": 1.25882e-08,
+            "height_ratio_vs_rest": 1.2268
+          },
+          {
+            "sweeps": 1024,
+            "max_edge_residual_rel": 0.00266527,
+            "area_error_rel": 5.47938e-10,
+            "height_ratio_vs_rest": 1.2511
+          }
+        ],
+        "edge_residual_at_16_sweeps": 0.191522,
+        "first_sweeps_edge_residual_within_1pct": 1024
+      },
+      "gate": "<=16 Gauss-Seidel sweeps to area error <=0.5% AND edge residual <=1% (WGSL 16-32 iteration budget)",
+      "verdict": "no-go at 16 sweeps (linear convergence needs ~1024)",
+      "interpretation": "The global area projection resets the area error to ~0 every sweep, so area error is NOT the convergence signal; the edge residual is.  At 16 sweeps max edge residual is still 19.2% and the bag has bulged to height ratio 1.018.  Alternating Gauss-Seidel converges linearly: it needs 1024 sweeps for <=1% edge residual (height ratio 1.25 -- isochoric).  A naive PBD compound is therefore a NO-GO at a 16-32 iteration budget; damping, Anderson acceleration or a direct volume solve would be required.  The area constraint itself is feasible (isoperimetric check) and stable.",
+      "limitations": "2-D polygon with a single global area constraint, no compliance, no inertia/damping, no 3-D volume, no tet topology.",
+      "wall_s": 1.244
+    },
+    {
+      "id": "P06",
+      "approach_ids": [
+        "M08"
+      ],
+      "status": "run",
+      "title": "MPM/APIC particle-grid roundtrip on an affine velocity field (1-D, quadratic B-spline vs linear)",
+      "metrics": {
+        "quadratic": {
+          "order": 2,
+          "max_abs_vp_error": 7.1054274e-15,
+          "max_abs_Cp_error": 6.4392935e-15
+        },
+        "linear": {
+          "order": 1,
+          "max_abs_vp_error": 1.4210855e-14,
+          "max_abs_Cp_error": 1.4210855e-14
+        }
+      },
+      "gate": "affine G2P roundtrip error <=1e-12 for quadratic B-spline + APIC (and check whether linear B-spline is worse)",
+      "verdict": "go for affine exactness; not a linear-vs-quadratic discriminator",
+      "interpretation": "With the +0.5-staggered quadratic B-spline lattice, APIC reproduces an affine field to 7.1e-15 (v) / 6.4e-15 (C).  Linear B-splines + APIC are also affine-exact here (1.4e-14), so affine exactness does NOT discriminate linear from quadratic weights; the difference is C1 smoothness/energy behaviour, which was not tested.  MPM/wavelet tissue is numerically viable on paper; the real cost (P2G/G2P, plasticity, slicing) is untested and this remains a high-risk bet.",
+      "limitations": "1-D, no internal forces, no transfer of stress, no boundary; only the affine conservation property is demonstrated.",
+      "wall_s": 0.002593
+    },
+    {
+      "id": "P07",
+      "approach_ids": [
+        "M09"
+      ],
+      "status": "run",
+      "title": "SDF-layer skin sliding: 5 mm tangential shift with and without radial re-projection on a sphere",
+      "metrics": {
+        "R_m": 0.1,
+        "delta_m": 0.005,
+        "area_before_m2": 0.025001192,
+        "area_after_reprojected_ratio": 0.99875674,
+        "area_after_raw_ratio": 1.0012536,
+        "max_radial_excursion_mm": 0.12492,
+        "offset_layer_area_after_ratio": 0.99887212
+      },
+      "gate": "re-projected slide area drift <=0.2% at delta/R=0.05 (O(delta^2) expected); radial excursion of the raw tangent move bounded",
+      "verdict": "go (with re-projection mandatory; drift is O(delta^2), not zero)",
+      "interpretation": "Re-projecting a 5 mm tangential slide back onto the implicit surface leaves an area drift of 1.24e-03 relative (delta/R=0.05, O(delta^2)); without re-projection the slide lifts the surface by 0.125 mm and the area drift is 1.25e-03 relative.  So a tangent-slip chart on an SDF layer is kinematic and cheap, and re-projection is what keeps the layer on the surface -- but area is only approximately preserved at finite slide.  Offset layers behave similarly (1.13e-03).",
+      "limitations": "Analytic sphere, no friction cone, no tether restore, no real SDF; only the kinematic geometric identity is demonstrated.",
+      "wall_s": 0.002132
+    },
+    {
+      "id": "P08",
+      "approach_ids": [
+        "M11"
+      ],
+      "status": "run",
+      "title": "Identifiability of (k, c, T_max) from 3 relaxation observables of a 1-DOF damped actuator",
+      "metrics": {
+        "base_k_c_T": [
+          100.0,
+          2.0,
+          1.0
+        ],
+        "observables": {
+          "peak": 0.017292455,
+          "t_peak_s": 0.315,
+          "second_over_first_peak": 0.802555
+        },
+        "normalised_jacobian_singular_values": [
+          7.9921,
+          1.00213,
+          0.105692
+        ],
+        "condition_number": 75.62
+      },
+      "gate": "condition number of the scaled Jacobian <=30 so (k,c,T_max) are identifiable from the chosen observables",
+      "verdict": "conditional",
+      "interpretation": "With (peak, t_peak, second/first peak ratio) the normalised Jacobian has singular values (7.99, 1.00, 0.11) and condition number 75.6.  Peak alone cannot separate stiffness from T_max (they enter the same static displacement); the decay observables are what identify c.  A calibration design must pick observables by this condition-number test before fitting 10+ parameters.",
+      "limitations": "Linear 1-DOF mass-spring, no volume/contact; only the identifiability method is demonstrated; values are synthetic.",
+      "wall_s": 0.08928
+    },
+    {
+      "id": "P09",
+      "approach_ids": [
+        "M13"
+      ],
+      "status": "run",
+      "title": "Float32 summation order sensitivity for 1296 per-tet force terms",
+      "metrics": {
+        "n": 1296,
+        "float64_reference": 18.01262,
+        "numpy_pairwise_f32": 18.012619,
+        "sequential_f32": 18.012625,
+        "kahan_f32": 18.012621,
+        "pairwise_abs_err": 1.1401717e-06,
+        "sequential_abs_err": 3.8146973e-06,
+        "kahan_abs_err": 7.6717697e-07,
+        "random_permutation_spread": 0.00010871887,
+        "spread_in_ulp": 57.0,
+        "n_permutations": 200
+      },
+      "gate": "order-induced spread <= 1 ulp if a state digest must be stable across atomics; otherwise use fixed-order reductions or fixed point",
+      "verdict": "go",
+      "interpretation": "Sequential float32 accumulation spreads over 57.0 ulp across 200 input permutations (1.09e-04 absolute on |sum|=18.01) while the float64 reference sits 1.14e-06 from numpy's pairwise float32 sum.  Any GPU reduction whose order depends on scheduling (atomics, workgroup count) can therefore flip a bit-exact state digest.  The deterministic-timeline bet must fix reduction order/segmentation (or use integer fixed point) and gate on equal digests.",
+      "limitations": "CPU numpy float32, not a GPU; magnitude is synthetic; no actual digest computed.",
+      "wall_s": 0.166
+    },
+    {
+      "id": "P10",
+      "approach_ids": [
+        "M14"
+      ],
+      "status": "run",
+      "title": "Point-Jacobi vs 3x3 block-Jacobi PCG on heterogeneous hex8 elasticity (7^3 nodes, 375 free DOF)",
+      "metrics": {
+        "free_dof": 375,
+        "cg_iterations_point_jacobi": 23,
+        "cg_iterations_block_jacobi": 23,
+        "iteration_ratio": 1.0,
+        "residual_point": 8.5721109e-07,
+        "residual_block": 5.4448959e-07
+      },
+      "gate": "block-Jacobi needs <=50% of point-Jacobi CG iterations at the same residual tolerance",
+      "verdict": "null result on this assembly (block==point); untested on a real tangent",
+      "interpretation": "Point Jacobi took 23 PCG iterations and 3x3 block Jacobi took 23 (ratio 1.00) on a heterogeneous-E hex8 elasticity system at rtol 1e-6.  On this isotropic-element assembly the nodal 3x3 diagonal blocks turn out to be scalar multiples of the identity, so block Jacobi collapses to point Jacobi.  The preconditioner question is therefore NOT answered: only a deformed Neo-Hookean tangent with non-scalar nodal blocks (or coloured Gauss-Seidel / hierarchical basis) is a valid test.",
+      "limitations": "Linear small-strain hex8 with heterogeneous E, 375 free DOF, single RHS; not the Neo-Hookean implicit system or a real muscle cage.",
+      "wall_s": 0.152
+    },
+    {
+      "id": "P11",
+      "approach_ids": [
+        "M16"
+      ],
+      "status": "run",
+      "title": "Synthetic predictive twin: 5 joint angles -> 24 muscle activations, ridge regression",
+      "metrics": {
+        "order_1": {
+          "in_distribution_rmse": 0.0372873,
+          "extrapolation_rmse": 0.227455,
+          "n_features": 6
+        },
+        "order_2": {
+          "in_distribution_rmse": 0.037994,
+          "extrapolation_rmse": 0.212543,
+          "n_features": 21
+        }
+      },
+      "gate": "in-distribution activation RMSE <=0.05 (5%) and extrapolation RMSE <=0.10 with <=100 parameters",
+      "verdict": "conditional",
+      "interpretation": "On a synthetic smooth activation map, linear features give in-distribution RMSE 0.037 / extrapolation 0.227; quadratic features 0.038 / 0.213.  The twin can be tiny, but extrapolation degrades sharply; the deployment gate must include poses outside the training envelope and a residual residual solver.  This says nothing about real biomechanics until owned capture data exists.",
+      "limitations": "Synthetic target function, no real EMG/mocap, no noise model; 5 joints, 24 muscles.",
+      "wall_s": 0.0009117
+    },
+    {
+      "id": "P12",
+      "approach_ids": [
+        "M18"
+      ],
+      "status": "run",
+      "title": "Harmonic muscle weight fields on a 30x20 grid graph with 8 seeded regions",
+      "metrics": {
+        "n_unknown": 528,
+        "partition_of_unity_max_err": 3.3306691e-15,
+        "min_weight": 5.88893e-05,
+        "max_weight": 0.933176,
+        "max_weight_on_other_seeds": 0.0
+      },
+      "gate": "partition of unity to 1e-9, weights in [0,1], zero on foreign seeds, seam-free by construction",
+      "verdict": "go",
+      "interpretation": "Solving one Laplace problem per muscle seed gives partition-of-unity weights (max error 3.3e-15) with weights in [0.000, 0.933] and exact zero on foreign seeds.  This is a deterministic, seam-free, GPU-solvable authoring route for per-muscle skin weights that needs only seeds + a graph/mesh Laplacian.",
+      "limitations": "2-D grid graph, not a 3-D surface/volume; Dirichlet seeds only; no thickness or symmetry constraints.",
+      "wall_s": 0.1667
+    }
+  ],
+  "unrun": [
+    {
+      "id": "U01",
+      "approach_ids": [
+        "M06"
+      ],
+      "status": "unrun",
+      "title": "thin-shell skin (membrane + bending) vs tet volume tier"
+    },
+    {
+      "id": "U02",
+      "approach_ids": [
+        "M07"
+      ],
+      "status": "unrun",
+      "title": "Cosserat / discrete elastic rods for slender muscles and fascia bands"
+    },
+    {
+      "id": "U03",
+      "approach_ids": [
+        "M10"
+      ],
+      "status": "unrun",
+      "title": "tension-only fascia graph with unilateral constraint and 8 mm slide limit"
+    },
+    {
+      "id": "U04",
+      "approach_ids": [
+        "M14"
+      ],
+      "status": "unrun",
+      "title": "block / coloured preconditioner on the real deformed Neo-Hookean tangent"
+    },
+    {
+      "id": "U05",
+      "approach_ids": [
+        "M15"
+      ],
+      "status": "unrun",
+      "title": "shape-matching cluster elasticity on the anatomy cage"
+    },
+    {
+      "id": "U06",
+      "approach_ids": [
+        "M17"
+      ],
+      "status": "unrun",
+      "title": "neural reduced operator on owned motion data"
+    },
+    {
+      "id": "U07",
+      "approach_ids": [
+        "M19"
+      ],
+      "status": "unrun",
+      "title": "buckling micro-wrinkle eigenmodes from compression"
+    },
+    {
+      "id": "U08",
+      "approach_ids": [
+        "M20"
+      ],
+      "status": "unrun",
+      "title": "event-driven Hertzian contact dent + 1-D wave"
+    },
+    {
+      "id": "U09",
+      "approach_ids": [
+        "M21"
+      ],
+      "status": "unrun",
+      "title": "fascia anisotropic orientation-tensor field"
+    },
+    {
+      "id": "U10",
+      "approach_ids": [
+        "M02",
+        "M12"
+      ],
+      "status": "unrun",
+      "title": "SVD / nested modal LOD on a REAL cooked muscle->skin operator"
+    },
+    {
+      "id": "U11",
+      "approach_ids": [
+        "M16"
+      ],
+      "status": "unrun",
+      "title": "predictive twin on real joint-angle / activation data (P11 is synthetic only)"
+    },
+    {
+      "id": "U12",
+      "approach_ids": [
+        "M08"
+      ],
+      "status": "unrun",
+      "title": "MPM dynamics: energy, cost, surface extraction (P06 only proves the affine roundtrip)"
+    }
+  ]
+}

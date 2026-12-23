@@ -1,0 +1,19 @@
+{
+  "adapter": "llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan)",
+  "h_rest_m": 1.750000,
+  "skin_vertices": 1368,
+  "cage_vertices": 599,
+  "tets": 1096,
+  "settle_seconds": 0.534,
+  "rows": ["lbs (skinning only)", "solved cage (raw, with gravity sag)", "genny (skinning + tissue correction)"],
+  "shots": [
+    {"shot": "tpose", "end_frame": 12, "seconds": 0.603, "finite": true, "genny_vs_lbs_max_mm": 3.363, "genny_vs_lbs_rms_mm": 0.983},
+    {"shot": "bicep_curl_hold", "end_frame": 36, "seconds": 0.817, "finite": true, "genny_vs_lbs_max_mm": 49.805, "genny_vs_lbs_rms_mm": 8.995},
+    {"shot": "squat_hold", "end_frame": 36, "seconds": 0.792, "finite": true, "genny_vs_lbs_max_mm": 99.778, "genny_vs_lbs_rms_mm": 13.918},
+    {"shot": "run_cycle_phase00", "end_frame": 32, "seconds": 0.771, "finite": true, "genny_vs_lbs_max_mm": 85.015, "genny_vs_lbs_rms_mm": 15.525},
+    {"shot": "run_cycle_phase04", "end_frame": 36, "seconds": 0.790, "finite": true, "genny_vs_lbs_max_mm": 70.020, "genny_vs_lbs_rms_mm": 16.432},
+    {"shot": "run_cycle_phase08", "end_frame": 40, "seconds": 0.867, "finite": true, "genny_vs_lbs_max_mm": 73.905, "genny_vs_lbs_rms_mm": 15.180},
+    {"shot": "run_cycle_phase12", "end_frame": 44, "seconds": 0.857, "finite": true, "genny_vs_lbs_max_mm": 70.019, "genny_vs_lbs_rms_mm": 16.444}
+  ],
+  "total_seconds": 7.490
+}

@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! One character walks, turns left, turns around, jogs and stops, twice from
 //! the same wishes: left the looping-clip baseline ("before"), right the
@@ -166,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     clips.iter_mut().for_each(|c| c.1 = c.1.scaled(k));
     eprintln!("person: {:.2} m, motion scaled by {k:.3}", person.height_m);
     let teal = [0.0, 0.62, 0.55];
-    person.set_outfit(Outfit { top: [1.0, 0.05, 0.32], bottom: [0.035, 0.03, 0.10], shoes: teal, hair_color: [0.02, 0.012, 0.05], sleeves: Sleeves::Short, legs: Legs::Long, hair: Hair::Short, barefoot: false });
+    person.set_outfit(Outfit { top: [1.0, 0.05, 0.32], bottom: [0.035, 0.03, 0.10], shoes: teal, hair_color: [0.02, 0.012, 0.05], sleeves: Sleeves::Short, legs: Legs::Long, hair: Hair::Short, barefoot: false, plain: false });
     let colors = person.vertex_colors();
     let mut walkers = [(); 2].map(|_| Walker::new(&person, &skel).expect("checked above"));
     let mut db = Database::build(skel, &clips, Weights::default());

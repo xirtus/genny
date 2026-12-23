@@ -1,6 +1,6 @@
 # foreplay-anatomy
 
-**GPL-3.0 · no external assets**
+**ENGINE R&D · MPL-2.0 · no external assets**
 
 `foreplay-anatomy` deterministically grows a stylized-but-anatomically-grounded
 internal human anatomy from 64 bytes of character DNA: an adult T-pose skeleton
@@ -282,7 +282,7 @@ unit tests + 11 integration tests + 1 doctest, all passing.
 ## Provenance & references
 
 All code, landmark vocabulary, tables, radii, proportions and math in this
-crate are original to Genny (GPL-3.0 here; also in Foreplay under MPL-2.0). No geometry, textures, code or data
+crate are original to Foreplay (MPL-2.0). No geometry, textures, code or data
 were copied from Z-Anatomy, BodyParts3D, SMPL or any other asset.
 
 Ideas only (cited for context, not code/data):
@@ -299,7 +299,7 @@ Ideas only (cited for context, not code/data):
 * Z-Anatomy (<https://www.z-anatomy.com/>) — public anatomy-atlas *landmark
   naming concepts* only; our 79-kind table, positions and meshes are our own.
 
-License: GNU GPL v3 (`LICENSE` at repository root).
+License: Mozilla Public License 2.0 (`LICENSE` at repository root).
 
 ## Files
 

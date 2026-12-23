@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Procedural body motion on Genny's skeleton: idle, walk, run.
 //!
@@ -14,7 +15,7 @@ const X: [f32; 3] = [1.0, 0.0, 0.0];
 const Y: [f32; 3] = [0.0, 1.0, 0.0];
 const Z: [f32; 3] = [0.0, 0.0, 1.0];
 /// Humerus from T-pose down to the side.
-const ARMS_DOWN_DEG: f32 = 78.0;
+const ARMS_DOWN_DEG: f32 = 81.0;
 use std::f32::consts::{PI, TAU};
 
 /// A looping body motion.
@@ -86,19 +87,25 @@ pub fn curl_fingers(p: &mut PoseSpec, amount: f32) {
 
 /// [`curl_fingers`] for one hand.
 pub fn curl_hand(p: &mut PoseSpec, side: Side, amount: f32) {
+    bend_fingers(p, side, [amount; 5]);
+}
+
+/// [`curl_hand`] with an amount for each finger, from the thumb to the little
+/// finger.
+pub fn bend_fingers(p: &mut PoseSpec, side: Side, amounts: [f32; 5]) {
     for (finger, more) in [(2, 0.8), (3, 0.95), (4, 1.05), (5, 1.15)] {
         for (bone, degrees) in [("proximal", 62.0), ("middle", 78.0), ("distal", 45.0)] {
             p.rotate_side(
                 &format!("finger_{bone}_{finger}"),
                 side,
                 Z,
-                -degrees * more * amount,
+                -degrees * more * amounts[finger - 1],
             );
         }
     }
-    p.rotate_side("metacarpal_1", side, X, 25.0 * amount);
-    p.rotate_side("finger_proximal_1", side, Y, 25.0 * amount);
-    p.rotate_side("finger_distal_1", side, Y, 40.0 * amount);
+    p.rotate_side("metacarpal_1", side, X, 25.0 * amounts[0]);
+    p.rotate_side("finger_proximal_1", side, Y, 25.0 * amounts[0]);
+    p.rotate_side("finger_distal_1", side, Y, 40.0 * amounts[0]);
 }
 
 fn relaxed_arms(p: &mut PoseSpec, swing: [f32; 2], elbow: f32) {
@@ -108,7 +115,17 @@ fn relaxed_arms(p: &mut PoseSpec, swing: [f32; 2], elbow: f32) {
         for b in ["ulna", "radius"] {
             p.rotate_side(b, side, Y, -elbow);
         }
+        // At rest a hand hangs in line with the forearm.
+        p.rotate_side("carpal_proximal", side, Y, 13.0);
     }
+}
+
+/// The scans stand with the head poked forward, as people do in a scanner.
+/// This brings it back over the shoulders and keeps the gaze level.
+fn stand_tall(p: &mut PoseSpec) {
+    p.rotate("thoracic_4", X, -5.0);
+    p.rotate("cervical_7", X, -7.0);
+    p.rotate("cervical_2", X, 12.0);
 }
 
 fn idle(phase: f32) -> PoseSpec {
@@ -117,9 +134,10 @@ fn idle(phase: f32) -> PoseSpec {
     p.root_translation = [0.0, -0.004 + 0.002 * breath, 0.0];
     p.rotate("thoracic_4", X, -1.0 * breath);
     p.rotate("cervical_5", X, 2.0 + 0.6 * breath);
-    // Weight a little on the left leg.
-    p.rotate_sym("femur", Z, 2.0);
-    relaxed_arms(&mut p, [3.0 + 1.0 * breath, 3.0 + 1.0 * breath], 12.0);
+    // Feet under the hips.
+    p.rotate_sym("femur", Z, -0.5);
+    stand_tall(&mut p);
+    relaxed_arms(&mut p, [3.0 + 1.0 * breath, 3.0 + 1.0 * breath], 9.0);
     p
 }
 
@@ -127,6 +145,7 @@ fn walk(asset: &AnatomyAsset, phase: f32) -> PoseSpec {
     let mut p = PoseSpec::rest();
     let w = TAU * phase;
     let thigh = segment_length(asset, "femur.L").unwrap_or(0.41);
+    stand_tall(&mut p);
     // Two dips per stride (double support), highest at mid-stance.
     let bob = 0.018 * (thigh / 0.41) * (2.0 * w).cos();
     p.root_translation = [0.0, bob - 0.012, 0.0];
