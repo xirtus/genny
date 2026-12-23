@@ -1,10 +1,14 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Named people with scanned faces ([`SCAN_CAST`]). They are invented: each
 //! face is an average of many scans plus random numbers, nobody's likeness.
 //! An entry never changes once it is in the list, so games can rely on it.
 
+use crate::body_fit::BodyPreset;
+use crate::body_shape::BodyShape;
+use crate::face_fit::Likeness;
 use crate::person::{Person, PersonError, PersonRecipe};
 use crate::scan_face::{ScanFaces, ScanGroup};
 use crate::scan_feature::ScanFeature::{self, *};
@@ -239,11 +243,9 @@ impl ScanPerson {
         }
     }
 
-    /// Builds them.
-    ///
-    /// # Errors
-    /// If the anatomy fit fails.
-    pub fn person(&self) -> Result<Person, PersonError> {
+    /// Their face, as numbers for [`ScanFaces`] (to mix it with others, see [`crate::face_mix`]).
+    #[must_use]
+    pub fn face_numbers(&self) -> Vec<f32> {
         let recipe = self.recipe();
         let faces = ScanFaces::builtin();
         let mut face;
@@ -258,6 +260,41 @@ impl ScanPerson {
             }
         }
         faces.shape(&mut face, self.shape);
-        Person::with_scan_face(&recipe, &face)
+        face
+    }
+
+    /// The same person as numbers only, to mix with others ([`crate::face_mix::mix_people`]).
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn likeness(&self) -> Result<Likeness, PersonError> {
+        let (p, r) = (self.person()?, self.recipe());
+        // what the survey's measurements add to a body of their mass
+        let real = r.mass_kg.map_or(BodyShape::SCAN, |kg| BodyShape::SCAN.plus(&crate::measured::correction(r.sex, r.height_m, kg), r.measured.min(1.0)));
+        Ok(Likeness {
+            body: BodyPreset {
+                name: self.name.into(),
+                sex: r.sex,
+                height_m: r.height_m,
+                mass_kg: p.mass_kg,
+                body_fat: r.body_fat,
+                scan: Some(p.body_coefficients),
+                shape: real,
+                head_size: r.head_size,
+                sculpt: r.sculpt,
+                measured: r.measured,
+                wrap: None,
+            },
+            face: self.face_numbers(),
+            skin_tone: Some(self.skin_tone),
+        })
+    }
+
+    /// Builds them.
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn person(&self) -> Result<Person, PersonError> {
+        Person::with_scan_face(&self.recipe(), &self.face_numbers())
     }
 }

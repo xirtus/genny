@@ -3,9 +3,9 @@ name = "foreplay-motion"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-license = "GPL-3.0-only"
-description = "Data-driven character locomotion for Foreplay: motion matching over our own motion database, inertialized transitions, foot locking IK, measured against a looping-clip baseline"
-repository = "https://github.com/xirtus/genny"
+license = "MPL-2.0"
+description = "Instinct, procedural animation for Foreplay: fighting, swimming and walking moves made without clips, joints with a sense of strain, motion matching over our own motion database, inertialized transitions, foot locking IK, measured against a looping-clip baseline"
+repository = "https://github.com/xirtus/Foreplay"
 publish = false
 
 [dependencies]

@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `foreplay-anatomy` — asset-free procedural internal anatomy for Foreplay.
 //!
@@ -64,6 +65,7 @@ pub mod kinematics;
 pub mod landmarks;
 pub mod pose;
 pub mod rigged;
+pub mod skinning;
 pub mod soa;
 mod skeleton;
 mod skin;

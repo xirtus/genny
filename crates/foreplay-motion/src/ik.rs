@@ -1,12 +1,13 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Foot locking: a planted foot keeps its world position until the motion
 //! lifts it; two-bone leg IK reaches the lock, the foot keeps its animated
 //! orientation, and locks fade in / out so nothing snaps.
 
 use crate::skeleton::{Globals, Leg, Skeleton};
-use bevy_math::{Quat, Vec3};
+use bevy_math::{Mat3, Quat, Vec3};
 
 fn angle_between(a: Vec3, b: Vec3) -> f32 {
     a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0).acos()
@@ -51,6 +52,38 @@ fn two_bone_once(sk: &Skeleton, rot: &mut [Quat], g: &mut Globals, root: Vec3, l
     // Keep the animated foot orientation.
     rot[leg.ankle] = (g.rot[leg.knee].inverse() * foot_global).normalize();
     sk.fk(root, rot, g);
+}
+
+/// Two bones from `joints[0]` to `goal`, the middle joint towards `out`.
+/// Arms rest along ±X with the elbow behind, legs along -Y with the knee ahead.
+pub fn limb(sk: &Skeleton, g: &mut Globals, joints: [usize; 3], goal: Vec3, out: Vec3) {
+    let [a, b, c] = joints;
+    let (l1, l2) = (
+        sk.offsets[b].length(),
+        sk.offsets[c].length(),
+    );
+    let root = g.pos[a];
+    let d = goal - root;
+    let far = d.length().clamp((l1 - l2).abs() + 0.02, (l1 + l2) * 0.9985);
+    let dir = d.normalize_or(Vec3::NEG_Y);
+    let pole = (out - dir * out.dot(dir)).normalize_or(dir.any_orthonormal_vector());
+    let along = (l1 * l1 - l2 * l2 + far * far) / (2.0 * far);
+    let mid = root + dir * along + pole * (l1 * l1 - along * along).max(0.0).sqrt();
+    let end = root + dir * far;
+    let rest = sk.offsets[b].normalize();
+    // The knee points forward (+Z), the elbow back.
+    let front = if rest.y.abs() > 0.5 { pole } else { -pole };
+    let turn = |to: Vec3| {
+        let to = to.normalize();
+        let front = (front - to * front.dot(to)).normalize_or(to.any_orthonormal_vector());
+        let from = Mat3::from_cols(rest, Vec3::Z, rest.cross(Vec3::Z));
+        Quat::from_mat3(&(Mat3::from_cols(to, front, to.cross(front)) * from.transpose()))
+            .normalize()
+    };
+    g.rot[a] = turn(mid - root);
+    g.rot[b] = turn(end - mid);
+    g.pos[b] = mid;
+    g.pos[c] = end;
 }
 
 /// Per-foot lock state.

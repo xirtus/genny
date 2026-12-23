@@ -3,15 +3,17 @@ name = "foreplay-people"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-license = "GPL-3.0-only AND Apache-2.0"
+license = "MPL-2.0 AND Apache-2.0 AND CC-BY-4.0"
 description = "One-call realistic people for Foreplay games: varied adult bodies and faces from Meta's MHR scan basis (Apache-2.0), rigged onto Genny's anatomy skeleton, with walk/run/idle motion and muscle-named face controls"
-repository = "https://github.com/xirtus/genny"
+repository = "https://github.com/xirtus/Foreplay"
 publish = false
 
 [dependencies]
 bevy_math = { workspace = true }
 foreplay-motion = { path = "../foreplay-motion" }
 foreplay-anatomy = { path = "../foreplay-anatomy" }
+foreplay-skin = { path = "../foreplay-skin" }
+foreplay-drape = { path = "../foreplay-drape" }
 
 [dev-dependencies]
 image = { workspace = true }

@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Puts the motion skeleton's pose on another body, every frame.
 //!
@@ -8,6 +9,8 @@
 //! how far each source joint turned from its T-pose, places the hips by leg
 //! length, and solves each leg so that the ankle stands exactly where the
 //! motion's (already locked) foot stands and no sole goes under the floor.
+//! Last come the limits of [`crate::joints`]: an ankle that would bend too far
+//! tips the foot over its ball instead.
 //!
 //! This is the live, per-frame path. Whole-clip retargeting with a report
 //! lives in Polymour (`foreplay-polyamour::kinefx_retarget`).
@@ -15,6 +18,8 @@
 //! Both skeletons must rest in a T-pose, face +Z, with +Y up and +X the
 //! character's left.
 
+use crate::comfort::Body;
+use crate::joints::{Ankle, FOLDED, hold_arm, hold_foot, hold_leg, hold_toes};
 use crate::skeleton::{Globals, Leg, Rig, Skeleton};
 use bevy_math::{Quat, Vec3};
 
@@ -70,6 +75,9 @@ pub struct BodyNames<'a> {
     pub leg: [&'a str; 5],
     /// Upper arm, forearm, the forearm's second bone, hand: body stems.
     pub arm: [&'a str; 4],
+    /// The middle finger's first bone: a hand in line with its forearm points
+    /// there from the wrist. Empty = the hand rests in line already.
+    pub knuckle: &'a str,
     /// Side suffixes of the body: left, right.
     pub sides: [&'a str; 2],
 }
@@ -106,6 +114,7 @@ pub const GENNY: BodyNames<'static> = BodyNames {
     ],
     leg: ["femur", "tibia", "talus", "toe_phalanx_proximal_3", "calcaneus"],
     arm: ["humerus", "ulna", "radius", "carpal_proximal"],
+    knuckle: "finger_proximal_3",
     sides: [".L", ".R"],
 };
 
@@ -140,6 +149,11 @@ pub struct BodyDriver {
     links: Vec<Option<Link>>,
     legs: [BodyLeg; 2],
     arms: Vec<BodyArm>,
+    /// The source's arms: what they hang on, then shoulder, elbow and wrist.
+    src_arms: [Option<(usize, [usize; 3])>; 2],
+    /// The source's joints with what they do in comfort, and who helps whom.
+    comfort: Body,
+    helpers: Vec<Helper>,
     src: Rig,
     /// Source ankle to the ball of the foot, about which it rolls, at rest.
     src_ball: [Vec3; 2],
@@ -182,6 +196,45 @@ pub fn heel_up(hip: Vec3, ankle: Vec3, ball: Vec3, reach: f32) -> f32 {
     high
 }
 
+/// A limb and who shares its work.
+#[derive(Clone, Debug)]
+struct Helper {
+    /// The joints that may hurt, and all that turn for them, top first.
+    limb: Vec<usize>,
+    chain: Vec<usize>,
+    /// Hand or foot, which stays in its place.
+    tip: usize,
+    /// Joints that keep their own turn whatever carries them.
+    keep: Vec<usize>,
+    /// The joints of the back that level the chest again when the pelvis has
+    /// tilted for a leg.
+    back: Vec<usize>,
+}
+
+/// How much of a pelvis' tilt the back takes out again; with the rest the
+/// chest leans away from a high leg, as it does for balance.
+const UPRIGHT: f32 = 0.7;
+
+/// Arms are helped by the collar bone, the back and the pelvis over standing
+/// feet, legs by the pelvis.
+fn helpers(src: &Skeleton, comfort: &Body, rig: &Rig) -> Vec<Helper> {
+    let f = |n: &str| src.find(&[n]);
+    let head = f("Head");
+    let chest = f("LeftShoulder").and_then(|s| src.parents[s]);
+    let back: Vec<usize> = chest.map_or(vec![], |c| comfort.chain(rig.hips, c).into_iter().skip(1).chain([c]).collect());
+    let mut out = vec![];
+    for (w, leg) in ["Left", "Right"].into_iter().zip(&rig.legs) {
+        let j = |n: &str| f(&format!("{w}{n}"));
+        if let (Some(head), Some(arm), Some(fore), Some(hand)) = (head, j("Arm"), j("ForeArm"), j("Hand")) {
+            out.push(Helper { limb: vec![arm, fore], chain: comfort.chain(rig.hips, hand), tip: hand, keep: vec![head, hand, rig.legs[0].ankle, rig.legs[1].ankle], back: vec![] });
+        }
+        let Some(head) = head else { continue };
+        let keep = vec![head, leg.ankle];
+        out.push(Helper { limb: vec![leg.hip], chain: vec![rig.hips, leg.hip, leg.knee], tip: leg.ankle, keep, back: back.clone() });
+    }
+    out
+}
+
 impl BodyDriver {
     /// `None` when either skeleton misses a needed joint.
     pub fn new(src: &Skeleton, names: &BodyNames, bones: Vec<BodyBone>) -> Option<Self> {
@@ -216,6 +269,12 @@ impl BodyDriver {
                     if let Some(l) = links[i].as_mut() {
                         l.align = Quat::from_rotation_arc(line, src.offsets[src_hand].normalize());
                     }
+                }
+                // Bodies are scanned with the hand cocked toward the thumb;
+                // in line with the forearm is where a wrist rests.
+                if let (Some(l), Some(k)) = (links[hand].as_mut(), part(names.knuckle)) {
+                    let palm = (bones[k].head - bones[hand].head).normalize_or(line);
+                    l.align = Quat::from_rotation_arc(palm, src.offsets[src_hand].normalize());
                 }
                 arms.push(BodyArm { upper, fore, twin: part(twin), hand, src_hand });
             }
@@ -260,10 +319,17 @@ impl BodyDriver {
             let end = src.parents.iter().position(|p| *p == Some(l.toe)).map_or(0.0, |e| src.offsets[e].y);
             -(src.offsets[l.toe].y + end)
         };
+        let comfort = Body::human(src);
         Some(Self {
             leg_ratio: body_leg(&legs[0]) / src_leg,
             src_ankle,
             src_ball: rig.legs.map(|l| src.offsets[l.toe]),
+            src_arms: ["Left", "Right"].map(|w| {
+                let [arm, fore, hand] = ["Arm", "ForeArm", "Hand"].map(|j| sf(&format!("{w}{j}")));
+                Some((src.parents[arm?]?, [arm?, fore?, hand?]))
+            }),
+            helpers: helpers(src, &comfort, &rig),
+            comfort,
             arms,
             bones,
             links,
@@ -274,6 +340,14 @@ impl BodyDriver {
             heel_up: [0.0; 2],
             order,
         })
+    }
+
+    /// The same driver without the rest of the body helping a limb that
+    /// hurts, to compare with.
+    #[must_use]
+    pub fn alone(mut self) -> Self {
+        self.helpers.clear();
+        self
     }
 
     /// The driven body's legs, as bone indices.
@@ -294,9 +368,9 @@ impl BodyDriver {
     /// Follow the source pose `g`. `floor` is the source's floor height,
     /// `contact` which feet stand, `dt` the frame time.
     pub fn drive(&mut self, g: &Globals, contact: [bool; 2], floor: f32, dt: f32, pose: &mut BodyPose) {
-        self.copy_turns(g, pose);
+        let eased = self.copy_turns(g, pose);
         // Hips: the middle of the hip joints, height by leg length.
-        let mid = (g.pos[self.src.legs[0].hip] + g.pos[self.src.legs[1].hip]) * 0.5;
+        let mid = (eased.pos[self.src.legs[0].hip] + eased.pos[self.src.legs[1].hip]) * 0.5;
         let ankle_rest = self.bones[self.legs[0].foot].head.y;
         let want = Vec3::new(mid.x, ankle_rest + (mid.y - floor - self.src_ankle) * self.leg_ratio.min(1.0) , mid.z);
         pose.root = Vec3::ZERO;
@@ -362,13 +436,13 @@ impl BodyDriver {
     /// something), at 0 the arms only turn the same way. Legs should be as
     /// long as the source's (`leg_ratio` near 1).
     pub fn copy(&self, g: &Globals, hands: f32, pose: &mut BodyPose) {
-        self.copy_turns(g, pose);
-        let mid = (g.pos[self.src.legs[0].hip] + g.pos[self.src.legs[1].hip]) * 0.5;
+        let eased = self.copy_turns(g, pose);
+        let mid = (eased.pos[self.src.legs[0].hip] + eased.pos[self.src.legs[1].hip]) * 0.5;
         let lift = self.bones[self.legs[0].foot].head.y - self.src_ankle;
         pose.root = Vec3::ZERO;
         self.fk(pose);
         let have = (pose.pos[self.legs[0].thigh] + pose.pos[self.legs[1].thigh]) * 0.5;
-        pose.root = mid + g.rot[self.src.hips] * Vec3::Y * lift - have;
+        pose.root = mid + eased.rot[self.src.hips] * Vec3::Y * lift - have;
         self.fk(pose);
         for k in 0..2 {
             let leg = self.legs[k];
@@ -386,20 +460,72 @@ impl BodyDriver {
         self.finish(pose);
     }
 
-    /// Turns every bone the way its source joints turned.
-    fn copy_turns(&self, g: &Globals, pose: &mut BodyPose) {
+    /// `pose` seen from a frame that stands at `at`, turned by `turn`.
+    pub fn seen_from(&self, at: Vec3, turn: Quat, pose: &mut BodyPose) {
+        let back = turn.inverse();
+        for &i in &self.order {
+            pose.world[i] = (back * pose.world[i]).normalize();
+            if self.bones[i].parent.is_none() {
+                pose.root = back * (pose.pos[i] - at) - self.bones[i].head;
+            }
+        }
+        self.finish(pose);
+    }
+
+    /// Part of the way (`0..1`) from `pose` to another pose of the same body.
+    pub fn mix(&self, to: &BodyPose, share: f32, pose: &mut BodyPose) {
+        pose.root = pose.root.lerp(to.root, share);
+        for (a, b) in pose.world.iter_mut().zip(&to.world) {
+            *a = a.slerp(*b, share);
+        }
+        self.finish(pose);
+    }
+
+    /// Turns every bone the way its source joints turned, as far as a
+    /// person's joints go. Returns the source pose with the pain taken out:
+    /// what a shoulder or a hip cannot do in comfort, collar bone, back and
+    /// pelvis do with it, and the hand or foot stays where it was asked.
+    fn copy_turns(&self, g: &Globals, pose: &mut BodyPose) -> Globals {
         let n = self.bones.len();
         pose.local.resize(n, Quat::IDENTITY);
         pose.world.resize(n, Quat::IDENTITY);
         pose.pos.resize(n, Vec3::ZERO);
+        let mut eased = g.clone();
+        for h in &self.helpers {
+            // A limb in comfort is left exactly as it is.
+            if h.limb.iter().any(|j| self.comfort.pain(g, *j) > 0.0) {
+                let was = eased.rot[self.src.hips];
+                self.comfort.reach(&mut eased, &h.chain, h.tip, g.pos[h.tip], &h.keep);
+                // The back bends over a tilted pelvis, a little in each joint,
+                // and the chest stays nearly upright.
+                let level = was * eased.rot[self.src.hips].inverse();
+                for j in &h.back {
+                    let part = Quat::IDENTITY.slerp(level, UPRIGHT / h.back.len() as f32);
+                    self.comfort.spin(&mut eased, *j, part);
+                }
+                // The eyes stay on what they looked at.
+                if let Some(head) = h.keep.first().filter(|_| !h.back.is_empty()) {
+                    let q = Quat::IDENTITY.slerp(g.rot[*head] * eased.rot[*head].inverse(), 0.8);
+                    self.comfort.spin(&mut eased, *head, q);
+                }
+            }
+        }
+        let rot = &mut eased.rot;
+        for (k, left) in [(0, true), (1, false)] {
+            if let Some((parent, arm)) = self.src_arms[k] {
+                hold_arm(rot, parent, arm, left);
+            }
+            hold_leg(rot, self.src.hips, [self.src.legs[k].hip, self.src.legs[k].knee], left);
+        }
         for &i in &self.order {
             pose.world[i] = match (self.links[i], self.bones[i].parent) {
-                (Some(l), _) => g.rot[l.a].slerp(g.rot[l.b], l.t) * l.align,
+                (Some(l), _) => rot[l.a].slerp(rot[l.b], l.t) * l.align,
                 (None, Some(p)) => pose.world[p],
                 // An unlinked root turns with the hips.
-                (None, None) => g.rot[self.src.hips],
+                (None, None) => rot[self.src.hips],
             };
         }
+        eased
     }
 
     /// Joint positions and local turns from the world turns.
@@ -422,8 +548,35 @@ impl BodyDriver {
     /// motion bends it.
     fn solve_leg(&self, l: BodyLeg, target: Vec3, pose: &mut BodyPose) {
         let at = |i: usize| self.bones[i].head;
-        self.solve_limb([l.thigh, l.shin], [at(l.shin) - at(l.thigh), at(l.foot) - at(l.shin)], Vec3::Z, target, pose);
+        let rest = [at(l.shin) - at(l.thigh), at(l.foot) - at(l.shin)];
+        let aim = |to: Vec3, pose: &mut BodyPose| {
+            self.solve_limb([l.thigh, l.shin], rest, Vec3::Z, to, FOLDED, pose);
+            self.upright(l, pose)
+        };
+        let shin = aim(target, pose);
+        let asked = pose.world[l.foot];
+        if let Some(foot) = hold_foot(target, asked, l.sole[1] - at(l.foot), shin, |to| aim(to, pose)) {
+            pose.world[l.foot] = foot;
+            // The toes stay where they stood.
+            if let Some(toes) = l.toes {
+                pose.world[toes] = hold_toes(foot, pose.world[toes]);
+            }
+        }
         self.carry(pose);
+    }
+
+    /// The shin's turn from upright: bodies rest with their shins a little
+    /// aslant.
+    fn upright(&self, l: BodyLeg, pose: &BodyPose) -> Quat {
+        let slant = self.links[l.shin].map_or(Quat::IDENTITY, |link| link.align);
+        pose.world[l.shin] * slant.inverse()
+    }
+
+    /// How far both ankles of a pose are bent, in the order of
+    /// [`Self::legs`].
+    #[must_use]
+    pub fn ankles(&self, pose: &BodyPose) -> [Ankle; 2] {
+        self.legs.map(|l| Ankle::of(self.upright(l, pose).inverse() * pose.world[l.foot]))
     }
 
     /// Upper arm and forearm reach `target`, elbow where the motion has it.
@@ -434,7 +587,7 @@ impl BodyDriver {
         // again at what is left.
         let mut aim = target;
         for _ in 0..4 {
-            let turn = self.solve_limb([a.upper, a.fore], [first, second], Vec3::NEG_Z, aim, pose);
+            let turn = self.solve_limb([a.upper, a.fore], [first, second], Vec3::NEG_Z, aim, 0.0, pose);
             if let Some(twin) = a.twin {
                 pose.world[twin] = (turn * pose.world[twin]).normalize();
             }
@@ -444,14 +597,36 @@ impl BodyDriver {
         }
     }
 
+    /// The bone index of a hand (0 left, 1 right).
+    #[must_use]
+    pub fn hand(&self, side: usize) -> usize {
+        self.arms[side].hand
+    }
+
+    /// Where the shoulder joint of an arm (0 left, 1 right) is.
+    #[must_use]
+    pub fn shoulder(&self, side: usize, pose: &BodyPose) -> Vec3 {
+        pose.pos[self.arms[side].upper]
+    }
+
+    /// Puts the wrist of an arm (0 left, 1 right) at `wrist` with the hand
+    /// turned `hand` from rest. The elbow stays on the side it is on.
+    pub fn reach(&self, side: usize, wrist: Vec3, hand: Quat, pose: &mut BodyPose) {
+        let arm = self.arms[side];
+        pose.world[arm.hand] = hand;
+        self.solve_arm(arm, wrist, pose);
+        self.finish(pose);
+    }
+
     /// Two bones reach `target`, bending to the side the motion bends them;
-    /// `front` is that side at rest, `first` and `second` the bones at rest.
+    /// `front` is that side at rest, `first` and `second` the bones at rest,
+    /// `folded` the angle left between them at the most.
     /// Returns the lower bone's extra turn.
-    fn solve_limb(&self, [upper, lower]: [usize; 2], [first, second]: [Vec3; 2], front: Vec3, target: Vec3, pose: &mut BodyPose) -> Quat {
+    fn solve_limb(&self, [upper, lower]: [usize; 2], [first, second]: [Vec3; 2], front: Vec3, target: Vec3, folded: f32, pose: &mut BodyPose) -> Quat {
         let (l1, l2) = (first.length(), second.length());
         let hip = pose.pos[upper];
         let d = target - hip;
-        let dist = d.length().clamp((l1 - l2).abs() + 1e-3, (l1 + l2) * 0.9995);
+        let dist = d.length().clamp((l1 * l1 + l2 * l2 - 2.0 * l1 * l2 * folded.cos()).sqrt().max(1e-3), (l1 + l2) * 0.9995);
         let dir = d.normalize_or(Vec3::NEG_Y);
         // Bend side: where the motion's knee is, plus the bone's own front so
         // that a straight limb still has a side.

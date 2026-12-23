@@ -20,13 +20,18 @@ let mesh = hero.mesh(&skin);                               // positions, normals
 
 | Crate | What it does |
 | --- | --- |
-| [`foreplay-people`](crates/foreplay-people) | **Start here.** `Person::random(seed)`, `Person::crowd(n, seed)`, `Person::new(&recipe)` (sex, height, mass, body fat, muscle, skin tone). Bodies and face shapes from Meta's MHR scan space (Apache-2.0, shipped cooked in the crate); every head starts from Blender Studio's CC0 artist-sculpted realistic female/male heads wrapped onto that mesh (crisper noses, jaws and lids than the scan average), matched to the height and mass you ask for, rigged onto Genny's skeleton. Face controls named after the facial muscles (FACS: frontalis, corrugator, orbicularis oculi/oris, zygomaticus major, levator labii, depressor anguli oris, risorius, mentalis, jaw) plus 11 ready expressions, and [scanned faces and expressions](docs/people/gnm.md) from Google's GNM (Apache-2.0). Idle, walk and run. Painted everyday clothes and hair so a crowd reads as dressed. |
+| [`foreplay-people`](crates/foreplay-people) | **Start here.** `Person::random(seed)`, `Person::crowd(n, seed)`, `Person::new(&recipe)` (sex, height, mass, body fat, muscle, skin tone). Bodies and face shapes from Meta's MHR scan space (Apache-2.0, shipped cooked in the crate); every head starts from Blender Studio's CC0 artist-sculpted realistic female/male heads wrapped onto that mesh (crisper noses, jaws and lids than the scan average), matched to the height and mass you ask for, rigged onto Genny's skeleton. Face controls named after the facial muscles (FACS: frontalis, corrugator, orbicularis oculi/oris, zygomaticus major, levator labii, depressor anguli oris, risorius, mentalis, jaw) plus 11 ready expressions, and [scanned faces and expressions](docs/people/gnm.md) from Google's GNM (Apache-2.0). Idle, walk and run. Painted everyday clothes and hair so a crowd reads as dressed. Also ships BodyParts3D inner anatomy (CC-BY-4.0, see `data/LICENSE-BODYPARTS3D.txt`). |
 | [`foreplay-anatomy`](crates/foreplay-anatomy) | The anatomy generator. A 64-byte `AnatomyDna` becomes an `AnatomyAsset`: 222 bones, 86 muscle lofts with fibre directions, 17 fascia/tissue groups, a tetrahedral tissue cage and a skin bound to it. Forward kinematics and protocol poses (`pose`), and the bridge that maps a scanned body onto the skeleton (`rigged`). No external assets. |
 | [`foreplay-motion`](crates/foreplay-motion) | Movement learned from example clips: it picks the moment that best fits where the person wants to go, and plants the feet. Ships with our own walking and running motion, and reads BVH clips. |
+| [`foreplay-drape`](crates/foreplay-drape) | MPL-2.0. Pattern-cut, sewn, and draped clothing solver over a moving body (dependency of `foreplay-people`). |
+| [`foreplay-skin`](crates/foreplay-skin) | MPL-2.0, zero external dependencies. Living skin for any character mesh: sliding and bunching wrinkles plus a cheap body-state model (`Vitals`, `SkinRegion`, `Surroundings`) driving flush, sweat, veins, goosebumps, and shivering. Enables `LivingBody` when paired with `foreplay-physiology`. |
+| [`foreplay-physiology`](crates/foreplay-physiology) | **GPL-3.0-only.** Whole-body physiology model (`docs/people/physiology.md`): closed-loop circulation, blood gases and acid-base, breathing under chemical control, posture, blood loss, altitude, and muscle fatigue/recovery (`FlexingBody`, `LivingBody`). Includes the mesh-free `RegionalPlugin` / `PelvicTissueDrive` hook (`src/plugin.rs`) ready for external anatomy plugins (including `genny-pelvis`). |
 | [`genny-tissue`](crates/genny-tissue) | The GPU soft-tissue solver (wgpu + WGSL): Vertex Block Descent with stable Neo-Hookean tissue and Hill-type active muscle fibres, skinned anchors, crowd LOD. `GennyCharacter` is the one-call entry point: `new → settle → step(pose, activation, dt) → read_skin / correction_for`, so bodies bulge, jiggle and slide under the skin. |
 
-Names: the three `foreplay-*` crates keep the names they have inside the Foreplay engine, so code moves
-between the two repositories unchanged.
+Names: the `foreplay-*` crates keep the names they have inside the Foreplay engine, so code moves
+between the two repositories unchanged. `foreplay-physiology` stays strictly `GPL-3.0-only`, keeping
+the licence boundary with permissive `MPL-2.0` crates (`foreplay-skin`, `foreplay-anatomy`,
+`foreplay-motion`, `foreplay-drape`, `foreplay-people`).
 
 ## Try it
 
@@ -43,6 +48,7 @@ python3 -I scripts/genny/mhr_to_grig.py rig.npz lod1.npz body.grig   # from the 
 cargo run --release -p genny-tissue --example genny_pose_suite -- --out suite --body body.grig
 
 cargo test --release --workspace
+cargo test --release -p foreplay-physiology --all-features
 ```
 
 ## How good is it today
@@ -81,11 +87,15 @@ Known gaps, in the order we plan to close them:
 
 ## Licences
 
-- Genny's code is **GPL-3.0-only** ([LICENSE](LICENSE)). The same code also ships inside the Foreplay
-  engine (github.com/xirtus/Foreplay) under MPL-2.0.
+- Genny's `genny-tissue` and `foreplay-physiology` crates are **GPL-3.0-only** ([LICENSE](LICENSE)).
+- Synced engine crates `foreplay-anatomy`, `foreplay-drape`, `foreplay-motion`, `foreplay-skin`, and
+  the code of `foreplay-people` carry **MPL-2.0** from Foreplay (github.com/xirtus/Foreplay).
 - `crates/foreplay-people/data/mhr_people.fpb` is derived from Meta's Momentum Human Rig (MHR)
   release, © Meta Platforms, Inc. and affiliates, **Apache-2.0**: see
   [data/README.md](crates/foreplay-people/data/README.md) and
   [LICENSE-MHR.txt](crates/foreplay-people/data/LICENSE-MHR.txt).
+- `crates/foreplay-people/data/inner_body.fpan` is derived from BodyParts3D, © The Database Center
+  for Life Science, **CC-BY-4.0**: see
+  [data/LICENSE-BODYPARTS3D.txt](crates/foreplay-people/data/LICENSE-BODYPARTS3D.txt).
 - No third-party anatomy atlas, MetaHuman, Houdini or other closed asset is used or shipped.
   Houdini's Otis was studied as a visual reference only.

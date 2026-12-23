@@ -3,9 +3,9 @@ name = "foreplay-anatomy"
 version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
-license = "GPL-3.0-only"
+license = "MPL-2.0"
 description = "Procedural, asset-free internal anatomy generator for Foreplay (skeleton, muscle proxies, fascia, tets, skin bindings) with a validated wgpu-ready SoA blob contract"
-repository = "https://github.com/xirtus/genny"
+repository = "https://github.com/xirtus/Foreplay"
 homepage = "https://sexos.dev"
 publish = false
 

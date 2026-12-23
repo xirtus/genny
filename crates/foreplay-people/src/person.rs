@@ -1,16 +1,24 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! [`PersonRecipe`] -> [`Person`]: a realistic, rigged, posable human.
 
-use crate::basis::Basis;
-use crate::body_shape::{BodyShape, BodyTape};
+use crate::basis::{Basis, SparseBlock};
+use crate::body_form;
+use crate::body_frame::{keep_frame, soft_nape, straight_front};
+use crate::body_layers::BodyLayers;
+use crate::body_shape::{BodyArea, BodyShape, BodyTape};
+use crate::breast::free_breasts;
 use crate::extremities::{self, LimbEnd};
-use crate::face::{FaceMuscles, MHR_EXPRESSIONS};
+use crate::face::{FaceMuscles, FACE_SHAPES};
+use crate::life::{Hormones, Life};
+use crate::measured;
 use crate::motion::Motion;
 use crate::outfit::{Outfit, Region};
+use crate::resting::RestingFace;
 use crate::scan_face::{SCAN_EXPRESSIONS, ScanExpression, ScanFaces};
-use foreplay_anatomy::pose::{Affine, PoseSpec, affine_point, skinning_matrices};
+use foreplay_anatomy::pose::{Affine, PoseSpec, skinning_matrices};
 use foreplay_anatomy::rigged::{GennyBody, RigJoint, RiggedMesh, fit_dna, mhr_landmarks};
 use foreplay_anatomy::{AnatomyAsset, AnatomyDna, AnatomyError, generate_anatomy};
 
@@ -51,9 +59,23 @@ pub struct PersonRecipe {
     /// fuller faces): 0 = none, 1 = all of it, replacing
     /// the scan mean's own variety and `sculpted_head`.
     pub scan_face: f32,
+    /// How far the body moves from the scans' average to what real adults of
+    /// this height and weight measure (1 = all the way). Off for the named
+    /// builds, which are drawn on the scan body, and without a `mass_kg`.
+    pub measured: f32,
+    /// How much of the sculpted form the body has: real breasts, chest
+    /// muscles, collarbones and back instead of the scans' blurred ones
+    /// (0 = none, 1 = all).
+    pub sculpt: f32,
     /// Sliders per body area, on top of the height and mass above (the mass
     /// changes with them; [`Person::mass_kg`] is the result).
     pub body: BodyShape,
+    /// Single muscles, tone, fat pads and bones, on top of the sliders.
+    pub layers: BodyLayers,
+    /// Set with [`PersonRecipe::set_hormones`]; `None` = typical for `sex`.
+    pub hormones: Option<Hormones>,
+    /// Set with [`PersonRecipe::set_life`]; `None` = an ordinary 30.
+    pub life: Option<Life>,
 }
 
 impl Default for PersonRecipe {
@@ -71,7 +93,12 @@ impl Default for PersonRecipe {
             sculpted_head: 1.0,
             head_size: 1.0,
             scan_face: 0.0,
+            measured: 1.0,
+            sculpt: 1.0,
             body: BodyShape::SCAN,
+            layers: BodyLayers::NONE,
+            hormones: None,
+            life: None,
         }
     }
 }
@@ -134,12 +161,21 @@ impl PersonRecipe {
             // Fair to light tan for most, deep for about one in seven.
             skin_tone: {
                 let t = r.uniform();
-                if t < 0.85 { 0.1 + t * 0.44 } else { 0.56 + (t - 0.85) * 2.2 }
+                if t < 0.85 {
+                    0.1 + t * 0.44
+                } else {
+                    0.56 + (t - 0.85) * 2.2
+                }
             },
             sculpted_head: 1.0,
             head_size: 1.0,
             scan_face: 0.0,
+            measured: 1.0,
+            sculpt: 1.0,
             body: BodyShape::SCAN,
+            layers: BodyLayers::NONE,
+            hormones: None,
+            life: None,
         }
     }
 
@@ -244,6 +280,9 @@ pub struct PersonMesh {
     /// Linear RGB per vertex: skin tone, painted clothes and hair.
     pub colors: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
+    /// The vertex of [`Person::skin`] each vertex is, or lies nearest to
+    /// (real hands and feet have vertices of their own).
+    pub source: Vec<u32>,
 }
 
 /// A realistic, rigged person on Genny's anatomy skeleton.
@@ -269,10 +308,15 @@ pub struct Person {
     /// Hands with knuckles, tendons and nails in [`Person::mesh`] (on by
     /// default); off gives the scan's smooth gloves, for far-away crowds.
     pub real_hands: bool,
+    /// Their face when they do nothing in particular, which they start out
+    /// with ([`Person::set_resting_face`]).
+    pub resting: RestingFace,
     regions: Vec<Region>,
     /// Rest skin -> Genny space scale (head uses it for expressions).
     head_scale: f32,
-    face: [f32; MHR_EXPRESSIONS],
+    face: [f32; FACE_SHAPES],
+    /// Own expression shapes in place of the average ones.
+    face_shapes: Option<std::sync::Arc<SparseBlock>>,
     scan_expression: [f32; SCAN_EXPRESSIONS],
     seam: SeamSplit,
 }
@@ -314,7 +358,7 @@ fn seam_split(b: &Basis) -> SeamSplit {
 
 /// MHR expression weights for `m`. A scanned face's lids already rest where
 /// that person's do, so it goes without the scan mean's lid correction.
-fn face_weights(m: &FaceMuscles, scan_face: f32) -> [f32; MHR_EXPRESSIONS] {
+fn face_weights(m: &FaceMuscles, scan_face: f32) -> [f32; FACE_SHAPES] {
     let mut w = m.mhr_weights();
     for (k, raised) in [14, 15].into_iter().zip(m.levator_palpebrae) {
         let rest = FaceMuscles::LID_REST * (1.0 - raised.clamp(0.0, 1.0));
@@ -346,6 +390,24 @@ pub fn mesh_volume(v: &[[f32; 3]], tris: &[[u32; 3]]) -> f32 {
     (s / 6.0).abs() as f32
 }
 
+/// Lets the pit of the stomach fall in under the ribs, as it does on thin
+/// people: the shapes that take flesh off leave it standing out in front of
+/// the breastbone. `t` 1 is about 1.6 cm.
+fn hollow(skin: &mut [[f32; 3]], t: f32, scale: f32) {
+    if t <= 0.0 {
+        return;
+    }
+    // GUESS: place and size, by eye and by the profile of thin bodies.
+    for p in skin.iter_mut() {
+        let [x, y, z] = p.map(|c| c / scale);
+        let up = (y - 1.165) / if y > 1.165 { 0.05 } else { 0.075 };
+        let side = x / 0.11;
+        let front = (z / 0.07).clamp(0.0, 1.0);
+        let w = (-0.5 * (up * up + side * side)).exp() * front * front * (3.0 - 2.0 * front);
+        p[2] -= 0.016 * t * w * scale;
+    }
+}
+
 impl Person {
     /// A random everyday adult. Same seed, same person.
     pub fn random(seed: u64) -> Result<Self, PersonError> {
@@ -362,7 +424,7 @@ impl Person {
     /// Build a person from a recipe (about 10-30 ms).
     pub fn new(recipe: &PersonRecipe) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
-        Self::build(recipe, body_c, recipe.mass_kg, None, None)
+        Self::build(recipe, body_c, recipe.mass_kg, None, None, true)
     }
 
     /// A person with this exact scanned face (up to
@@ -373,7 +435,7 @@ impl Person {
     /// If the anatomy fit fails.
     pub fn with_scan_face(recipe: &PersonRecipe, face: &[f32]) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
-        Self::build(recipe, body_c, recipe.mass_kg, Some(face), None)
+        Self::build(recipe, body_c, recipe.mass_kg, Some(face), None, true)
     }
 
     /// A person with explicit body shape coefficients (for example from a
@@ -386,7 +448,16 @@ impl Person {
         recipe: &PersonRecipe,
         body: [f32; BODY_COMPONENTS],
     ) -> Result<Self, PersonError> {
-        Self::build(recipe, body, None, None, None)
+        Self::build(recipe, body, None, None, None, true)
+    }
+
+    /// As [`Person::from_body_coefficients`] for a body measured off a model:
+    /// its limbs already have the model's own shape.
+    pub(crate) fn from_measured(
+        recipe: &PersonRecipe,
+        body: [f32; BODY_COMPONENTS],
+    ) -> Result<Self, PersonError> {
+        Self::build(recipe, body, None, None, None, false)
     }
 
     /// [`Person::new`] with a last pass over the finished body before the
@@ -403,7 +474,7 @@ impl Person {
         finish: &dyn Fn(&mut [[f32; 3]], &[[f32; 3]]),
     ) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
-        Self::build(recipe, body_c, recipe.mass_kg, face, Some(finish))
+        Self::build(recipe, body_c, recipe.mass_kg, face, Some(finish), true)
     }
 
     /// As [`Person::from_body_coefficients`], with this exact scanned face.
@@ -415,7 +486,7 @@ impl Person {
         body: [f32; BODY_COMPONENTS],
         face: &[f32],
     ) -> Result<Self, PersonError> {
-        Self::build(recipe, body, None, Some(face), None)
+        Self::build(recipe, body, None, Some(face), None, true)
     }
 
     fn build(
@@ -424,6 +495,7 @@ impl Person {
         match_mass: Option<f32>,
         face: Option<&[f32]>,
         finish: Option<&dyn Fn(&mut [[f32; 3]], &[[f32; 3]])>,
+        own_limbs: bool,
     ) -> Result<Self, PersonError> {
         let basis = Basis::builtin();
         let (_, mut head_c) = recipe.coefficients();
@@ -479,28 +551,130 @@ impl Person {
             let vol = mesh_volume(&v, &basis.triangles);
             (v, j, vol)
         };
-        // Component 0 is overall mass: bisect it to the requested mass.
-        if let Some(m) = match_mass {
-            let want = m / recipe.density();
-            let (mut lo, mut hi) = (-3.0f32, 3.5f32);
-            for _ in 0..22 {
-                let mid = 0.5 * (lo + hi);
-                body_c[0] = mid;
-                if shape(&body_c).2 < want {
-                    lo = mid
-                } else {
-                    hi = mid
-                }
+        // The survey's measurements hold for the sculpted bodies.
+        let real = match match_mass {
+            Some(kg) if recipe.sculpt > 0.0 && recipe.measured > 0.0 => BodyShape::SCAN.plus(
+                &measured::correction(recipe.sex, recipe.height_m, kg),
+                recipe.measured.min(1.0),
+            ),
+            _ => BodyShape::SCAN,
+        };
+        let l = &recipe.layers;
+        let sculpt = recipe.sculpt.clamp(0.0, 1.0);
+        let scale = recipe.height_m / crate::body_shape::MEAN_HEIGHT;
+        let settle = |pos: &mut [[f32; 3]], joints: &mut [[f32; 3]], thinner: f32| {
+            keep_frame(pos, joints, recipe.height_m, recipe.sex);
+            body_form::apply(pos, joints, recipe.sex, sculpt, scale);
+            // Thin people have less muscle too, and the sculpted man is a
+            // strong one.
+            let weaker = thinner * (0.3 + 0.2 * recipe.sex.clamp(0.0, 1.0)) * sculpt;
+            crate::body_build::apply(pos, joints, recipe.sex, l.brawn - weaker, l.flesh - thinner);
+            if own_limbs {
+                crate::limb_form::centre_arms(pos, joints, sculpt);
             }
-            body_c[0] = 0.5 * (lo + hi);
+            hollow(pos, thinner.max(0.0) * (0.3 + 0.7 * recipe.sex.clamp(0.0, 1.0)), scale);
+            if !real.is_scan() {
+                real.apply(pos, joints);
+            }
+            mesh_volume(pos, &basis.triangles)
+        };
+        let (mut pos, mut joints, mut vol);
+        if let Some(m) = match_mass {
+            // Component 0 is overall mass. Below a light but healthy body it
+            // folds the ribs in: from there on only flesh comes off, and
+            // the ribs give way last of all.
+            // GUESS: where that starts, in the component's own spread.
+            const LIGHT: f32 = -1.6;
+            let want = m / recipe.density();
+            let mut build = |mass: f32, thinner: f32| {
+                body_c[0] = mass;
+                let (mut p, mut j, _) = shape(&body_c);
+                let v = settle(&mut p, &mut j, thinner);
+                (p, j, v)
+            };
+            let most = (1.5 + l.flesh).max(0.0);
+            // Runs `x` from lighter to heavier until the volume is right.
+            let mut find = |mut lo: f32, mut hi: f32, at: &dyn Fn(f32) -> (f32, f32)| {
+                let (mut below, mut above) = (None, None);
+                let mut best = None;
+                for k in 0..24 {
+                    // A straight line between the two ends, or halfway.
+                    let x = match (below, above) {
+                        (Some(a), Some(b)) if k % 3 != 2 => lo + (hi - lo) * (want - a) / (b - a),
+                        _ => 0.5 * (lo + hi),
+                    };
+                    let (mass, thinner) = at(x);
+                    let made: (_, _, f32) = build(mass, thinner);
+                    let v = made.2;
+                    best = Some(made);
+                    if (v - want).abs() < 0.0005 * want {
+                        break;
+                    }
+                    if v < want {
+                        (lo, below) = (x, Some(v));
+                    } else {
+                        (hi, above) = (x, Some(v));
+                    }
+                }
+                best.expect("at least one round")
+            };
+            let light = |thinner: f32| (LIGHT, thinner);
+            (pos, joints, vol) = find(LIGHT, 3.5, &|x| (x, 0.0));
+            if vol > 1.002 * want && most > 0.0 {
+                (pos, joints, vol) = find(-most, 0.0, &|x| light(-x));
+            }
+            if vol > 1.002 * want {
+                (pos, joints, vol) = find(-3.0, LIGHT, &|x| (x, most));
+            }
+        } else {
+            (pos, joints, vol) = shape(&body_c);
+            // Given coefficients (a fitted preset, a cast body) get the
+            // same sculpted form as bodies made to a mass.
+            if sculpt > 0.0 {
+                vol = settle(&mut pos, &mut joints, 0.0);
+            }
         }
-        let (mut pos, mut joints, mut vol) = shape(&body_c);
-        if !recipe.body.is_scan() || finish.is_some() {
-            recipe.body.apply(&mut pos, &mut joints);
+        let shape_limbs = |pos: &mut [[f32; 3]], joints: &[[f32; 3]]| {
+            let size = crate::limb_form::calf_strength(recipe).map(|c| c * sculpt);
+            crate::limb_form::shape_calves(pos, joints, size);
+        };
+        let plain = recipe.body.is_scan() && recipe.layers.is_none();
+        if !plain || match_mass.is_some() || finish.is_some() {
+            // The bust goes on last: its chest wall is its own surface.
+            let mut trunk = recipe.body;
+            let [bigger, higher] = [BodyArea::Bust, BodyArea::BustLift].map(|a| {
+                trunk.set(a, 0.0);
+                0.01 * a.step_cm() * recipe.body.get(a) * scale
+            });
+            // Men get breasts only as far as the slider asks for them.
+            let breasts = (1.0 - recipe.sex).max(bigger / (0.02 * scale)).min(1.0);
+            if sculpt > 0.0 {
+                trunk.apply(&mut pos, &mut joints);
+                recipe.layers.apply(&mut pos, &mut joints);
+                let own = 1.0 - recipe.sex.clamp(0.0, 1.0);
+                body_form::resize_breasts(&mut pos, own, bigger, higher, scale);
+            } else {
+                // The named builds' small waists hollow the front under the
+                // chest; take that out too.
+                trunk.apply(&mut pos, &mut joints);
+                straight_front(&mut pos, recipe.sex);
+                recipe.layers.apply(&mut pos, &mut joints);
+                soft_nape(&mut pos);
+                free_breasts(&mut pos, breasts, bigger, higher);
+            }
+            if own_limbs {
+                shape_limbs(&mut pos, &joints);
+            }
             if let Some(f) = finish {
                 f(&mut pos, &joints);
             }
             vol = mesh_volume(&pos, &basis.triangles);
+        } else {
+            // Every body gets its navel, even with nothing else changed.
+            recipe.body.apply(&mut pos, &mut joints);
+            if own_limbs {
+                shape_limbs(&mut pos, &joints);
+            }
         }
         let tape = BodyTape::measure(&pos, &joints);
         let rig = RiggedMesh {
@@ -543,7 +717,9 @@ impl Person {
             height_m: recipe.height_m,
             tape,
             head_scale,
-            face: face_weights(&FaceMuscles::default(), recipe.scan_face),
+            face_shapes: None,
+            face: face_weights(&RestingFace::of(recipe.seed).still(), recipe.scan_face),
+            resting: RestingFace::of(recipe.seed),
             scan_expression: [0.0; SCAN_EXPRESSIONS],
             seam: seam_split(basis),
         })
@@ -602,9 +778,47 @@ impl Person {
         hi - lo
     }
 
-    /// Set the face from muscle activations.
+    /// Gives them this face at rest and shows it.
+    pub fn set_resting_face(&mut self, face: RestingFace) {
+        self.resting = face;
+        self.set_face(&face.still());
+    }
+
+    /// The face `t` seconds in: `meant` over their [`Person::resting`] face,
+    /// with blinks, glances and breath. The eyeballs are the drawer's to turn
+    /// ([`FaceMuscles::look_side`] of the muscles this returns).
+    pub fn live_face(&mut self, meant: &FaceMuscles, t: f32) -> FaceMuscles {
+        let m = self.resting.under(meant, t);
+        self.set_face(&m);
+        m
+    }
+
+    /// Set the face from muscle activations. All off
+    /// (`FaceMuscles::default()`) is a mask without any tone.
     pub fn set_face(&mut self, m: &FaceMuscles) {
         self.face = face_weights(m, self.recipe.scan_face);
+    }
+
+    /// Gives this person their own expression shapes, laid out like
+    /// [`Basis::expressions`] (Persona's `face_tissue` makes them); `None`
+    /// goes back to the average ones.
+    pub fn set_face_shapes(&mut self, shapes: Option<std::sync::Arc<SparseBlock>>) {
+        self.face_shapes = shapes;
+    }
+
+    /// Length in rest-skin units of a metre on the mean head.
+    pub fn head_scale(&self) -> f32 {
+        self.head_scale
+    }
+
+    /// Sets the weights of the expression shapes themselves.
+    pub fn set_face_weights(&mut self, weights: [f32; FACE_SHAPES]) {
+        self.face = weights;
+    }
+
+    /// Weights of the expression shapes from the last [`Person::set_face`].
+    pub fn face_weights(&self) -> &[f32; FACE_SHAPES] {
+        &self.face
     }
 
     /// Set how strongly a scanned expression shows (0 = off, 1 = as scanned).
@@ -617,8 +831,9 @@ impl Person {
     pub fn rest_skin(&self) -> Vec<[f32; 3]> {
         let mut v = self.body.rest_positions.clone();
         if self.face.iter().any(|&w| w != 0.0) {
-            Basis::builtin()
-                .expressions
+            self.face_shapes
+                .as_deref()
+                .unwrap_or(&Basis::builtin().expressions)
                 .add_into(&mut v, &self.face, self.head_scale);
         }
         if self.scan_expression.iter().any(|&w| w != 0.0) {
@@ -639,24 +854,9 @@ impl Person {
         Ok(mats)
     }
 
-    /// Skin positions for bone matrices (linear blend, 4 bones per vertex).
+    /// Skin positions for bone matrices.
     pub fn skin(&self, mats: &[Affine]) -> Vec<[f32; 3]> {
-        let rest = self.rest_skin();
-        rest.iter()
-            .zip(self.body.bones.iter().zip(&self.body.weights))
-            .map(|(p, (b, w))| {
-                let mut acc = [0.0f32; 3];
-                for k in 0..4 {
-                    if w[k] > 0.0 {
-                        let q = affine_point(&mats[b[k] as usize], *p);
-                        for a in 0..3 {
-                            acc[a] += q[a] * w[k];
-                        }
-                    }
-                }
-                acc
-            })
-            .collect()
+        self.body.skin_from(self.rest_skin(), mats)
     }
 
     /// Skin positions for a pose.
@@ -704,6 +904,7 @@ impl Person {
             uvs: self.seam.uvs.clone(),
             colors: source.iter().map(|&s| colors[s as usize]).collect(),
             indices: Vec::new(),
+            source: source.clone(),
         };
         let parts: Vec<_> = extremities::builtin()
             .iter()
@@ -731,6 +932,7 @@ impl Person {
             m.normals.extend(n);
             for ((&v, &nail), c) in e.nearest.iter().zip(&e.nail).zip(e.blend_colors(&colors)) {
                 m.uvs.push(self.seam.uv_of[v as usize]);
+                m.source.push(v);
                 // Nail plates are a little lighter and pinker than the skin.
                 let tint = [1.12, 1.02, 1.06];
                 m.colors

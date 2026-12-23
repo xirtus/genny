@@ -1,0 +1,12 @@
+[package]
+name = "foreplay-drape"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MPL-2.0"
+description = "Clothes cut from flat patterns, sewn, and draped on a moving body, with folds that never pass through each other"
+repository = "https://github.com/xirtus/Foreplay"
+publish = false
+
+[dependencies]
+bevy_math = { workspace = true }

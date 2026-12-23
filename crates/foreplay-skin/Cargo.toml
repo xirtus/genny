@@ -1,0 +1,14 @@
+[package]
+name = "foreplay-skin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+description = "Living skin for any character mesh: skin that slides over the body and wrinkles where it bunches, and a body-state model (heart, breathing, heat, sweat, blood flow, cold) that flushes, sweats, raises veins and goosebumps, shivers and recovers"
+repository = "https://github.com/xirtus/Foreplay"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

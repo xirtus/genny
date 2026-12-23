@@ -1,23 +1,25 @@
-# Scanned faces and expressions
+# Google GNM in Foreplay
 
-Faces learned from real head scans, from Google's [GNM](https://github.com/google/GNM) (Apache-2.0), carried onto
-the people mesh. The data ships in the crate (about 7 MB); see [its notes](../../crates/foreplay-people/data/README.md).
+[GNM](https://github.com/google/GNM) is Google's Apache-2.0 model of human shape, learned from 3D scans. We use it
+in two ways.
 
-```rust
-let p = Person::new(&PersonRecipe::random_scanned(seed))?;   // a face by seed, with a skin tone that suits it
-let m = scan_person("Mina").unwrap().person()?;             // one of the eight named people (SCAN_CAST)
-let q = Person::with_scan_face(&recipe, &numbers)?;                                   // your own 170 numbers
-ScanFaces::builtin().shape(&mut numbers, &[(ScanFeature::JawWidth, -2.0)]);          // 16 sliders, in standard deviations
-hero.set_scan_expression(ScanExpression::Smile, 0.9);                                 // 21 scanned expressions
-```
+1. **Shapes on our own people** (`foreplay-people`, no download, about 7 MB): random real faces, any face given as
+   170 numbers, and 21 expressions. See [Scanned faces](README.md#how-it-works) and
+   [the data notes](../../crates/foreplay-people/data/README.md).
+   ![The named people with scanned faces](scan-faces.jpg)
+   ![Today's smile and the scanned smile](scan-smile.jpg)
+   ![Scanned open smiles before and after the lip seam opened cleanly](scan-open-smiles.jpg)
+   ![The average woman's and man's face at four body mass indexes](scan-weight.jpg)
+2. **The full model** (`foreplay-gnm`): reads Google's `gnm_head.npz` and `gnm_body.npz` as published and evaluates
+   identity, expression and pose in Rust. The files are not in this repo (download them from
+   `huggingface.co/google`). `tests/reference.rs` checks the result against Google's own NumPy code on small
+   made-up models (`scripts/people/gnm_reference_fixture.py` writes them).
 
-![The eight named people](scan-faces.jpg)
-![A muscle-mix smile and the scanned smile](scan-smile.jpg)
-![Scanned open smiles, before and after the backs of the lips were moved out of the gap](scan-open-smiles.jpg)
-![The average woman's and man's face at four body mass indexes](scan-weight.jpg)
+For face motion from video through GNM, see [GNM face capture](../persona/gnm-face-capture.md).
 
-The pictures use Persona's skin, eyes and hair from the Foreplay engine, which are not in this repository.
+Google states these limits: the head model used two gender and four broad ethnicity labels, and the scans do not
+cover the whole world evenly. Our random faces mix the groups.
 
-`scan_face` defaults to 0, which keeps every existing person as they were. Scanned faces get fuller or leaner with
-body mass. Google's labels cover two sexes and four broad groups, and the scans do not cover the whole world
-evenly. There are no age labels and no skin colours: the usual tone for each group is our own choice.
+GNM Body is not carried onto our bodies. Side by side its shapes are no better than the MHR ones we already ship
+(also learned from scans), and this first release has no pose correctives. We use it only for how body mass changes
+the face. GNM has no age labels.

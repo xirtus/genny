@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) Andreas Xirtus and the Genny contributors. See LICENSE.
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! People who step off, turn, run and stop with their feet on the ground.
 //!
@@ -12,6 +13,7 @@ use crate::motion::curl_fingers;
 use crate::{Person, PoseSpec};
 use bevy_math::{Quat, Vec3};
 use foreplay_motion::body::{BodyBone, BodyDriver, BodyPose, GENNY};
+use foreplay_motion::joints::Ankle;
 use foreplay_motion::database::Database;
 use foreplay_motion::own::{self, Style};
 use foreplay_motion::runtime::{Matcher, Output};
@@ -174,6 +176,11 @@ impl Mover {
         bone.map_or((Vec3::ZERO, Quat::IDENTITY), |i| {
             (self.pose.pos[i], self.pose.world[i])
         })
+    }
+
+    /// How far the ankles are bent: left, right.
+    pub fn ankles(&self) -> [Ankle; 2] {
+        self.driver.ankles(&self.pose)
     }
 
     /// The feet over a floor at 0: left, right.

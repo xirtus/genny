@@ -389,6 +389,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "foreplay-drape"
+version = "0.1.0"
+dependencies = [
+ "bevy_math",
+]
+
+[[package]]
 name = "foreplay-motion"
 version = "0.1.0"
 dependencies = [
@@ -403,9 +410,23 @@ version = "0.1.0"
 dependencies = [
  "bevy_math",
  "foreplay-anatomy",
+ "foreplay-drape",
  "foreplay-motion",
+ "foreplay-skin",
  "image",
 ]
+
+[[package]]
+name = "foreplay-physiology"
+version = "0.1.0"
+dependencies = [
+ "foreplay-people",
+ "foreplay-skin",
+]
+
+[[package]]
+name = "foreplay-skin"
+version = "0.1.0"
 
 [[package]]
 name = "futures-channel"
