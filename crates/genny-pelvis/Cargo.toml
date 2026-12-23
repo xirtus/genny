@@ -1,0 +1,24 @@
+[package]
+name = "genny-pelvis"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+repository.workspace = true
+description = "External GPL-3.0-only regional pelvic physiology plugin, foreplay-anatomy pelvic anchor resolver, mesh-free surface provider contract, and skin/tissue adapters for Genny"
+publish = false
+
+[dependencies]
+bevy_math = { workspace = true }
+foreplay-anatomy = { path = "../foreplay-anatomy" }
+foreplay-physiology = { path = "../foreplay-physiology", default-features = false }
+foreplay-skin = { path = "../foreplay-skin", optional = true }
+foreplay-people = { path = "../foreplay-people", optional = true }
+
+[features]
+default = ["skin", "people"]
+skin = ["foreplay-physiology/skin", "dep:foreplay-skin"]
+people = ["foreplay-physiology/people", "dep:foreplay-people"]
+
+[lints]
+workspace = true

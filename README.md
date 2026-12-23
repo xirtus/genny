@@ -26,6 +26,7 @@ let mesh = hero.mesh(&skin);                               // positions, normals
 | [`foreplay-drape`](crates/foreplay-drape) | MPL-2.0. Pattern-cut, sewn, and draped clothing solver over a moving body (dependency of `foreplay-people`). |
 | [`foreplay-skin`](crates/foreplay-skin) | MPL-2.0, zero external dependencies. Living skin for any character mesh: sliding and bunching wrinkles plus a cheap body-state model (`Vitals`, `SkinRegion`, `Surroundings`) driving flush, sweat, veins, goosebumps, and shivering. Enables `LivingBody` when paired with `foreplay-physiology`. |
 | [`foreplay-physiology`](crates/foreplay-physiology) | **GPL-3.0-only.** Whole-body physiology model (`docs/people/physiology.md`): closed-loop circulation, blood gases and acid-base, breathing under chemical control, posture, blood loss, altitude, and muscle fatigue/recovery (`FlexingBody`, `LivingBody`). Includes the mesh-free `RegionalPlugin` / `PelvicTissueDrive` hook (`src/plugin.rs`) ready for external anatomy plugins (including `genny-pelvis`). |
+| [`genny-pelvis`](crates/genny-pelvis) | **GPL-3.0-only.** External regional pelvic plugin crate implementing `foreplay_physiology::plugin::RegionalPlugin` (`PelvisPhysiologyPlugin`), exact `foreplay-anatomy` pelvic bone/landmark anchor resolution (`PelvicAnchorFrame`), pure-data `PelvicParameters` + `PelvicSurfaceProvider` trait (defaulting to zero-geometry `EmptySurfaceProvider`), and pure-math skin/tissue adapters. Ships zero genital geometry by default. |
 | [`genny-tissue`](crates/genny-tissue) | The GPU soft-tissue solver (wgpu + WGSL): Vertex Block Descent with stable Neo-Hookean tissue and Hill-type active muscle fibres, skinned anchors, crowd LOD. `GennyCharacter` is the one-call entry point: `new → settle → step(pose, activation, dt) → read_skin / correction_for`, so bodies bulge, jiggle and slide under the skin. |
 
 Names: the `foreplay-*` crates keep the names they have inside the Foreplay engine, so code moves
@@ -49,6 +50,7 @@ cargo run --release -p genny-tissue --example genny_pose_suite -- --out suite --
 
 cargo test --release --workspace
 cargo test --release -p foreplay-physiology --all-features
+cargo test --release -p genny-pelvis
 ```
 
 ## How good is it today
@@ -87,7 +89,7 @@ Known gaps, in the order we plan to close them:
 
 ## Licences
 
-- Genny's `genny-tissue` and `foreplay-physiology` crates are **GPL-3.0-only** ([LICENSE](LICENSE)).
+- Genny's `genny-tissue`, `genny-pelvis`, and `foreplay-physiology` crates are **GPL-3.0-only** ([LICENSE](LICENSE)).
 - Synced engine crates `foreplay-anatomy`, `foreplay-drape`, `foreplay-motion`, `foreplay-skin`, and
   the code of `foreplay-people` carry **MPL-2.0** from Foreplay (github.com/xirtus/Foreplay).
 - `crates/foreplay-people/data/mhr_people.fpb` is derived from Meta's Momentum Human Rig (MHR)
