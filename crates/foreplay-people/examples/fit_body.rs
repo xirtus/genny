@@ -10,7 +10,8 @@
 //! ```text
 //! cargo run --release -p foreplay-people --example fit_body -- MODEL.obj|MODEL.fpm OUT_DIR
 //!     [--name NAME] [--sex woman|man|0..1] [--height METRES] [--fat 0.25]
-//!     [--wrap] [--face]
+//!     [--wrap] [--keep-head] [--keep-feet] [--reach-m M] [--rounds LIST|N]
+//!     [--min-cos C] [--along-normal A] [--face] [--face-warp]
 //! ```
 //!
 //! `--wrap` also lays our body onto the model's skin
@@ -19,21 +20,54 @@
 //! model's shape: only wrap your own, CC0 or permitted adult models.
 //!
 //! `--face` also reads the face ([`foreplay_people::face_fit`]) and writes the whole person,
-//! body and face, to `OUT_DIR/NAME.fpperson`. A face is a likeness: only your own, or with the
-//! person's or the model's owner's permission.
+//! body and face, to `OUT_DIR/NAME.fpperson`. `--face-warp` layers a bounded dense residual
+//! warp onto `OUT_DIR/NAME.fpfacewarp`. When `--face` and `--wrap` are both passed in one
+//! run, `keep_head` is enabled automatically and the wrap is computed on top of the fitted
+//! face person so outputs compose cleanly without overwriting each other.
 //!
 //! Writes `OUT_DIR/NAME.fpbody` (the preset), `OUT_DIR/NAME-compare.png`
 //! (the model and our body side by side, front, side and back, and both outlines
-//! on top of each other) and `OUT_DIR/NAME-report.txt`.
+//! on top of each other), `OUT_DIR/NAME-report.txt`, `OUT_DIR/NAME-report.json`
+//! (including a non-breaking `physiology` profile), and `OUT_DIR/NAME-physiology.json`.
 
+use foreplay_anatomy::landmarks::{LANDMARK_DEFS, LandmarkId};
+use foreplay_anatomy::soa::fixed_name_str;
 use foreplay_people::BodyArea;
 use foreplay_people::body_fit::{BodyFit, FitMesh, FitOptions, Profile, fit, read_fpm, read_obj};
-use foreplay_people::face_fit::{FaceOptions, Likeness, fit_face};
-use foreplay_people::body_wrap::{WrapOptions, wrap, write_wrap};
+use foreplay_people::body_wrap::{WrapOptions, silhouette_iou, wrap, wrap_person, write_wrap};
+use foreplay_people::face_fit::{FaceOptions, Likeness, fit_face, fit_face_warp};
+use foreplay_people::Person;
 use image::{Rgb, RgbImage};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
+
+const PELVIS_BONES: &[&str] = &[
+    "sacrum",
+    "coccyx",
+    "ilium.L",
+    "ilium.R",
+    "ischium.L",
+    "ischium.R",
+    "pubis.L",
+    "pubis.R",
+    "femur.L",
+    "femur.R",
+];
+
+const PELVIS_LANDMARKS: &[LandmarkId] = &[
+    LandmarkId::SacrumDorsum,
+    LandmarkId::Coccyx,
+    LandmarkId::IliacCrest,
+    LandmarkId::AnteriorSuperiorIliacSpine,
+    LandmarkId::PosteriorSuperiorIliacSpine,
+    LandmarkId::AnteriorInferiorIliacSpine,
+    LandmarkId::GlutealSurfaceIlium,
+    LandmarkId::PubicCrest,
+    LandmarkId::IschialTuberosity,
+    LandmarkId::GreaterTrochanter,
+];
 
 fn main() {
     if let Err(e) = run() {
@@ -42,13 +76,52 @@ fn main() {
     }
 }
 
+fn parse_rounds(spec: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("--rounds cannot be empty".into());
+    }
+    if !trimmed.contains(',') {
+        if let Ok(count) = trimmed.parse::<usize>() {
+            if count == 0 || count > 64 {
+                return Err("--rounds count must be in 1..=64".into());
+            }
+            if count == 1 {
+                return Ok(vec![40.0]);
+            }
+            let start = 40.0f32;
+            let end = 0.3f32;
+            return Ok((0..count)
+                .map(|i| {
+                    let t = i as f32 / (count - 1) as f32;
+                    start * (end / start).powf(t)
+                })
+                .collect());
+        }
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let v: f32 = part.trim().parse()?;
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("invalid --rounds stiffness value: {part}").into());
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err("--rounds cannot be empty".into());
+    }
+    Ok(out)
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = Vec::new();
     let mut opt = FitOptions::default();
+    let mut wrap_opt = WrapOptions::default();
     let mut name = None;
     let mut do_wrap = false;
     let mut do_face = false;
+    let mut do_face_warp = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -65,8 +138,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--height" => opt.height_m = Some(val()?.parse()?),
             "--fat" => opt.body_fat = val()?.parse()?,
             "--threads" => opt.threads = val()?.parse()?,
+            "--reach-m" => {
+                let v: f32 = val()?.parse()?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--reach-m must be a positive number".into());
+                }
+                wrap_opt.reach_m = v;
+            }
+            "--rounds" => wrap_opt.rounds = parse_rounds(&val()?)?,
+            "--min-cos" => {
+                let v: f32 = val()?.parse()?;
+                if !v.is_finite() || !(-1.0..=1.0).contains(&v) {
+                    return Err("--min-cos must be in -1..=1".into());
+                }
+                wrap_opt.min_cos = v;
+            }
+            "--along-normal" => {
+                let v: f32 = val()?.parse()?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err("--along-normal must be in 0..=1".into());
+                }
+                wrap_opt.along_normal = v;
+            }
+            "--keep-head" => {
+                wrap_opt.keep_head = true;
+                i += 1;
+                continue;
+            }
+            "--keep-feet" => {
+                wrap_opt.keep_feet = true;
+                i += 1;
+                continue;
+            }
             "--face" => {
                 do_face = true;
+                i += 1;
+                continue;
+            }
+            "--face-warp" => {
+                do_face = true;
+                do_face_warp = true;
                 i += 1;
                 continue;
             }
@@ -84,7 +195,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         i += 2;
     }
     if pos.len() != 2 {
-        return Err("usage: fit_body MODEL.obj|MODEL.fpm OUT_DIR [--name N] [--sex woman|man] [--height M] [--fat F]".into());
+        return Err("usage: fit_body MODEL.obj|MODEL.fpm OUT_DIR [--name N] [--sex woman|man] [--height M] [--fat F] [--wrap] [--keep-head] [--keep-feet] [--reach-m M] [--rounds LIST|N] [--min-cos C] [--along-normal A] [--face] [--face-warp]".into());
     }
     let input = PathBuf::from(&pos[0]);
     let out = PathBuf::from(&pos[1]);
@@ -107,10 +218,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(out.join(format!("{name}.fpbody")), f.preset.to_text())?;
     let report = report(&f, secs);
     std::fs::write(out.join(format!("{name}-report.txt")), &report)?;
-    std::fs::write(out.join(format!("{name}-report.json")), json(&f))?;
     picture(&f).save(out.join(format!("{name}-compare.png")))?;
     print!("{report}");
     println!("wrote {}", out.join(format!("{name}.fpbody")).display());
+
+    // Compose face + optional face_warp first so wrap runs cleanly on top of it
+    // without overwriting outputs or fighting a mismatched default face.
+    let mut composed_person: Option<Person> = None;
+    let mut composed_likeness: Option<Likeness> = None;
+    let mut applied_face_warp = None;
     if do_face {
         let t = Instant::now();
         let face = fit_face(&f, &FaceOptions::default())?;
@@ -122,23 +238,74 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             t.elapsed().as_secs_f32(),
             if face.unusual > 1.5 { "\n  this face is far from real ones, so the likeness is loose" } else { "" }
         );
+        let likeness = Likeness::new(&f.preset, &face);
         let path = out.join(format!("{name}.fpperson"));
-        std::fs::write(&path, Likeness::new(&f.preset, &face).to_text())?;
+        std::fs::write(&path, likeness.to_text())?;
         println!("wrote {}", path.display());
+        let mut person = likeness.person(1)?;
+        if do_face_warp {
+            let t = Instant::now();
+            let (fw, before_mm, after_mm) = fit_face_warp(&f, &person, 0.015)?;
+            let fw_path = out.join(format!("{name}.fpfacewarp"));
+            std::fs::write(&fw_path, fw.to_bytes())?;
+            fw.apply(&mut person)?;
+            println!(
+                "face_warp: {:.2} mm before, {:.2} mm after ({} vertices, {:.1} s)",
+                before_mm,
+                after_mm,
+                fw.index.len(),
+                t.elapsed().as_secs_f32()
+            );
+            println!("wrote {}", fw_path.display());
+            applied_face_warp = Some(fw);
+        }
+        composed_likeness = Some(likeness);
+        composed_person = Some(person);
     }
+
+    let anchor_person = match composed_person.as_ref() {
+        Some(p) => p.clone(),
+        None => f.preset.person(1)?,
+    };
+    let phys_json = physiology_json(&f, &anchor_person);
+    let phys_path = out.join(format!("{name}-physiology.json"));
+    std::fs::write(&phys_path, format!("{phys_json}\n"))?;
+    std::fs::write(out.join(format!("{name}-report.json")), json(&f, &phys_json))?;
+    println!("wrote {}", phys_path.display());
+
     if do_wrap {
         println!(
             "wrap: this copies the model's own shape; only wrap your own, CC0 or permitted adult models"
         );
+        if do_face && !wrap_opt.keep_head {
+            wrap_opt.keep_head = true;
+            println!("wrap: enabling --keep-head automatically to preserve fitted face");
+        }
         let t = Instant::now();
-        let w = wrap(&f, &WrapOptions::default())?;
+        let w = match composed_person.as_ref() {
+            Some(p) => wrap_person(&f, p, &wrap_opt)?,
+            None => wrap(&f, &wrap_opt)?,
+        };
         let path = out.join(format!("{name}.fpwrap"));
         std::fs::write(&path, write_wrap(&w.offsets))?;
         let prof = Profile::measure(&w.wrapped.positions, &w.wrapped.triangles);
         let r = prof.residuals(&f.source_profile);
         let rms = (r.iter().map(|e| e * e).sum::<f32>() / r.len().max(1) as f32).sqrt();
+        let iou_before = silhouette_iou(&w.unwrapped, &f.source, 0.002);
+        let iou_after = silhouette_iou(&w.wrapped, &f.source, 0.002);
         let mut s = String::new();
         let _ = writeln!(s, "Wrap ({:.1} s):", t.elapsed().as_secs_f32());
+        let _ = writeln!(
+            s,
+            "  options: keep_head={}, keep_hands={}, keep_feet={}, reach_m={:.4}, min_cos={:.3}, along_normal={:.3}, rounds={:?}",
+            wrap_opt.keep_head,
+            wrap_opt.keep_hands,
+            wrap_opt.keep_feet,
+            wrap_opt.reach_m,
+            wrap_opt.min_cos,
+            wrap_opt.along_normal,
+            wrap_opt.rounds
+        );
         let _ = writeln!(
             s,
             "  our skin to the model's: {:.1} mm average before, {:.1} mm after",
@@ -148,6 +315,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             s,
             "  the model's skin to ours: {:.1} mm before, {:.1} mm after",
             w.back_before_mm, w.back_after_mm
+        );
+        let _ = writeln!(
+            s,
+            "  silhouette IoU (7 views, 2 mm): mean {:.5} -> {:.5}, min {:.5} -> {:.5}",
+            iou_before.mean, iou_after.mean, iou_before.min, iou_after.min
         );
         let _ = writeln!(s, "  tape rms: {:.2} cm before, {rms:.2} cm after", f.rms_cm);
         let _ = writeln!(s, "  held smooth between the legs: {} vertices", w.held_smooth);
@@ -161,11 +333,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let _ = writeln!(s, "    {n:<14}{a:>6.1}  {b:>6.1}  {c:>6.1}");
         }
-        // Played back: the preset with its wrap, rebuilt and posed.
+        // Played back: the composed person (or preset) with its wrap, rebuilt and posed.
         {
-            let mut p = f.preset.clone();
-            p.wrap = Some(std::sync::Arc::new(w.offsets.clone()));
-            let person = p.person(1)?;
+            let person = if let Some(likeness) = composed_likeness.as_ref() {
+                let mut l = likeness.clone();
+                l.body.wrap = None;
+                let mut p = l.person(1)?;
+                if let Some(fw) = applied_face_warp.as_ref() {
+                    fw.apply(&mut p)?;
+                }
+                p.add_rest_offsets(&w.offsets);
+                p
+            } else {
+                let mut p = f.preset.clone();
+                p.wrap = Some(std::sync::Arc::new(w.offsets.clone()));
+                p.person(1)?
+            };
             let back = person.pose(&w.pose)?;
             let mut worst = 0.0f32;
             let mut sum = 0.0f32;
@@ -404,8 +587,85 @@ fn picture(f: &BodyFit) -> RgbImage {
     img
 }
 
+/// Baseline physiology defaults matching `foreplay_physiology::Subject`
+/// (computed directly so `foreplay-people` stays permissive with zero
+/// GPL-3.0-only dependency), plus live `genny-pelvis` anchor verification.
+fn physiology_json(f: &BodyFit, person: &Person) -> String {
+    let p = &f.preset;
+    let sex = p.sex.clamp(0.0, 1.0);
+    let h = p.height_m;
+    let w = p.mass_kg;
+    let fat = p.body_fat.clamp(0.04, 0.55);
+    let age_years = 30.0f32;
+    let fitness = 0.45f32;
+    let area_m2 = 0.202 * w.powf(0.425) * h.powf(0.725);
+    let hb_g_dl = 13.6 + 1.6 * sex;
+    let blood_man = 0.3669 * h * h * h + 0.032_19 * w + 0.6041;
+    let blood_woman = 0.3561 * h * h * h + 0.033_08 * w + 0.1833;
+    let blood_volume_l = (blood_woman + (blood_man - blood_woman) * sex)
+        * (1.0 + 0.12 * (fitness - 0.45).max(0.0));
+    let vo2_max_ml_kg = (30.0 + 34.0 * fitness + 6.0 * (sex - 0.5))
+        * (1.0 - 0.006 * (age_years - 30.0).max(0.0));
+    let vo2_max_l = vo2_max_ml_kg * w * 1.0e-3;
+    let lean = w * (1.0 - fat);
+    let vo2_rest_l = (3.9 * lean + 1.0 * (w - lean)) * 1.0e-3;
+    let muscle_kg = lean * 0.52;
+    let resting_hr_bpm = 76.0 - 26.0 * fitness.clamp(0.0, 1.0);
+    let max_hr_bpm = 208.0 - 0.7 * age_years;
+    let cardiac_output_rest_l = 3.0 * area_m2;
+    let lung_vital_capacity_l = (3.7 + 1.5 * sex) * (h / 1.70).powi(2);
+
+    let bones: HashSet<&str> = person
+        .anatomy
+        .bone_names()
+        .iter()
+        .filter_map(|n| fixed_name_str(n))
+        .collect();
+    let mut bones_present = Vec::new();
+    let mut bones_missing = Vec::new();
+    for &b in PELVIS_BONES {
+        if bones.contains(b) {
+            bones_present.push(b);
+        } else {
+            bones_missing.push(b);
+        }
+    }
+
+    let landmark_ids: HashSet<u32> = person
+        .anatomy
+        .landmarks()
+        .iter()
+        .map(|l| l.landmark_id)
+        .collect();
+    let mut lm_present = Vec::new();
+    let mut lm_missing = Vec::new();
+    for &id in PELVIS_LANDMARKS {
+        let name = LANDMARK_DEFS[id as usize].name;
+        if landmark_ids.contains(&(id as u32)) {
+            lm_present.push(name);
+        } else {
+            lm_missing.push(name);
+        }
+    }
+    let ready = bones_missing.is_empty() && lm_missing.is_empty();
+    let qlist = |xs: &[&str]| {
+        xs.iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    format!(
+        "{{\"schema\": \"foreplay.physiology-profile.v1\", \"source\": \"foreplay_physiology::Subject defaults\", \"sex\": {sex:.3}, \"height_m\": {h:.3}, \"mass_kg\": {w:.1}, \"body_fat\": {fat:.3}, \"age_years\": {age_years:.1}, \"fitness\": {fitness:.2}, \"body_surface_area_m2\": {area_m2:.3}, \"muscle_kg\": {muscle_kg:.2}, \"resting_hr_bpm\": {resting_hr_bpm:.1}, \"max_hr_bpm\": {max_hr_bpm:.1}, \"vo2_max_ml_kg_min\": {vo2_max_ml_kg:.2}, \"vo2_max_l_min\": {vo2_max_l:.3}, \"vo2_rest_l_min\": {vo2_rest_l:.3}, \"blood_volume_l\": {blood_volume_l:.3}, \"haemoglobin_g_dl\": {hb_g_dl:.2}, \"cardiac_output_rest_l_min\": {cardiac_output_rest_l:.3}, \"lung_vital_capacity_l\": {lung_vital_capacity_l:.3}, \"genny_pelvis_anchors\": {{\"ready\": {ready}, \"bones_present\": [{}], \"bones_missing\": [{}], \"landmarks_present\": [{}], \"landmarks_missing\": [{}]}}}}",
+        qlist(&bones_present),
+        qlist(&bones_missing),
+        qlist(&lm_present),
+        qlist(&lm_missing),
+    )
+}
+
 /// Numbers only, for batch summaries.
-fn json(f: &BodyFit) -> String {
+fn json(f: &BodyFit, phys_json: &str) -> String {
     let pairs = |v: &[(&str, f32)]| {
         v.iter()
             .map(|(n, x)| format!("{n:?}: {x:.3}"))
@@ -424,7 +684,7 @@ fn json(f: &BodyFit) -> String {
             .join(", ")
     });
     format!(
-        "{{\"name\": {:?}, \"sex\": {:.3}, \"height_m\": {:.3}, \"mass_kg\": {:.1}, \"rms_cm\": {:.3}, \"start_rms_cm\": {:.3}, \"model\": {{{}}}, \"ours\": {{{}}}, \"gaps\": {{{}}}, \"at_limit\": [{}], \"sliders\": {{{}}}, \"scan\": [{}]}}\n",
+        "{{\"name\": {:?}, \"sex\": {:.3}, \"height_m\": {:.3}, \"mass_kg\": {:.1}, \"rms_cm\": {:.3}, \"start_rms_cm\": {:.3}, \"model\": {{{}}}, \"ours\": {{{}}}, \"gaps\": {{{}}}, \"at_limit\": [{}], \"sliders\": {{{}}}, \"scan\": [{}], \"physiology\": {phys_json}}}\n",
         f.preset.name,
         f.preset.sex,
         f.preset.height_m,

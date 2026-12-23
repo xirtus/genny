@@ -15,6 +15,11 @@ use crate::skeleton::{Globals, Skeleton};
 use bevy_math::{Mat3, Quat, Vec3};
 use std::f32::consts::{PI, TAU};
 
+pub use crate::rig_instinct::{
+    InstinctBus, RIG_INSTINCT_MAGIC, RigChannel, RigClass, RigError, RigInstinct, RigSchema,
+    is_biped_anatomy_bone,
+};
+
 /// The parts that are asked for, in this order.
 pub const TIPS: [&str; 5] = ["LeftHand", "RightHand", "LeftFoot", "RightFoot", "Head"];
 /// The joints it answers for; hips and ends stay with the caller.

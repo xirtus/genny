@@ -432,11 +432,26 @@ fn neighbours(n: usize, tris: &[[u32; 3]]) -> Vec<Vec<u32>> {
 /// Solves `(W + s L) d = W t` for the offsets `d`, one axis at a time, by
 /// conjugate gradients from the last answer. `L` is the graph Laplacian.
 /// `k` scales the stiffness around each vertex (edge `ij` gets the mean of
-/// `k[i]` and `k[j]`).
-fn solve(nb: &[Vec<u32>], w: &[f32], t: &[[f32; 3]], s: f32, k: &[f32], d: &mut [[f32; 3]]) {
+/// `k[i]` and `k[j]`). Vertices marked in `pin` are held exactly at `t[i]`
+/// (Dirichlet boundary condition), so kept regions keep their exact shape
+/// while surrounding vertices blend smoothly into the boundary.
+fn solve_pinned(
+    nb: &[Vec<u32>],
+    w: &[f32],
+    t: &[[f32; 3]],
+    s: f32,
+    k: &[f32],
+    pin: Option<&[bool]>,
+    d: &mut [[f32; 3]],
+) {
     let n = w.len();
+    let is_pinned = |i: usize| pin.is_some_and(|p| p[i]);
     let apply = |x: &[f32], out: &mut [f32]| {
         for i in 0..n {
+            if is_pinned(i) {
+                out[i] = 0.0;
+                continue;
+            }
             let mut l = 0.0;
             for &j in &nb[i] {
                 let j = j as usize;
@@ -446,11 +461,17 @@ fn solve(nb: &[Vec<u32>], w: &[f32], t: &[[f32; 3]], s: f32, k: &[f32], d: &mut 
         }
     };
     for a in 0..3 {
-        let b: Vec<f32> = (0..n).map(|i| w[i] * t[i][a]).collect();
-        let mut x: Vec<f32> = d.iter().map(|v| v[a]).collect();
+        let b: Vec<f32> = (0..n)
+            .map(|i| if is_pinned(i) { 0.0 } else { w[i] * t[i][a] })
+            .collect();
+        let mut x: Vec<f32> = (0..n)
+            .map(|i| if is_pinned(i) { t[i][a] } else { d[i][a] })
+            .collect();
         let mut ax = vec![0.0; n];
         apply(&x, &mut ax);
-        let mut r: Vec<f32> = (0..n).map(|i| b[i] - ax[i]).collect();
+        let mut r: Vec<f32> = (0..n)
+            .map(|i| if is_pinned(i) { 0.0 } else { b[i] - ax[i] })
+            .collect();
         let mut p = r.clone();
         let mut rr: f32 = r.iter().map(|v| v * v).sum();
         let bb: f32 = b.iter().map(|v| v * v).sum::<f32>().max(1e-20);
@@ -466,14 +487,16 @@ fn solve(nb: &[Vec<u32>], w: &[f32], t: &[[f32; 3]], s: f32, k: &[f32], d: &mut 
             }
             let alpha = rr / pap;
             for i in 0..n {
-                x[i] += alpha * p[i];
-                r[i] -= alpha * ap[i];
+                if !is_pinned(i) {
+                    x[i] += alpha * p[i];
+                    r[i] -= alpha * ap[i];
+                }
             }
             let rr2: f32 = r.iter().map(|v| v * v).sum();
             let beta = rr2 / rr;
             rr = rr2;
             for i in 0..n {
-                p[i] = r[i] + beta * p[i];
+                p[i] = if is_pinned(i) { 0.0 } else { r[i] + beta * p[i] };
             }
         }
         for i in 0..n {
@@ -502,7 +525,14 @@ fn invert3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
 /// Pulls the vertices in `share` (0..1 each) toward one move of their own
 /// rest shape: a shift, a size change within 15 % and, with `turn`, a
 /// rotation, fitted to where their matches want them.
-fn keep_whole(base: &[[f32; 3]], acc: &mut [[f32; 3]], w: &mut [f32], share: &[f32], turn: bool) {
+/// Returns the fitted rigid/similarity offset per vertex when matches exist.
+fn keep_whole(
+    base: &[[f32; 3]],
+    acc: &mut [[f32; 3]],
+    w: &mut [f32],
+    share: &[f32],
+    turn: bool,
+) -> Option<Vec<[f32; 3]>> {
     let n = base.len();
     let (mut sw, mut c, mut m) = (0.0f64, [0.0f64; 3], [0.0f64; 3]);
     let to = |i: usize, acc: &[[f32; 3]], w: &[f32]| add(base[i], mul(acc[i], 1.0 / w[i]));
@@ -518,7 +548,7 @@ fn keep_whole(base: &[[f32; 3]], acc: &mut [[f32; 3]], w: &mut [f32], share: &[f
         }
     }
     if sw <= 0.0 {
-        return;
+        return None;
     }
     let c = c.map(|v| v / sw);
     let m = m.map(|v| v / sw);
@@ -621,12 +651,14 @@ fn keep_whole(base: &[[f32; 3]], acc: &mut [[f32; 3]], w: &mut [f32], share: &[f
     } else {
         1.0
     };
+    let mut whole_out = vec![[0.0f32; 3]; n];
     for i in 0..n {
         if share[i] > 0.0 {
             let x = [0, 1, 2].map(|k| f64::from(base[i][k]) - c[k]);
             let p = [0, 1, 2]
                 .map(|r| (m[r] + grow * (0..3).map(|k| rot[r][k] * x[k]).sum::<f64>()) as f32);
             let whole = sub(p, base[i]);
+            whole_out[i] = whole;
             acc[i] = add(
                 mul(acc[i], 1.0 - share[i]),
                 mul(whole, HEAD_HOLD * share[i]),
@@ -634,6 +666,7 @@ fn keep_whole(base: &[[f32; 3]], acc: &mut [[f32; 3]], w: &mut [f32], share: &[f
             w[i] = w[i] * (1.0 - share[i]) + HEAD_HOLD * share[i];
         }
     }
+    Some(whole_out)
 }
 
 /// How far the model's hand skin looks for ours.
@@ -969,7 +1002,9 @@ const FOOT_BONES: [&str; 7] = [
 /// Smoothing passes over where a kept hand or foot gives way to the wrap.
 const HAND_BLEND_STEPS: usize = 16;
 /// Smoothing passes over where the kept head gives way to the wrap.
-const HEAD_BLEND_STEPS: usize = 24;
+/// Kept localized to the neck below the pinned skull/mandible boundary so
+/// the fade neither leaks up into the face nor down onto the shoulders.
+const HEAD_BLEND_STEPS: usize = 12;
 
 /// Stiffness between the legs, against 1 elsewhere.
 const LEGS_STIFF: f32 = 40.0;
@@ -1080,23 +1115,30 @@ pub fn wrap_person(
         .filter(|(t, p)| *t && p[1] < 0.84 * src_top)
         .map(|(_, p)| *p)
         .collect();
-    // How much each vertex belongs to the head: all of the skull and jaw,
-    // fading out down the neck.
-    let head_share: Option<Vec<f32>> = opt.keep_head.then(|| {
+    // How much each vertex belongs to the head: skull and jaw stay strictly
+    // pinned at 1.0 (exact similarity transform, zero face deformation),
+    // fading out only downward across the neck.
+    let head_keep: Option<(Vec<f32>, Vec<bool>)> = opt.keep_head.then(|| {
         let skull = weight_on(person, |n| {
             n.starts_with("skull") || n.starts_with("mandible")
         });
         let neck = weight_on(person, |n| n.starts_with("cervical"));
+        let core: Vec<bool> = skull.iter().map(|&s| s >= 0.90).collect();
         let mut h: Vec<f32> = skull
             .iter()
             .zip(&neck)
-            .map(|(s, c)| (s + 0.6 * c).min(1.0))
+            .enumerate()
+            .map(|(i, (s, c))| if core[i] { 1.0 } else { (s + 0.6 * c).min(1.0) })
             .collect();
-        // Bone weights change sharply under the jaw; spread the change out so
-        // the held head and the wrapped neck meet without a ridge.
+        // Bone weights change sharply under the jaw; spread the change out
+        // strictly across non-core neck vertices so the pinned head and the
+        // wrapped neck meet without a ridge and zero face vertices soften.
         for _ in 0..HEAD_BLEND_STEPS {
             h = (0..n)
                 .map(|i| {
+                    if core[i] {
+                        return 1.0;
+                    }
                     if nb[i].is_empty() {
                         return h[i];
                     }
@@ -1105,7 +1147,7 @@ pub fn wrap_person(
                 })
                 .collect();
         }
-        h
+        (h, core)
     });
     // Each kept hand and foot by itself, fading out over the wrist or ankle.
     let keep_part = |sfx: &str, part: &dyn Fn(&str) -> bool| -> Vec<f32> {
@@ -1234,14 +1276,15 @@ pub fn wrap_person(
                 w[i] += 1.0;
             }
         }
-        if let Some(h) = &head_share {
-            // The head keeps its own shape: it may only move and grow as a
-            // whole, to where the model's head is.
-            keep_whole(&base, &mut acc, &mut w, h, false);
-        }
+        let head_whole = head_keep.as_ref().and_then(|(h, _)| {
+            // The head keeps its exact shape via a similarity transform
+            // (translation, uniform scale, rotation): preserves face ratios
+            // while aligning subtle head nod/turn for better silhouette IoU.
+            keep_whole(&base, &mut acc, &mut w, h, true)
+        });
         for h in &whole_parts {
             // So do hands and feet (ours have nails and creases), turning too.
-            keep_whole(&base, &mut acc, &mut w, h, true);
+            let _ = keep_whole(&base, &mut acc, &mut w, h, true);
         }
         for i in 0..n {
             if !armpit[i] || held[i] {
@@ -1264,7 +1307,7 @@ pub fn wrap_person(
                 w[i] = FOLD_WEIGHT;
             }
         }
-        let t: Vec<[f32; 3]> = (0..n)
+        let mut t: Vec<[f32; 3]> = (0..n)
             .map(|i| {
                 if w[i] > 0.0 {
                     mul(acc[i], 1.0 / w[i])
@@ -1273,8 +1316,18 @@ pub fn wrap_person(
                 }
             })
             .collect();
+        let pin = if let (Some((_, core)), Some(whole)) = (&head_keep, &head_whole) {
+            for i in 0..n {
+                if core[i] {
+                    t[i] = whole[i];
+                }
+            }
+            Some(core.as_slice())
+        } else {
+            None
+        };
         let w: Vec<f32> = w.iter().map(|&x| x.min(FOLD_WEIGHT)).collect();
-        solve(&nb, &w, &t, stiff, &k, &mut d);
+        solve_pinned(&nb, &w, &t, stiff, &k, pin, &mut d);
     }
 
     let wrapped: Vec<[f32; 3]> = (0..n).map(|i| add(base[i], d[i])).collect();
@@ -1356,6 +1409,103 @@ fn unpose(
         }
     }
     out
+}
+
+/// Multi-view orthographic silhouette IoU summary matching the 7 standard
+/// gate angles (front 0°, 30°, 60°, side 90°, 120°, 150°, back 180°).
+#[derive(Clone, Debug)]
+pub struct SilhouetteScore {
+    pub views: Vec<(&'static str, f32)>,
+    pub mean: f32,
+    pub min: f32,
+}
+
+/// Computes common-origin orthographic silhouette IoU across 7 azimuth views
+/// at raster resolution `cell_m` (e.g. `0.002` m = 2 mm).
+#[must_use]
+pub fn silhouette_iou(a: &FitMesh, b: &FitMesh, cell_m: f32) -> SilhouetteScore {
+    const ANGLES: [(&str, f32); 7] = [
+        ("front", 0.0),
+        ("30deg", 30.0),
+        ("60deg", 60.0),
+        ("side", 90.0),
+        ("120deg", 120.0),
+        ("150deg", 150.0),
+        ("back", 180.0),
+    ];
+    let cell = cell_m.max(0.0005);
+    let mut views = Vec::with_capacity(ANGLES.len());
+    for (name, deg) in ANGLES {
+        let (s, c) = deg.to_radians().sin_cos();
+        let proj = |v: [f32; 3]| (v[0] * c - v[2] * s, v[1]);
+        let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for v in a.positions.iter().chain(&b.positions) {
+            let (px, py) = proj(*v);
+            x0 = x0.min(px);
+            x1 = x1.max(px);
+            y0 = y0.min(py);
+            y1 = y1.max(py);
+        }
+        let w = ((x1 - x0) / cell).ceil().max(1.0) as usize + 2;
+        let h = ((y1 - y0) / cell).ceil().max(1.0) as usize + 2;
+        let raster = |m: &FitMesh| {
+            let mut mask = vec![false; w * h];
+            for t in &m.triangles {
+                let pa = proj(m.positions[t[0] as usize]);
+                let pb = proj(m.positions[t[1] as usize]);
+                let pc = proj(m.positions[t[2] as usize]);
+                let to_px = |p: (f32, f32)| ((p.0 - x0) / cell + 1.0, (p.1 - y0) / cell + 1.0);
+                let (pa, pb, pc) = (to_px(pa), to_px(pb), to_px(pc));
+                let bx0 = pa.0.min(pb.0).min(pc.0).floor().max(0.0) as usize;
+                let bx1 = (pa.0.max(pb.0).max(pc.0).ceil().max(0.0) as usize).min(w - 1);
+                let by0 = pa.1.min(pb.1).min(pc.1).floor().max(0.0) as usize;
+                let by1 = (pa.1.max(pb.1).max(pc.1).ceil().max(0.0) as usize).min(h - 1);
+                let area = (pb.0 - pa.0) * (pc.1 - pa.1) - (pb.1 - pa.1) * (pc.0 - pa.0);
+                if area.abs() < 1e-6 {
+                    // Thin/edge-on triangle: still mark corner pixels.
+                    for (px, py) in [pa, pb, pc] {
+                        let ix = (px as usize).min(w - 1);
+                        let iy = (py as usize).min(h - 1);
+                        mask[iy * w + ix] = true;
+                    }
+                    continue;
+                }
+                for y in by0..=by1 {
+                    let py = y as f32 + 0.5;
+                    for x in bx0..=bx1 {
+                        let px = x as f32 + 0.5;
+                        let w0 = ((pb.0 - px) * (pc.1 - py) - (pb.1 - py) * (pc.0 - px)) / area;
+                        let w1 = ((pc.0 - px) * (pa.1 - py) - (pc.1 - py) * (pa.0 - px)) / area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                            mask[y * w + x] = true;
+                        }
+                    }
+                }
+            }
+            mask
+        };
+        let ma = raster(a);
+        let mb = raster(b);
+        let (mut inter, mut uni) = (0usize, 0usize);
+        for (&ea, &eb) in ma.iter().zip(&mb) {
+            if ea && eb {
+                inter += 1;
+            }
+            if ea || eb {
+                uni += 1;
+            }
+        }
+        let iou = if uni == 0 {
+            1.0
+        } else {
+            inter as f32 / uni as f32
+        };
+        views.push((name, iou));
+    }
+    let mean = views.iter().map(|v| v.1).sum::<f32>() / views.len() as f32;
+    let min = views.iter().map(|v| v.1).fold(f32::MAX, f32::min);
+    SilhouetteScore { views, mean, min }
 }
 
 /// `.fpwrap` file: `FPWRAP1\0`, vertex count (u32 LE), then each offset as
@@ -1514,5 +1664,226 @@ mod tests {
         println!("toe edge spread: wrapped {free:.3}, kept {held:.3}");
         assert!(held < 1.05, "toes bent: {held}");
         assert!(held < free, "keeping the feet changed nothing");
+    }
+
+    #[test]
+    fn crotch_stiffness_stays_40x() {
+        assert_eq!(LEGS_STIFF, 40.0);
+        let p = Person::new(&PersonRecipe::woman(3, 1.68, 62.0)).unwrap();
+        let legs = between_the_legs(&p.body.rest_positions);
+        assert!(
+            legs.iter().any(|&x| x),
+            "between_the_legs should mark crotch region vertices"
+        );
+    }
+
+    #[test]
+    fn solve_pinned_holds_core_vertices_exact() {
+        let nb = vec![vec![1], vec![0, 2], vec![1, 3], vec![2]];
+        let w = vec![1.0, 1.0, 1.0, 1.0];
+        let t = vec![
+            [0.05, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [-0.05, 0.0, 0.0],
+        ];
+        let k = vec![1.0, 1.0, 1.0, 1.0];
+        let pin = vec![true, false, false, false];
+        let mut d = vec![[0.0; 3]; 4];
+        solve_pinned(&nb, &w, &t, 40.0, &k, Some(&pin), &mut d);
+        assert!(
+            (d[0][0] - 0.05).abs() < 1e-6,
+            "pinned vertex drifted to {}",
+            d[0][0]
+        );
+        assert!(
+            d[1][0] > d[2][0] && d[2][0] > d[3][0],
+            "free neighbors should blend monotonically: {d:?}"
+        );
+    }
+
+    #[test]
+    fn keep_whole_recovers_rigid_rotation_and_scale() {
+        let base = vec![
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.0, 0.1, 0.0],
+            [0.0, 0.0, 0.1],
+            [-0.1, -0.05, 0.02],
+        ];
+        let angle = 0.25f32;
+        let (s, c) = angle.sin_cos();
+        let scale = 1.08f32;
+        let shift = [0.02f32, -0.01, 0.03];
+        let mut acc = Vec::with_capacity(base.len());
+        let mut w = vec![1.0f32; base.len()];
+        for &p in &base {
+            let rp = [p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c];
+            let tp = [
+                rp[0] * scale + shift[0],
+                rp[1] * scale + shift[1],
+                rp[2] * scale + shift[2],
+            ];
+            acc.push(sub(tp, p));
+        }
+        let share = vec![1.0f32; base.len()];
+        let expected = acc.clone();
+        let whole = keep_whole(&base, &mut acc, &mut w, &share, true).unwrap();
+        for (got, exp) in whole.iter().zip(&expected) {
+            for k in 0..3 {
+                assert!(
+                    (got[k] - exp[k]).abs() < 1e-4,
+                    "similarity mismatch: got {got:?}, exp {exp:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn silhouette_iou_identity_and_perturbation() {
+        let a = FitMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [0.2, 0.0, 0.0],
+                [0.2, 0.4, 0.0],
+                [0.0, 0.4, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        let same = silhouette_iou(&a, &a, 0.005);
+        assert!((same.mean - 1.0).abs() < 1e-5, "self IoU {}", same.mean);
+        let mut b = a.clone();
+        for v in &mut b.positions {
+            v[0] *= 1.1;
+        }
+        let diff = silhouette_iou(&a, &b, 0.005);
+        assert!(diff.mean < 0.99 && diff.mean > 0.7, "perturbed IoU {}", diff.mean);
+    }
+
+    /// Verifies that `keep_head: true` keeps skull/face vertices on an exact
+    /// similarity transform (preserving face shape), improves 7-view silhouette
+    /// IoU over the unwrapped mesh, and leaves 40x crotch stiffness intact.
+    #[test]
+    #[ignore = "runs a full wrap; run in release"]
+    fn keep_head_preserves_face_shape_and_improves_iou() {
+        assert_eq!(LEGS_STIFF, 40.0);
+        let r = PersonRecipe::woman(3, 1.68, 62.0);
+        let target_person = Person::sculpted(&r, None, &|skin: &mut [[f32; 3]], _| {
+            for v in skin.iter_mut() {
+                // Broad torso offset (should wrap) + nose/cheek bump (must NOT
+                // leak into kept head when keep_head is true).
+                let (dx, dy) = (v[0] / 0.09, (v[1] - 1.02) / 0.09);
+                let torso_bump = (-(dx * dx + dy * dy)).exp();
+                if v[2] > 0.0 {
+                    v[2] += 0.022 * torso_bump;
+                }
+                if v[1] > 1.48 && v[2] > 0.04 {
+                    v[2] += 0.018;
+                }
+            }
+        })
+        .unwrap();
+        let base_person = Person::new(&r).unwrap();
+        let pose = PoseSpec::rest();
+        let base_pos = base_person.pose(&pose).unwrap();
+        let target_pos = target_person.pose(&pose).unwrap();
+        let tris = base_person.triangles().to_vec();
+        let model = FitMesh {
+            positions: target_pos.clone(),
+            triangles: tris.clone(),
+        };
+        let prof = crate::body_fit::Profile::measure(&model.positions, &model.triangles);
+        let f = BodyFit {
+            preset: crate::body_fit::BodyPreset {
+                name: "head-keep-test".into(),
+                sex: 0.0,
+                height_m: 1.68,
+                mass_kg: 62.0,
+                body_fat: 0.28,
+                scan: None,
+                shape: crate::body_shape::BodyShape::SCAN,
+                head_size: 1.0,
+                sculpt: 1.0,
+                measured: 1.0,
+                wrap: None,
+            },
+            alignment: crate::body_fit::Alignment {
+                up: "+Y".into(),
+                facing: "+Z".into(),
+                units_per_metre: 1.0,
+                facing_from_feet: true,
+            },
+            source: model.clone(),
+            source_profile: prof.clone(),
+            fitted_profile: prof,
+            fitted: FitMesh {
+                positions: base_pos,
+                triangles: tris.clone(),
+            },
+            rms_cm: 0.0,
+            start_rms_cm: 0.0,
+            gaps: Vec::new(),
+            at_limit: Vec::new(),
+            builds: 1,
+            pose,
+            shift: [0.0; 3],
+        };
+        let w = wrap_person(
+            &f,
+            &base_person,
+            &WrapOptions {
+                keep_head: true,
+                ..WrapOptions::default()
+            },
+        )
+        .unwrap();
+        let iou_before = silhouette_iou(&w.unwrapped, &model, 0.004);
+        let iou_after = silhouette_iou(&w.wrapped, &model, 0.004);
+        assert!(
+            iou_after.mean > iou_before.mean,
+            "silhouette IoU did not improve: {:.5} -> {:.5}",
+            iou_before.mean,
+            iou_after.mean
+        );
+        // Check pairwise edge-length preservation on core skull/mandible vertices.
+        let skull = weight_on(&base_person, |n| {
+            n.starts_with("skull") || n.starts_with("mandible")
+        });
+        let core: Vec<bool> = skull.iter().map(|&s| s >= 0.90).collect();
+        let mut lo = f32::MAX;
+        let mut hi = 0.0f32;
+        let mut edges = 0usize;
+        for t in &tris {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (a as usize, b as usize);
+                if !core[a] || !core[b] {
+                    continue;
+                }
+                let d0 = dot(
+                    sub(w.unwrapped.positions[a], w.unwrapped.positions[b]),
+                    sub(w.unwrapped.positions[a], w.unwrapped.positions[b]),
+                )
+                .sqrt();
+                if d0 < 2e-3 {
+                    continue;
+                }
+                let d1 = dot(
+                    sub(w.wrapped.positions[a], w.wrapped.positions[b]),
+                    sub(w.wrapped.positions[a], w.wrapped.positions[b]),
+                )
+                .sqrt();
+                let ratio = d1 / d0;
+                lo = lo.min(ratio);
+                hi = hi.max(ratio);
+                edges += 1;
+            }
+        }
+        assert!(edges > 500, "too few head edges checked: {edges}");
+        let spread = hi / lo;
+        assert!(
+            spread < 1.005,
+            "kept head face/skull edges deformed: spread={spread:.5} (lo={lo:.5}, hi={hi:.5})"
+        );
+        assert!(w.held_smooth > 0, "crotch region was not held smooth");
     }
 }

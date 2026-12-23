@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 bevy_math = { workspace = true }
 foreplay-anatomy = { path = "../foreplay-anatomy" }
+foreplay-motion = { path = "../foreplay-motion" }
 foreplay-physiology = { path = "../foreplay-physiology", default-features = false }
 foreplay-skin = { path = "../foreplay-skin", optional = true }
 foreplay-people = { path = "../foreplay-people", optional = true }
