@@ -604,3 +604,249 @@ fn skin_and_tissue_adapters_neutral_bounded_and_monotonic() {
         assert_eq!(tuned.breath, base.breath);
     }
 }
+
+fn make_test_rig_bus(
+    class: foreplay_motion::RigClass,
+    root: &str,
+    tip: &str,
+    ch_name: &str,
+    rot_q: bevy_math::Quat,
+    pos_delta: [f32; 3],
+) -> foreplay_motion::RigInstinct {
+    use foreplay_motion::instinct::axes;
+    use foreplay_motion::{RigChannel, RigInstinct, RigSchema};
+
+    let ch = RigChannel::new(
+        &class,
+        ch_name.into(),
+        root.into(),
+        true,
+        [0.02, -0.05, -0.08],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    let schema = RigSchema::new(class, root.into(), 0.85, vec![tip.into()], vec![ch]);
+    let in_dim = schema.input_dim();
+    let out_dim = schema.output_dim();
+    let mut bias = axes(rot_q).to_vec();
+    bias.extend(pos_delta);
+    RigInstinct {
+        schema,
+        mean: vec![0.0; in_dim],
+        scale: vec![1.0; in_dim],
+        sizes: vec![in_dim, out_dim],
+        layers: vec![(vec![0.0; in_dim * out_dim], bias)],
+        sources: "genny-pelvis test".into(),
+    }
+}
+
+#[test]
+fn pelvic_anatomy_bus_consumer_handles_absent_disabled_valid_and_mismatched_buses() {
+    use bevy_math::Quat;
+    use foreplay_motion::skeleton::Skeleton;
+    use foreplay_motion::{InstinctBus, InstinctPack, PackMetadata, RigClass, RigError};
+    use genny_pelvis::{ANATOMY_BUS_NAMESPACE, PelvicAnatomyBusConsumer};
+
+    let root = (Vec3::ZERO, Quat::IDENTITY);
+    let tips = [Vec3::new(0.0, 1.0, 0.0)];
+
+    let q_anat = Quat::from_rotation_z(0.45);
+    let q_aux = Quat::from_rotation_x(0.35);
+    let q_quad = Quat::from_rotation_x(0.70);
+    let q_arach = Quat::from_rotation_y(-0.60);
+
+    let anat_bus = make_test_rig_bus(
+        RigClass::BipedAnatomy,
+        "pelvis",
+        "LeftHand",
+        "Vulva",
+        q_anat,
+        [0.04, -0.02, 0.01],
+    );
+    let aux_bus = make_test_rig_bus(
+        RigClass::BipedAux,
+        "pelvis",
+        "LeftHand",
+        "Vulva",
+        q_aux,
+        [0.01, 0.02, 0.03],
+    );
+    let quad_bus = make_test_rig_bus(
+        RigClass::Quadruped,
+        "HorsePelvis",
+        "FL_Hoof",
+        "Vulva",
+        q_quad,
+        [0.05, 0.0, 0.0],
+    );
+    let arach_bus = make_test_rig_bus(
+        RigClass::Arachnid,
+        "Thorax",
+        "Leg1_Tip",
+        "Vulva",
+        q_arach,
+        [0.0, 0.05, 0.0],
+    );
+
+    // 1. Absent anatomy bus in router and FPACK02 pack -> cleanly Ok(None).
+    let non_anatomy_router = InstinctBus::new(vec![aux_bus.clone(), quad_bus.clone()]);
+    let absent_from_router = PelvicAnatomyBusConsumer::from_router(&non_anatomy_router)
+        .expect("missing anatomy bus is allowed");
+    assert!(!absent_from_router.has_bus());
+    assert_eq!(absent_from_router.evaluate(root, &tips).unwrap(), None);
+    assert_eq!(
+        absent_from_router
+            .evaluate_from_router(&non_anatomy_router, root, &tips)
+            .unwrap(),
+        None
+    );
+
+    let non_anatomy_pack = InstinctPack::new_multi_bus(
+        PackMetadata::default(),
+        None,
+        vec![aux_bus.clone(), quad_bus.clone()],
+    );
+    let roundtrip_absent = InstinctPack::from_bytes(&non_anatomy_pack.to_bytes())
+        .expect("decode FPACK02 without anatomy bus");
+    let absent_from_pack = PelvicAnatomyBusConsumer::from_pack(&roundtrip_absent)
+        .expect("missing anatomy bus in pack is allowed");
+    assert!(!absent_from_pack.has_bus());
+    assert_eq!(absent_from_pack.evaluate(root, &tips).unwrap(), None);
+    assert_eq!(
+        absent_from_pack
+            .evaluate_from_pack(&roundtrip_absent, root, &tips)
+            .unwrap(),
+        None
+    );
+
+    // 2. Valid BipedAnatomy (/rig/biped/anatomy) bus in router & FPACK02 pack -> predicts cleanly.
+    let full_router =
+        InstinctBus::new(vec![aux_bus.clone(), quad_bus.clone(), anat_bus.clone()]);
+    let consumer = PelvicAnatomyBusConsumer::from_router(&full_router)
+        .expect("bind BipedAnatomy bus from router");
+    assert!(consumer.has_bus());
+    assert!(consumer.is_enabled());
+    assert_eq!(consumer.schema_hash(), Some(anat_bus.schema_hash()));
+    assert_eq!(
+        consumer.bus().unwrap().namespace(),
+        ANATOMY_BUS_NAMESPACE
+    );
+
+    let preds = consumer
+        .evaluate(root, &tips)
+        .expect("predict_checked succeeds")
+        .expect("anatomy bus emits transforms");
+    assert_eq!(preds.len(), 1);
+    assert!(preds[0].0.angle_between(q_anat) < 1e-3);
+    let expected_pos = Vec3::from_array([0.02, -0.05, -0.08])
+        + Vec3::from_array([0.04, -0.02, 0.01]) * 0.85;
+    assert!((preds[0].1.unwrap() - expected_pos).length() < 1e-5);
+
+    let full_pack = InstinctPack::new_multi_bus(
+        PackMetadata::default(),
+        None,
+        vec![aux_bus.clone(), quad_bus.clone(), anat_bus.clone()],
+    );
+    let roundtrip_full =
+        InstinctPack::from_bytes(&full_pack.to_bytes()).expect("decode FPACK02 with anatomy bus");
+    let pack_consumer =
+        PelvicAnatomyBusConsumer::from_pack(&roundtrip_full).expect("bind BipedAnatomy from pack");
+    let pack_preds = pack_consumer
+        .evaluate_from_pack(&roundtrip_full, root, &tips)
+        .unwrap()
+        .expect("pack anatomy predictions");
+    assert!(pack_preds[0].0.angle_between(q_anat) < 1e-3);
+
+    // Muting /rig/biped/anatomy on the router also silences evaluation cleanly.
+    let mut muted_router = full_router.clone();
+    muted_router.set_muted(ANATOMY_BUS_NAMESPACE, true);
+    assert_eq!(
+        consumer
+            .evaluate_from_router(&muted_router, root, &tips)
+            .unwrap(),
+        None
+    );
+
+    // 3. Disabled consumer (enabled = false) -> cleanly returns Ok(None) / Ok(false).
+    let mut disabled = consumer.clone();
+    disabled.set_enabled(false);
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.evaluate(root, &tips).unwrap(), None);
+    assert_eq!(
+        disabled
+            .evaluate_from_router(&full_router, root, &tips)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        disabled
+            .evaluate_from_pack(&roundtrip_full, root, &tips)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        disabled
+            .evaluate_instinct(&anat_bus, root, &tips)
+            .unwrap(),
+        None
+    );
+
+    // Skeleton mutation check with deliberately identical bone name "Vulva".
+    let sk = Skeleton {
+        names: vec!["Root".into(), "Vulva".into()],
+        parents: vec![None, Some(0)],
+        offsets: vec![Vec3::ZERO, Vec3::Y * 0.1],
+    };
+    let orig_rot = vec![Quat::IDENTITY, Quat::from_rotation_x(0.11)];
+    let orig_pos = vec![Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)];
+    let mut rot = orig_rot.clone();
+    let mut pos = orig_pos.clone();
+
+    assert!(!disabled
+        .apply(&sk, root, &tips, &mut rot, Some(&mut pos))
+        .unwrap());
+    assert_eq!(rot, orig_rot);
+    assert_eq!(pos, orig_pos);
+
+    // 4. Mismatched Quadruped / Arachnid / BipedAux passed directly -> ClassMismatch & zero mutation.
+    for (bad_bus, bad_class) in [
+        (&quad_bus, RigClass::Quadruped),
+        (&arach_bus, RigClass::Arachnid),
+        (&aux_bus, RigClass::BipedAux),
+    ] {
+        let expected_err = RigError::ClassMismatch {
+            expected: RigClass::BipedAnatomy,
+            got: bad_class,
+        };
+        assert_eq!(
+            PelvicAnatomyBusConsumer::new(Some(bad_bus.clone())).unwrap_err(),
+            expected_err
+        );
+        assert_eq!(
+            consumer.evaluate_instinct(bad_bus, root, &tips).unwrap_err(),
+            expected_err
+        );
+        assert_eq!(
+            disabled.evaluate_instinct(bad_bus, root, &tips).unwrap_err(),
+            expected_err
+        );
+        assert_eq!(
+            consumer
+                .apply_instinct(bad_bus, &sk, root, &tips, &mut rot, Some(&mut pos))
+                .unwrap_err(),
+            expected_err
+        );
+        assert_eq!(rot, orig_rot);
+        assert_eq!(pos, orig_pos);
+    }
+
+    // Binding a valid bus and applying mutates only the anatomy bone.
+    let mut binder = PelvicAnatomyBusConsumer::empty();
+    binder.bind(anat_bus).expect("bind valid BipedAnatomy bus");
+    assert!(binder
+        .apply(&sk, root, &tips, &mut rot, Some(&mut pos))
+        .unwrap());
+    assert!(rot[1].angle_between(q_anat) < 1e-3);
+    assert!((pos[1] - expected_pos).length() < 1e-5);
+    assert_eq!(rot[0], orig_rot[0]);
+    assert_eq!(pos[0], orig_pos[0]);
+}

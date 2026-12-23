@@ -81,13 +81,20 @@ pub mod joints;
 pub mod metrics;
 pub mod mired;
 pub mod own;
+pub mod pack;
 pub mod riding;
+pub mod rig_instinct;
 pub mod runout;
 pub mod runtime;
 pub mod skeleton;
 pub mod swim;
 
 pub use bevy_math::{Quat, Vec3};
+pub use pack::{InstinctPack, PackBusInfo, PackError, PackLicense, PackMetadata};
+pub use rig_instinct::{
+    InstinctBus, RIG_INSTINCT_MAGIC, RigChannel, RigClass, RigError, RigInstinct, RigSchema,
+    is_biped_anatomy_bone,
+};
 
 #[cfg(test)]
 mod tests;

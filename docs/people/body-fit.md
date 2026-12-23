@@ -25,7 +25,14 @@ difference. Right: a T-pose man, 0.87 cm. Grey is the model, blue is our fitted 
   it have neither line, read as 0, and keep the plain scan body they were fitted on.
 - `NAME-compare.png`: model and our body from the front, side and back, and both outlines on top of each other.
 - `NAME-report.txt` and `.json`: how the model was stood up, closeness, anatomical measures (model vs ours),
-  the difference per body region, sliders that hit their limit, every slider.
+  the difference per body region, sliders that hit their limit, every slider, and a non-breaking
+  `physiology` baseline profile (also written standalone as `NAME-physiology.json`).
+- `NAME-physiology.json`: baseline `foreplay_physiology::Subject` defaults (`sex`, `height_m`,
+  `mass_kg`, `body_fat`, `resting_hr_bpm`, `max_hr_bpm`, `vo2_max_ml_kg_min`, `vo2_max_l_min`,
+  `vo2_rest_l_min`, `blood_volume_l`, `haemoglobin_g_dl`, `cardiac_output_rest_l_min`,
+  `lung_vital_capacity_l`) plus verified `genny_pelvis_anchors` readiness (`sacrum`, `coccyx`,
+  `ilium.{L,R}`, `ischium.{L,R}`, `pubis.{L,R}`, `femur.{L,R}` and all 10 pelvic landmarks).
+  `.fpbody` itself stays strictly unchanged and free of physiology or genital geometry.
 - For several models: `summary.csv` (one row per body: every measure, gap and slider, ready for
   setting procedural targets and ranges) and `reach.md` (where our controls fall short, per body and
   on average; hand it to the body slider work).
@@ -49,8 +56,14 @@ Blender when it is installed (else export glTF first). Any units (m, cm, mm, inc
 facing, T-pose, A-pose or arms down, any mesh layout, welded or not.
 
 Options: `--name`, `--sex woman|man|0..1` (default: the fit decides), `--height METRES` (when the
-units are odd), `--fat 0.25` (sets the preset's mass, not its shape), `--wrap` (below), `--yes`,
-`--no-open`.
+units are odd), `--fat 0.25` (sets the preset's mass, not its shape), `--wrap` (below),
+`--keep-head`, `--keep-feet`, `--reach-m M`, `--rounds LIST|N`, `--min-cos C`, `--along-normal A`,
+`--face`, `--face-warp`, `--yes`, `--no-open`.
+
+When `--face` and `--wrap` are passed together in a single run, `--face` (and optional
+`--face-warp`, writing `NAME.fpfacewarp`) runs first and `--wrap` runs on top of the fitted face
+person with `--keep-head` enabled automatically, so the wrap preserves the fitted head/face shape
+and no outputs overwrite each other.
 
 Best results: one person, standing, in underwear or sportswear, hair off the shoulders. Clothes and
 long hair count as body. Hands and feet are not fitted. The face is read with `--face`.

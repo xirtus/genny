@@ -470,3 +470,286 @@ impl Likeness {
         }
     }
 }
+
+/// Dense rest-space residual offsets on the GNM identity face vertices,
+/// layered on top of a fitted 170-vector [`Likeness`]. Kept in its own
+/// `.fpfacewarp` sidecar so `.fpbody` and `.fpperson` stay backwards-compatible.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceWarp {
+    /// Vertex indices into [`Person::body::rest_positions`].
+    pub index: Vec<u32>,
+    /// Rest-space offset per indexed vertex (metres).
+    pub offsets: Vec<[f32; 3]>,
+}
+
+impl FaceWarp {
+    /// Adds these rest-space offsets onto `person`.
+    ///
+    /// # Errors
+    /// If index/offset counts differ or any vertex index is out of bounds.
+    pub fn apply(&self, person: &mut Person) -> Result<(), FitError> {
+        if self.index.len() != self.offsets.len() {
+            return Err(FitError::BadMesh("face warp index/offset count mismatch".into()));
+        }
+        let n = person.body.rest_positions.len();
+        let mut full = vec![[0.0f32; 3]; n];
+        for (&idx, &off) in self.index.iter().zip(&self.offsets) {
+            let i = idx as usize;
+            if i >= n {
+                return Err(FitError::BadMesh("face warp vertex index out of bounds".into()));
+            }
+            full[i] = off;
+        }
+        person.add_rest_offsets(&full);
+        Ok(())
+    }
+
+    /// Binary `.fpfacewarp` format: `FPFW1\0`, u32 LE count, count × u32 LE
+    /// vertex index, count × 3 × i16 LE in tenths of a millimetre.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = self.index.len();
+        let mut out = Vec::with_capacity(10 + count * 10);
+        out.extend_from_slice(b"FPFW1\0");
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        for &idx in &self.index {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+        for v in &self.offsets {
+            for a in v {
+                let q = (a * 10_000.0).round().clamp(-32767.0, 32767.0) as i16;
+                out.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Reads [`FaceWarp::to_bytes`].
+    ///
+    /// # Errors
+    /// If the bytes are not a valid `.fpfacewarp` file.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FitError> {
+        if bytes.len() < 10 || &bytes[..6] != b"FPFW1\0" {
+            return Err(FitError::BadMesh("not a .fpfacewarp file".into()));
+        }
+        let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+        if bytes.len() != 10 + count * 10 {
+            return Err(FitError::BadMesh(".fpfacewarp has the wrong length".into()));
+        }
+        let mut index = Vec::with_capacity(count);
+        for i in 0..count {
+            let o = 10 + i * 4;
+            index.push(u32::from_le_bytes([
+                bytes[o],
+                bytes[o + 1],
+                bytes[o + 2],
+                bytes[o + 3],
+            ]));
+        }
+        let base = 10 + count * 4;
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let o = base + i * 6;
+            let g = |k: usize| {
+                f32::from(i16::from_le_bytes([bytes[o + k], bytes[o + k + 1]])) / 10_000.0
+            };
+            offsets.push([g(0), g(2), g(4)]);
+        }
+        Ok(Self { index, offsets })
+    }
+}
+
+/// Computes a smooth, bounded dense residual warp on the GNM identity face
+/// vertices (`ScanFaces::builtin().identity.index`) on top of an already-fitted
+/// `face_person`. Returns `(warp, before_mm, after_mm)`.
+///
+/// # Errors
+/// If `face_person` cannot be posed or its mesh has no matching face vertices.
+pub fn fit_face_warp(
+    body: &BodyFit,
+    face_person: &Person,
+    max_offset_m: f32,
+) -> Result<(FaceWarp, f32, f32), FitError> {
+    let index = ScanFaces::builtin().identity.index.clone();
+    let max_d = max_offset_m.clamp(0.001, 0.03);
+    let mats = face_person.bone_matrices(&body.pose)?;
+    let posed: Vec<[f32; 3]> = face_person
+        .skin(&mats)
+        .into_iter()
+        .map(|v| [v[0] + body.shift[0], v[1] + body.shift[1], v[2] + body.shift[2]])
+        .collect();
+    let tris = face_person.triangles();
+    let mut vn = vec![[0.0f32; 3]; posed.len()];
+    for t in tris {
+        let [a, b, c] = t.map(|i| posed[i as usize]);
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let f = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for &i in t {
+            let s = &mut vn[i as usize];
+            s[0] += f[0];
+            s[1] += f[1];
+            s[2] += f[2];
+        }
+    }
+    for n in &mut vn {
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        *n = if l > 1e-12 {
+            [n[0] / l, n[1] / l, n[2] / l]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+    }
+
+    // Crop source triangles to a tight box around the face vertices.
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for &idx in &index {
+        let p = posed[idx as usize];
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k] - 0.04);
+            hi[k] = hi[k].max(p[k] + 0.04);
+        }
+    }
+    let src = &body.source;
+    let near: Vec<[u32; 3]> = src
+        .triangles
+        .iter()
+        .copied()
+        .filter(|t| {
+            t.iter().any(|&i| {
+                let q = src.positions[i as usize];
+                (0..3).all(|k| q[k] >= lo[k] && q[k] <= hi[k])
+            })
+        })
+        .collect();
+    if near.is_empty() {
+        return Err(FitError::BadMesh("found no face triangles for face warp".into()));
+    }
+    let grid = TriGrid::new(&src.positions, &near, 0.006);
+
+    let mut local_of = vec![u32::MAX; posed.len()];
+    for (li, &idx) in index.iter().enumerate() {
+        local_of[idx as usize] = li as u32;
+    }
+    let mut nb = vec![Vec::<usize>::new(); index.len()];
+    for t in tris {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (la, lb) = (local_of[a as usize], local_of[b as usize]);
+            if la != u32::MAX && lb != u32::MAX {
+                if !nb[la as usize].contains(&(lb as usize)) {
+                    nb[la as usize].push(lb as usize);
+                }
+                if !nb[lb as usize].contains(&(la as usize)) {
+                    nb[lb as usize].push(la as usize);
+                }
+            }
+        }
+    }
+
+    let mut delta = vec![[0.0f32; 3]; index.len()];
+    let (mut before_sum, mut before_n) = (0.0f64, 0usize);
+    for (li, &idx) in index.iter().enumerate() {
+        let p = posed[idx as usize];
+        let n = vn[idx as usize];
+        if let Some((q, fnrm, dist)) = grid.closest(p, max_d) {
+            let dot = n[0] * fnrm[0] + n[1] * fnrm[1] + n[2] * fnrm[2];
+            if dot >= 0.35 {
+                delta[li] = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                before_sum += f64::from(dist);
+                before_n += 1;
+            }
+        }
+    }
+    // Gentle smoothing to avoid single-vertex spikes around lips/nostrils.
+    for _ in 0..4 {
+        let prev = delta.clone();
+        for i in 0..delta.len() {
+            if nb[i].is_empty() {
+                continue;
+            }
+            let mut m = [0.0f32; 3];
+            for &j in &nb[i] {
+                for k in 0..3 {
+                    m[k] += prev[j][k];
+                }
+            }
+            let inv = 1.0 / nb[i].len() as f32;
+            for k in 0..3 {
+                delta[i][k] = 0.65 * prev[i][k] + 0.35 * m[k] * inv;
+            }
+        }
+    }
+    let mut after_sum = 0.0f64;
+    let mut after_n = 0usize;
+    let mut offsets = Vec::with_capacity(index.len());
+    for (li, &idx) in index.iter().enumerate() {
+        let mut dv = delta[li];
+        let len = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+        if len > max_d {
+            let s = max_d / len;
+            dv = [dv[0] * s, dv[1] * s, dv[2] * s];
+        }
+        let p = posed[idx as usize];
+        let moved = [p[0] + dv[0], p[1] + dv[1], p[2] + dv[2]];
+        if let Some((_, _, dist)) = grid.closest(moved, max_d * 1.5) {
+            after_sum += f64::from(dist);
+            after_n += 1;
+        }
+        // Unpose through the blended linear skinning rotation.
+        let b = &face_person.body;
+        let mut m = DMat3::ZERO;
+        for k in 0..4 {
+            let wk = f64::from(b.weights[idx as usize][k]);
+            if wk > 0.0 {
+                let a = &mats[b.bones[idx as usize][k] as usize];
+                m += DMat3::from_cols(
+                    DVec3::new(f64::from(a[0][0]), f64::from(a[1][0]), f64::from(a[2][0])) * wk,
+                    DVec3::new(f64::from(a[0][1]), f64::from(a[1][1]), f64::from(a[2][1])) * wk,
+                    DVec3::new(f64::from(a[0][2]), f64::from(a[1][2]), f64::from(a[2][2])) * wk,
+                );
+            }
+        }
+        let rest_dv = if m.determinant().abs() > 1e-6 {
+            (m.inverse() * d(dv)).as_vec3().to_array()
+        } else {
+            dv
+        };
+        offsets.push(rest_dv);
+    }
+    let before_mm = if before_n > 0 {
+        (1000.0 * before_sum / before_n as f64) as f32
+    } else {
+        0.0
+    };
+    let after_mm = if after_n > 0 {
+        (1000.0 * after_sum / after_n as f64) as f32
+    } else {
+        0.0
+    };
+    Ok((FaceWarp { index, offsets }, before_mm, after_mm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_warp_bytes_round_trip() {
+        let w = FaceWarp {
+            index: vec![10, 42, 1000],
+            offsets: vec![[0.0012, -0.0034, 0.0056], [0.0, 0.0, 0.0], [-0.01, 0.01, 0.0005]],
+        };
+        let back = FaceWarp::from_bytes(&w.to_bytes()).unwrap();
+        assert_eq!(back.index, w.index);
+        for (a, b) in w.offsets.iter().zip(&back.offsets) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-4);
+            }
+        }
+        assert!(FaceWarp::from_bytes(b"bad").is_err());
+    }
+}

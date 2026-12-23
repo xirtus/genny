@@ -17,6 +17,9 @@
 //!   [`foreplay_physiology::plugin::RegionalPlugin`].
 //! * [`anchors`] — [`PelvicAnchorFrame`] resolving exact pelvic bone transforms
 //!   and landmark coordinates directly from [`foreplay_anatomy::AnatomyAsset`].
+//! * [`bus`] — Optional [`PelvicAnatomyBusConsumer`] binding strictly to
+//!   [`foreplay_motion::RigClass::BipedAnatomy`] (`/rig/biped/anatomy`) with
+//!   zero cross-talk against `BipedCore` or non-anatomy rig buses.
 //! * [`surface`] — Pure-data [`PelvicParameters`], [`PelvicSurfaceOutput`],
 //!   [`PelvicSurfaceProvider`] trait, and the default zero-geometry
 //!   [`EmptySurfaceProvider`].
@@ -28,6 +31,7 @@
 
 pub mod adapters;
 pub mod anchors;
+pub mod bus;
 pub mod physiology;
 pub mod surface;
 
@@ -40,6 +44,9 @@ pub use adapters::{
 pub use anchors::{
     Bilateral, BoneAnchor, LandmarkAnchor, PELVIC_BONE_NAMES, PELVIC_LANDMARK_IDS,
     PelvicAnchorError, PelvicAnchorFrame,
+};
+pub use bus::{
+    ANATOMY_BUS_NAMESPACE, AnatomyBusPrediction, PelvicAnatomyBusConsumer, check_anatomy_bus,
 };
 pub use foreplay_physiology::plugin::{
     OrganCoupling, PelvicTissueDrive, PhysiologySnapshot, RegionalPlugin,

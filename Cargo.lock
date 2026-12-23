@@ -467,6 +467,7 @@ version = "0.1.0"
 dependencies = [
  "bevy_math",
  "foreplay-anatomy",
+ "foreplay-motion",
  "foreplay-people",
  "foreplay-physiology",
  "foreplay-skin",
