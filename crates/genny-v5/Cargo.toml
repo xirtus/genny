@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-only"
-description = "100% procedural, zero-patching, single-watertight-mesh human generator using fauna-style SDF Surface Nets + bone-local C2 Wendland RBF fitting."
+description = "100% procedural, zero-patching, all-quad watertight human generator on CC0 topology with Catmull-Clark subdivision, native extruded/sculpted pelvic anatomy, 17-region foreplay-skin masks, and MatSynth PBR skin synthesis."
 repository = "https://github.com/xirtus/genny"
 publish = false
 

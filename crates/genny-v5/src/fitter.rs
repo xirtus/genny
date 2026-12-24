@@ -10,7 +10,10 @@ use std::path::Path;
 
 use bevy_math::{Quat, Vec3, vec3};
 
-use crate::cage::{BaseCage, GrownHuman, HumanBone, HumanPose, compute_poly_normals};
+use crate::cage::{
+    BaseCage, GrownHuman, HumanBone, HumanPose, compute_poly_normals, measure_chin_y,
+    measure_crotch_y, measure_height, measure_nose_tip,
+};
 
 #[derive(Clone, Debug)]
 pub struct FpmMesh {
@@ -88,7 +91,7 @@ impl FpmMesh {
 
     #[must_use]
     pub fn height(&self) -> f32 {
-        self.positions.iter().map(|p| p.y).fold(0.0f32, f32::max)
+        measure_height(&self.positions).unwrap_or(0.0)
     }
 }
 
@@ -193,13 +196,7 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
 
     let scaled_rest: Vec<Vec3> = cage.rest_positions.iter().map(|&p| p * scale).collect();
     let c_src = cage.crotch_y * scale;
-    let crotch_tgt_raw = target
-        .positions
-        .iter()
-        .filter(|p| p.x.abs() < 0.010 && p.y > 0.35 * h_tgt && p.y < 0.56 * h_tgt)
-        .map(|p| p.y)
-        .fold(f32::INFINITY, f32::min);
-    let crotch_tgt = if crotch_tgt_raw.is_finite() { crotch_tgt_raw } else { c_src };
+    let crotch_tgt = measure_crotch_y(&target.positions, h_tgt).unwrap_or(c_src);
     let warped_heads = cage.warped_heads(scale, crotch_tgt, h_tgt);
 
     // Measure A-pose arm drop angle & leg spread delta so limbs overlap cleanly before ICP.
@@ -283,18 +280,8 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
 
     // 2-landmark face alignment (nose tip + chin): locks eyes, nose, lips & chin cleanly,
     // with a wide chest-to-jaw Z ramp (`0.78..0.89*h`) to avoid vertical neck shear creases.
-    let find_nose = |pts: &[Vec3]| -> Option<Vec3> {
-        pts.iter()
-            .copied()
-            .filter(|p| p.x.abs() < 0.014 && p.y > 0.87 * h_tgt && p.y < 0.96 * h_tgt)
-            .max_by(|a, b| a.z.total_cmp(&b.z))
-    };
-    let find_chin_y = |pts: &[Vec3], nose: Vec3| -> Option<f32> {
-        pts.iter()
-            .filter(|p| p.x.abs() < 0.016 && p.z > nose.z - 0.042 && p.y > 0.84 * h_tgt && p.y < nose.y - 0.025)
-            .map(|p| p.y)
-            .fold(None, |acc: Option<f32>, y| Some(acc.map_or(y, |c| c.min(y))))
-    };
+    let find_nose = |pts: &[Vec3]| measure_nose_tip(pts, h_tgt, 1.0);
+    let find_chin_y = |pts: &[Vec3], nose: Vec3| measure_chin_y(pts, nose, h_tgt, 1.0);
     if let (Some(nt), Some(ns)) = (find_nose(&target.positions), find_nose(&x)) {
         let head_dy = (nt.y - ns.y).clamp(-0.045, 0.045);
         let head_dz = (nt.z - ns.z).clamp(-0.12, 0.12);

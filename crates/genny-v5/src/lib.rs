@@ -19,7 +19,8 @@ pub mod skin_synth;
 pub use cage::{
     BONE_COUNT, BaseCage, BoneDef, BuildOptions, GrownHuman, HumanBone, HumanPose, HumanSkeleton,
     MeshTopologyStats, MotionKind, PelvicAnatomyKind, PelvicAnatomyParams, SkinChartRegion,
-    SkinSurfaceMask, compute_smooth_normals, pose_for_motion,
+    SkinSurfaceMask, compute_smooth_normals, measure_chin_y, measure_crotch_y, measure_height,
+    measure_nose_tip, pose_for_motion,
 };
 pub use fitter::{BenchmarkMetrics, CageFitResult, FpmMesh, evaluate_benchmark, fit_cage_to_mesh};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
