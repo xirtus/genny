@@ -1379,3 +1379,91 @@ fn whole_body_inverse_solver_reduces_chamfer_and_preserves_crotch_stiffness() {
         r.crotch_max_disp_mm
     );
 }
+
+#[test]
+fn curved_host_pelvis_live_conformer_reduces_error_and_renders_overlays() {
+    use genny_pelvis::{
+        HostSaddleSurface, OverlayMode, PelvisLiveConformer, SimpleObjMesh,
+        build_folded_overhang_cage,
+    };
+
+    // Build a synthetic curved-host reference mesh with known saddle + sculpted relief.
+    let saddle = HostSaddleSurface {
+        coeffs: [0.0, -0.08, 0.45, -0.60, 0.0, 0.12],
+    };
+    let mut cage = build_folded_overhang_cage(13, 15, 0.36, 0.52, 0.12);
+    for (i, v) in cage.vertices.iter_mut().enumerate() {
+        let w = cage.weights[i];
+        let free = 1.0 - w.rim;
+        let relief = if free > 0.0 {
+            v.y + (0.045 * w.mons + 0.030 * w.outer_fold - 0.035 * w.vestibule) * free
+        } else {
+            0.0
+        };
+        v.y = saddle.eval_f32(v.x, v.z) + relief;
+    }
+    let sub = cage.subdivide(2);
+    let refr = SimpleObjMesh {
+        positions: sub.positions,
+        normals: sub.normals,
+        triangles: sub.indices.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+    };
+
+    let mut conf = PelvisLiveConformer::new("synthetic_curved", refr, 0.115);
+    let before = conf.last_stats.rmse_mm;
+    for _ in 0..25 {
+        let _ = conf.step_once();
+    }
+    let after = conf.last_stats.rmse_mm;
+    assert!(
+        after < before,
+        "curved-host conformer RMSE should decrease: {before:.3} -> {after:.3} mm"
+    );
+    assert_eq!(conf.last_stats.self_intersections, 0);
+    assert!(conf.last_stats.rim_max_mm < 0.01);
+
+    let f_ghost = conf.render_frame(OverlayMode::GhostAlpha(0.45), 128);
+    let f_heat = conf.render_frame(OverlayMode::ErrorHeatmap, 128);
+    assert_eq!(f_ghost.rgb.len(), f_ghost.width * f_ghost.height);
+    assert_eq!(f_heat.rgb.len(), f_heat.width * f_heat.height);
+    assert!(conf.export_clean_relief_obj().contains("v "));
+    assert!(conf.export_params_json().contains("mons_fullness"));
+}
+
+#[cfg(feature = "people")]
+#[test]
+fn whole_body_live_conformer_discovers_sliders_and_reduces_error() {
+    use foreplay_anatomy::pose::{PoseSpec, skinning_matrices};
+    use foreplay_people::{BodyArea, Person, PersonRecipe};
+    use genny_pelvis::{BodySolverMode, OverlayMode, SimpleObjMesh, WholeBodyLiveConformer};
+
+    let mut recipe = PersonRecipe::woman(12, 1.72, 70.0);
+    recipe.body.set(BodyArea::Hips, 1.6);
+    recipe.body.set(BodyArea::Waist, 1.0);
+    let target_person = Person::new(&recipe).unwrap();
+    let mut pose = PoseSpec::rest();
+    pose.rotate_sym("humerus", [0.0, 0.0, 1.0], -35.0);
+    let mats = skinning_matrices(&target_person.anatomy, &pose).unwrap();
+    let pos: Vec<Vec3> = target_person.skin(&mats).into_iter().map(Vec3::from_array).collect();
+    let mut refr = SimpleObjMesh {
+        normals: vec![Vec3::Y; pos.len()],
+        positions: pos,
+        triangles: target_person.body.triangles.clone(),
+    };
+    refr.recompute_normals();
+
+    let mut conf = WholeBodyLiveConformer::new("synthetic_body", refr, 0.0).unwrap();
+    conf.mode = BodySolverMode::SlidersAndPose;
+    let before = conf.last_stats.rmse_mm;
+    for _ in 0..6 {
+        let _ = conf.step_once();
+    }
+    let after = conf.last_stats.rmse_mm;
+    assert!(
+        after < before,
+        "whole-body live conformer RMSE should decrease: {before:.2} -> {after:.2} mm"
+    );
+    let frame = conf.render_frame(OverlayMode::GhostAlpha(0.5), 128);
+    assert_eq!(frame.rgb.len(), frame.width * frame.height);
+    assert!(conf.export_recipe_text().contains("[body_shape]"));
+}
