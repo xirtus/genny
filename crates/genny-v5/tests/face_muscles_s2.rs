@@ -701,3 +701,268 @@ fn psd_correctives_and_gaze_lid_coupling_activate_nonlinearly() {
     }
     assert!(max_n_err < 1e-4, "PSD normals diverged from full-mesh normals by {max_n_err}");
 }
+
+#[test]
+fn mouth_slit_recess_reveals_oral_cavity_and_preserves_watertight_topology() {
+    use genny_v5::face_muscles::{CORNEA_F0, CORNEA_IOR, cornea_caustic_color};
+
+    // Build expression presets matching foreplay_motion::FaceMuscleState.
+    let mut big_smile = [0.0f32; MUSCLE_COUNT];
+    for (a, b, v) in [
+        (ch::ZYGOMATICUS_MAJOR_L, ch::ZYGOMATICUS_MAJOR_R, 0.96),
+        (ch::CHEEK_RAISER_L, ch::CHEEK_RAISER_R, 0.80),
+        (ch::ORBICULARIS_OCULI_L, ch::ORBICULARIS_OCULI_R, 0.65),
+        (ch::ZYGOMATICUS_MINOR_L, ch::ZYGOMATICUS_MINOR_R, 0.62),
+        (ch::LEVATOR_LABII_L, ch::LEVATOR_LABII_R, 0.36),
+        (ch::BUCCINATOR_L, ch::BUCCINATOR_R, 0.35),
+        (ch::RISORIUS_L, ch::RISORIUS_R, 0.30),
+        (ch::NOSTRIL_FLARE_L, ch::NOSTRIL_FLARE_R, 0.18),
+    ] {
+        big_smile[a] = v;
+        big_smile[b] = v;
+    }
+    big_smile[ch::JAW_OPEN] = 0.28;
+
+    let mut surprised = [0.0f32; MUSCLE_COUNT];
+    for (a, b, v) in [
+        (ch::FRONTALIS_INNER_L, ch::FRONTALIS_INNER_R, 0.88),
+        (ch::FRONTALIS_OUTER_L, ch::FRONTALIS_OUTER_R, 0.85),
+        (ch::LEVATOR_PALPEBRAE_L, ch::LEVATOR_PALPEBRAE_R, 0.90),
+        (ch::NOSTRIL_FLARE_L, ch::NOSTRIL_FLARE_R, 0.32),
+        (ch::FUNNEL_L, ch::FUNNEL_R, 0.25),
+    ] {
+        surprised[a] = v;
+        surprised[b] = v;
+    }
+    surprised[ch::JAW_OPEN] = 0.62;
+
+    let mut jaw_full = [0.0f32; MUSCLE_COUNT];
+    jaw_full[ch::JAW_OPEN] = 1.0;
+
+    let mut closed_smile = [0.0f32; MUSCLE_COUNT];
+    for (a, b, v) in [
+        (ch::ZYGOMATICUS_MAJOR_L, ch::ZYGOMATICUS_MAJOR_R, 0.72),
+        (ch::CHEEK_RAISER_L, ch::CHEEK_RAISER_R, 0.30),
+        (ch::ZYGOMATICUS_MINOR_L, ch::ZYGOMATICUS_MINOR_R, 0.32),
+        (ch::BUCCINATOR_L, ch::BUCCINATOR_R, 0.18),
+        (ch::ORBICULARIS_OCULI_L, ch::ORBICULARIS_OCULI_R, 0.15),
+    ] {
+        closed_smile[a] = v;
+        closed_smile[b] = v;
+    }
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let human = build_human(arch);
+        let rig = FacialMuscleRig::build(&human);
+        let lm = rig.landmarks;
+        let oral = OralCavity::build(&lm);
+        let sc = lm.scale;
+        let mc = lm.mouth_center;
+
+        // 1. Slit vertex band must be populated cleanly (>= 6 verts).
+        let slit_count = rig.mouth_slit_vertex_count();
+        assert!(
+            slit_count >= 6,
+            "{arch:?} expected >= 6 mouth-slit verts, got {slit_count}"
+        );
+
+        // 2. Watertight body topology preserved (0 boundary, 0 non-manifold).
+        let (body_b, body_nm) = edge_manifold_stats(&human.indices);
+        assert_eq!(
+            (body_b, body_nm),
+            (0, 0),
+            "{arch:?} body mesh must stay watertight (0, 0), got ({body_b}, {body_nm})"
+        );
+
+        // 3. Rest invariance: neutral/closed smile produce exact bit-for-bit rest positions on slit verts.
+        let neutral_m = [0.0f32; MUSCLE_COUNT];
+        let p_rest = rig.apply(&human, &neutral_m);
+        let o_rest = oral.pose(&neutral_m);
+        for &(vi, _) in rig.mouth_slit_vertices() {
+            assert_eq!(
+                p_rest.positions[vi as usize].to_array().map(f32::to_bits),
+                human.rest_positions[vi as usize].to_array().map(f32::to_bits),
+                "{arch:?} neutral slit vertex {vi} must match rest bit-for-bit"
+            );
+        }
+
+        // 4. Closed-rest clearance: upper incisor front Z strictly behind closed outer upper lip.
+        let rest_upper_z = oral.upper_incisor_front_z(&o_rest);
+        let (_, ft_max) = oral.front_teeth_bounds(&o_rest);
+        assert!((rest_upper_z - ft_max.z).abs() < 1e-6);
+        assert!(
+            rest_upper_z < mc.z - 0.002,
+            "{arch:?} rest upper incisor must sit strictly behind closed lip: tooth={rest_upper_z:.5} lip={:.5}",
+            mc.z
+        );
+
+        // Outer upper lip vermilion peak vertex indices (highest +Z near centerline above mc.y).
+        let upper_lip_peak = (0..human.rest_positions.len())
+            .filter(|&i| {
+                let p = human.rest_positions[i];
+                p.x.abs() < 0.006 * sc
+                    && p.y >= mc.y + 0.0025 * sc
+                    && p.y <= mc.y + 0.0085 * sc
+                    && p.z > mc.z - 0.004 * sc
+            })
+            .max_by(|&a, &b| human.rest_positions[a].z.total_cmp(&human.rest_positions[b].z))
+            .unwrap();
+
+        let mean_slit_z = |posed: &genny_v5::PosedFace| -> f32 {
+            let mut sum = 0.0f64;
+            let mut wsum = 0.0f64;
+            for &(vi, w) in rig.mouth_slit_vertices() {
+                if w >= 0.35 {
+                    sum += posed.positions[vi as usize].z as f64 * w as f64;
+                    wsum += w as f64;
+                }
+            }
+            if wsum > 0.0 {
+                (sum / wsum) as f32
+            } else {
+                0.0
+            }
+        };
+        let median_slit_z = |posed: &genny_v5::PosedFace| -> f32 {
+            let mut zs: Vec<f32> = rig
+                .mouth_slit_vertices()
+                .iter()
+                .filter(|(_, w)| *w >= 0.35)
+                .map(|&(vi, _)| posed.positions[vi as usize].z)
+                .collect();
+            zs.sort_by(f32::total_cmp);
+            zs[zs.len() / 2]
+        };
+
+        let p_bs = rig.apply(&human, &big_smile);
+        let o_bs = oral.pose(&big_smile);
+        let p_su = rig.apply(&human, &surprised);
+        let o_su = oral.pose(&surprised);
+        let p_jo = rig.apply(&human, &jaw_full);
+        let o_jo = oral.pose(&jaw_full);
+
+        // Ensure closed smile has zero recess displacement on the deepest slit vertex.
+        let p_sm = rig.apply(&human, &closed_smile);
+        let deep_slit_rest_z = mean_slit_z(&p_rest);
+        let deep_slit_sm_z = mean_slit_z(&p_sm);
+        assert!(
+            deep_slit_sm_z > deep_slit_rest_z - 0.004,
+            "{arch:?} closed smile should NOT recess mouth slit deeply: rest={deep_slit_rest_z:.5} smile={deep_slit_sm_z:.5}"
+        );
+
+        // 5. Teeth visibility proof under big_smile, surprised, and jaw_open=1.0:
+        //    upper incisor front Z > recessed slit mean/median Z by >= 3 mm
+        //    AND upper incisor front Z < outer upper-lip vermilion peak Z.
+        for (label, posed, omesh) in [
+            ("big_smile", &p_bs, &o_bs),
+            ("surprised", &p_su, &o_su),
+            ("jaw_open", &p_jo, &o_jo),
+        ] {
+            let tooth_z = oral.upper_incisor_front_z(omesh);
+            let slit_mean = mean_slit_z(posed);
+            let slit_med = median_slit_z(posed);
+            let lip_z = posed.positions[upper_lip_peak].z;
+            let clear_mean_mm = (tooth_z - slit_mean) * 1000.0;
+            let clear_med_mm = (tooth_z - slit_med) * 1000.0;
+            let under_lip_mm = (lip_z - tooth_z) * 1000.0;
+            println!(
+                "{arch:?} [{label}]: slit_n={slit_count} tooth_dz={:+.2}mm lip_dz={:+.2}mm slit_mean_dz={:+.2}mm slit_med_dz={:+.2}mm (clear_mean={clear_mean_mm:+.2}mm clear_med={clear_med_mm:+.2}mm under_lip={under_lip_mm:+.2}mm)",
+                (tooth_z - mc.z) * 1000.0,
+                (lip_z - mc.z) * 1000.0,
+                (slit_mean - mc.z) * 1000.0,
+                (slit_med - mc.z) * 1000.0,
+            );
+            assert!(
+                clear_mean_mm >= 3.0 && clear_med_mm >= 3.0,
+                "{arch:?} [{label}] upper incisors must clear recessed slit by >=3 mm (mean={clear_mean_mm:.2}mm med={clear_med_mm:.2}mm)"
+            );
+            assert!(
+                under_lip_mm > 0.5,
+                "{arch:?} [{label}] upper incisors must stay behind outer upper lip (under_lip={under_lip_mm:.2}mm)"
+            );
+            // Lower teeth must also sit in front of the dark palate/throat hood!
+            let lower_z = omesh.positions[oral.lower_arch_range()]
+                .iter()
+                .map(|p| p.z)
+                .reduce(f32::max)
+                .unwrap();
+            let hood_z = omesh.positions[oral.hood_range()]
+                .iter()
+                .map(|p| p.z)
+                .reduce(f32::max)
+                .unwrap();
+            assert!(
+                lower_z > hood_z,
+                "{arch:?} [{label}] lower teeth ({:.2}mm) must sit in front of dark hood ({:.2}mm)",
+                (lower_z - mc.z) * 1000.0,
+                (hood_z - mc.z) * 1000.0,
+            );
+            assert!(posed.positions.iter().all(|p| p.is_finite()));
+            assert!(posed.normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-3));
+        }
+
+        // 6. Cornea IOR=1.336, caustic boost, and watertight tear meniscus strip.
+        assert!((CORNEA_IOR - 1.336).abs() < 1e-6);
+        assert!((CORNEA_F0 - 0.02067).abs() < 1e-4, "CORNEA_F0={CORNEA_F0}");
+        let tear_nv = rig.eyes.tear_meniscus_vertex_count();
+        assert!(tear_nv > 0, "{arch:?} tear meniscus vertex count must be > 0");
+        let (tm_b, tm_nm) = edge_manifold_stats(rig.eyes.tear_meniscus_indices());
+        assert_eq!(
+            (tm_b, tm_nm),
+            (0, 0),
+            "{arch:?} tear meniscus must be watertight (0, 0), got ({tm_b}, {tm_nm})"
+        );
+        let (tp, tn, tc, ti) = p_rest.tear_meniscus_mesh();
+        assert_eq!(tp.len(), tear_nv);
+        assert_eq!(tn.len(), tear_nv);
+        assert_eq!(tc.len(), tear_nv);
+        assert!(!ti.is_empty());
+        assert!(tp.iter().all(|p| p.is_finite()));
+        assert!(tn.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-3));
+
+        // Verify tear meniscus responds to gaze via zero-alloc apply_into.
+        let mut look = [0.0f32; MUSCLE_COUNT];
+        look[ch::LOOK_SIDE_L] = 1.0;
+        look[ch::LOOK_UP_L] = 1.0;
+        let mut out_buf = genny_v5::PosedFace::for_rig(&human, &rig);
+        let before_ptr = out_buf.tear_meniscus_positions.as_ptr();
+        rig.apply_into(&human, &look, genny_v5::DEFAULT_IRIS_RGB, &mut out_buf);
+        assert_eq!(out_buf.tear_meniscus_positions.as_ptr(), before_ptr);
+        let max_tm_move = out_buf
+            .tear_meniscus_positions
+            .iter()
+            .zip(&p_rest.tear_meniscus_positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_tm_move > 0.0002 && max_tm_move < 0.004,
+            "{arch:?} tear meniscus should follow gaze subtly, moved {max_tm_move:.5}m"
+        );
+        println!(
+            "{arch:?} [rest]: tooth_dz={:+.2}mm lip_dz={:+.2}mm (behind_lip={:+.2}mm) tear_meniscus_verts={tear_nv} CORNEA_IOR={CORNEA_IOR} CORNEA_F0={CORNEA_F0:.5}",
+            (rest_upper_z - mc.z) * 1000.0,
+            (p_rest.positions[upper_lip_peak].z - mc.z) * 1000.0,
+            (p_rest.positions[upper_lip_peak].z - rest_upper_z) * 1000.0,
+        );
+    }
+
+    // Opposite-to-light iris caustic must be brighter than same-side-as-light iris.
+    let light_dir = bevy_math::vec3(0.45, 0.55, 0.70).normalize();
+    let view_dir = bevy_math::Vec3::Z;
+    let base_iris = [0.24, 0.42, 0.56];
+    let n_opp = bevy_math::vec3(-0.30, -0.36, 0.88).normalize();
+    let n_same = bevy_math::vec3(0.30, 0.36, 0.88).normalize();
+    let c_opp = cornea_caustic_color(base_iris, light_dir, view_dir, n_opp);
+    let c_same = cornea_caustic_color(base_iris, light_dir, view_dir, n_same);
+    let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    assert!(c_opp.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    assert!(
+        lum(c_opp) > lum(c_same) + 0.05,
+        "opposite-to-light cornea caustic must brighten iris: opp={:.4} vs same={:.4}",
+        lum(c_opp),
+        lum(c_same)
+    );
+    // NaN safety.
+    let c_nan = cornea_caustic_color([f32::NAN; 3], bevy_math::Vec3::ZERO, bevy_math::Vec3::ZERO, bevy_math::Vec3::ZERO);
+    assert!(c_nan.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+}
