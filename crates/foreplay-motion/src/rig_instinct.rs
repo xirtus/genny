@@ -1045,4 +1045,11 @@ mod tests {
             .expect("matching route applies");
         assert!(rot[1].angle_between(q_anat) < 1e-3);
     }
+
+    #[test]
+    fn face_bone_classification_isolates_cheeks_from_anatomy() {
+        assert!(is_biped_face_bone("cheek_raiser.L"));
+        assert!(!is_biped_anatomy_bone("cheek_raiser.L"));
+        assert!(is_biped_anatomy_bone("butt_cheek.L"));
+    }
 }
