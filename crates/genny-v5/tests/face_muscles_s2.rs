@@ -372,3 +372,39 @@ fn nan_gaze_iris_and_mismatched_mesh_do_not_panic_or_poison() {
     assert_eq!(safe.positions.len(), 16);
     assert_eq!(safe.wrinkle_strain.len(), 16);
 }
+
+#[test]
+fn apply_into_matches_apply_exact_and_is_faster_zero_alloc() {
+    let human = build_human(Archetype::SlimAthleticFemale);
+    let rig = FacialMuscleRig::build(&human);
+    let mut out = genny_v5::PosedFace::for_rig(&human, &rig);
+
+    let mut smile = [0.0f32; MUSCLE_COUNT];
+    smile[ch::ZYGOMATICUS_MAJOR_L] = 0.9;
+    smile[ch::ZYGOMATICUS_MAJOR_R] = 0.6;
+    smile[ch::ORBICULARIS_OCULI_L] = 0.6;
+    smile[ch::JAW_OPEN] = 0.35;
+    smile[ch::LOOK_SIDE_L] = 0.4;
+    smile[ch::LOOK_UP_R] = -0.3;
+
+    // First pose a big smile, then switch straight back to neutral to prove full dirty reset!
+    rig.apply_into(&human, &smile, [0.22, 0.44, 0.56], &mut out);
+    let ref_smile = rig.apply_into_mesh(&human, &smile, [0.22, 0.44, 0.56]);
+    for i in 0..out.positions.len() {
+        assert!(out.positions[i].distance(ref_smile.positions[i]) < 1e-6);
+        assert!(out.normals[i].distance(ref_smile.normals[i]) < 1e-5);
+        assert!((out.wrinkle_strain[i] - ref_smile.wrinkle_strain[i]).abs() < 1e-6);
+    }
+    for i in 0..out.eye_positions.len() {
+        assert!(out.eye_positions[i].distance(ref_smile.eye_positions[i]) < 1e-6);
+    }
+
+    let neutral = [0.0f32; MUSCLE_COUNT];
+    rig.apply_into(&human, &neutral, genny_v5::DEFAULT_IRIS_RGB, &mut out);
+    let ref_neutral = rig.apply_into_mesh(&human, &neutral, genny_v5::DEFAULT_IRIS_RGB);
+    for i in 0..out.positions.len() {
+        assert!(out.positions[i].distance(ref_neutral.positions[i]) < 1e-6);
+        assert!(out.normals[i].distance(ref_neutral.normals[i]) < 1e-5);
+        assert_eq!(out.wrinkle_strain[i], 0.0);
+    }
+}

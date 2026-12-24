@@ -23,7 +23,7 @@ pub use cage::{
     BONE_COUNT, BaseCage, BoneDef, BuildOptions, GrownHuman, HumanBone, HumanPose, HumanSkeleton,
     MeshTopologyStats, MotionKind, PelvicAnatomyKind, PelvicAnatomyParams, SkinChartRegion,
     SkinSurfaceMask, compute_smooth_normals, measure_chin_y, measure_crotch_y, measure_height,
-    measure_nose_tip, pose_for_motion,
+    measure_mouth_seam_y, measure_nose_tip, pose_for_motion,
 };
 pub use face_muscles::{
     DEFAULT_IRIS_RGB, EyePair, FacialLandmarks, FacialMuscleRig, MUSCLE_COUNT, MUSCLE_NAMES,

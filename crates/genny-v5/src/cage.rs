@@ -465,6 +465,44 @@ pub fn measure_chin_y(pts: &[Vec3], nose: Vec3, height: f32, scale: f32) -> Opti
         .reduce(f32::min)
 }
 
+/// Measures the vertical mouth parting seam from inward-facing lining vertices
+/// (`n.z < -0.35`) so lip masks and facial rig landmarks share one authoritative owner.
+#[must_use]
+pub fn measure_mouth_seam_y(
+    pos: &[Vec3],
+    normals: &[Vec3],
+    nose: Vec3,
+    chin_y: f32,
+    sc: f32,
+) -> Option<f32> {
+    if !nose.is_finite() || !chin_y.is_finite() || !sc.is_finite() || sc <= 0.0 {
+        return None;
+    }
+    let min_y = chin_y + 0.020 * sc;
+    let max_y = nose.y - 0.011 * sc;
+    let max_ax = 0.036 * sc;
+    let min_z = nose.z - 0.042 * sc;
+    let mut ys: Vec<f32> = pos
+        .iter()
+        .zip(normals.iter())
+        .filter(|(p, n)| {
+            p.is_finite()
+                && n.is_finite()
+                && p.x.abs() <= max_ax
+                && p.y >= min_y
+                && p.y <= max_y
+                && p.z >= min_z
+                && n.z < -0.35
+        })
+        .map(|(p, _)| p.y)
+        .collect();
+    if ys.is_empty() {
+        return None;
+    }
+    ys.sort_unstable_by(f32::total_cmp);
+    Some(ys[ys.len() / 2])
+}
+
 impl BaseCage {
     /// Returns a cached `'static` reference to the built-in CC0 `genny_v5_base.fpv5` base cage.
     #[must_use]
@@ -722,15 +760,34 @@ impl BaseCage {
             None
         };
 
-        let (mut pos, polys, mut bones, mut weights, mut uvs) = subdivide_catmull_clark(
-            &base_pos,
-            &base_polys,
-            &base_bones,
-            &base_weights,
-            &base_uvs,
-            opts.subd_levels,
-        );
-        let mut indices = triangulate_polys(&polys);
+        let (mut pos, mut indices, mut bones, mut weights, mut uvs) = if opts.subd_levels == 1
+            && pelvic_kind != PelvicAnatomyKind::Male
+            && core::ptr::eq(self, BaseCage::builtin_ref())
+        {
+            let stencil = crate::fast_subd::FastSubdStencil::builtin();
+            let mut p = Vec::with_capacity(stencil.out_verts);
+            let mut uv = Vec::with_capacity(stencil.out_verts);
+            stencil.apply_positions(&base_pos, &mut p);
+            stencil.apply_uvs(&base_uvs, &mut uv);
+            (
+                p,
+                stencil.triangles.clone(),
+                stencil.bones.clone(),
+                stencil.skin_weights.clone(),
+                uv,
+            )
+        } else {
+            let (p, polys, b, w, uv) = subdivide_catmull_clark(
+                &base_pos,
+                &base_polys,
+                &base_bones,
+                &base_weights,
+                &base_uvs,
+                opts.subd_levels,
+            );
+            let idx = triangulate_polys(&polys);
+            (p, idx, b, w, uv)
+        };
 
         let h = measure_height(&pos).unwrap_or(h_base).max(1.2);
         let sc = h / 1.72;
@@ -971,17 +1028,23 @@ fn compute_cage_weights(
     (bones, weights)
 }
 
-fn avg_skin(list: &[([u8; 4], [f32; 4])]) -> ([u8; 4], [f32; 4]) {
-    let mut acc: HashMap<u8, f32> = HashMap::with_capacity(8);
+pub(crate) fn avg_skin(list: &[([u8; 4], [f32; 4])]) -> ([u8; 4], [f32; 4]) {
+    let mut acc = [0.0f32; BONE_COUNT];
     for &(ids, ws) in list {
         for k in 0..4 {
-            if ws[k] > 0.0 {
-                *acc.entry(ids[k]).or_insert(0.0) += ws[k];
+            let bi = ids[k] as usize;
+            if ws[k] > 0.0 && bi < BONE_COUNT {
+                acc[bi] += ws[k];
             }
         }
     }
-    let mut ranked: Vec<(u8, f32)> = acc.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut ranked: Vec<(u8, f32)> = acc
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, &w)| (w > 0.0).then_some((bi as u8, w)))
+        .collect();
+    // Deterministic tie-breaker on bone index eliminates HashMap nondeterminism.
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(4);
     if ranked.is_empty() {
         return ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
@@ -1036,7 +1099,7 @@ fn compute_base_uvs(pts: &[Vec3], h: f32, crotch_y: f32, sc: f32) -> Vec<[f32; 2
 }
 
 /// Pure-Rust Catmull-Clark subdivision preserving watertightness, skinning weights, and UVs.
-fn subdivide_catmull_clark(
+pub(crate) fn subdivide_catmull_clark(
     verts_in: &[Vec3],
     polys_in: &[Vec<u32>],
     bones_in: &[[u8; 4]],
@@ -1687,26 +1750,8 @@ fn classify_skin_masks(
     // Auto-detect nose tip, chin, mouth seam, and bilateral breast/pec apices directly from mesh geometry.
     let nose = measure_nose_tip(pos, h, sc).unwrap_or(vec3(0.0, 0.915 * h, 0.11 * sc));
     let chin_y = measure_chin_y(pos, nose, h, sc).unwrap_or(nose.y - 0.072 * sc);
-    let mut mouth_seam_ys: Vec<f32> = pos
-        .iter()
-        .zip(normals.iter())
-        .filter(|(p, n)| {
-            p.is_finite()
-                && n.is_finite()
-                && p.x.abs() <= 0.036 * sc
-                && p.y >= chin_y + 0.020 * sc
-                && p.y <= nose.y - 0.011 * sc
-                && p.z >= nose.z - 0.042 * sc
-                && n.z < -0.35
-        })
-        .map(|(p, _)| p.y)
-        .collect();
-    let mouth_y = if mouth_seam_ys.is_empty() {
-        chin_y + 0.58 * (nose.y - chin_y)
-    } else {
-        mouth_seam_ys.sort_unstable_by(f32::total_cmp);
-        mouth_seam_ys[mouth_seam_ys.len() / 2]
-    };
+    let mouth_y =
+        measure_mouth_seam_y(pos, normals, nose, chin_y, sc).unwrap_or(chin_y + 0.57 * (nose.y - chin_y));
 
     let find_apex = |sign: f32| -> Option<Vec3> {
         let lo_y = 0.68 * h;
