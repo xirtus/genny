@@ -1,0 +1,1325 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Procedural 65-channel asymmetric FACS facial muscle rig, auto-detected
+//! [`FacialLandmarks`], watertight procedural [`EyePair`], sparse wrinkle-strain
+//! maps, and `< 1.0 ms` runtime deformation on any conformed [`GrownHuman`].
+//!
+//! Accepts raw `&[f32; 65]` muscle activations matching the frozen 65-channel
+//! Genny / Foreplay facial muscle layout (decoupled from `foreplay-motion`).
+
+#![forbid(unsafe_code)]
+
+use bevy_math::{Quat, Vec3, vec3};
+
+use crate::{GrownHuman, compute_smooth_normals, measure_chin_y, measure_height, measure_nose_tip};
+
+/// Total number of frozen facial muscle channels.
+pub const MUSCLE_COUNT: usize = 65;
+
+/// Default warm hazel-blue iris color (linear-friendly RGB in `0..=1`).
+pub const DEFAULT_IRIS_RGB: [f32; 3] = [0.24, 0.42, 0.56];
+
+/// Frozen 65-channel facial muscle indices.
+pub mod ch {
+    pub const FRONTALIS_INNER_L: usize = 0;
+    pub const FRONTALIS_INNER_R: usize = 1;
+    pub const FRONTALIS_OUTER_L: usize = 2;
+    pub const FRONTALIS_OUTER_R: usize = 3;
+    pub const CORRUGATOR_L: usize = 4;
+    pub const CORRUGATOR_R: usize = 5;
+    pub const LEVATOR_PALPEBRAE_L: usize = 6;
+    pub const LEVATOR_PALPEBRAE_R: usize = 7;
+    pub const ORBICULARIS_OCULI_L: usize = 8;
+    pub const ORBICULARIS_OCULI_R: usize = 9;
+    pub const BLINK_L: usize = 10;
+    pub const BLINK_R: usize = 11;
+    pub const LEVATOR_LABII_ALAEQUE_NASI_L: usize = 12;
+    pub const LEVATOR_LABII_ALAEQUE_NASI_R: usize = 13;
+    pub const LEVATOR_LABII_L: usize = 14;
+    pub const LEVATOR_LABII_R: usize = 15;
+    pub const ZYGOMATICUS_MAJOR_L: usize = 16;
+    pub const ZYGOMATICUS_MAJOR_R: usize = 17;
+    pub const BUCCINATOR_L: usize = 18;
+    pub const BUCCINATOR_R: usize = 19;
+    pub const DEPRESSOR_ANGULI_ORIS_L: usize = 20;
+    pub const DEPRESSOR_ANGULI_ORIS_R: usize = 21;
+    pub const DEPRESSOR_LABII_L: usize = 22;
+    pub const DEPRESSOR_LABII_R: usize = 23;
+    pub const RISORIUS_L: usize = 24;
+    pub const RISORIUS_R: usize = 25;
+    pub const ORBICULARIS_ORIS_L: usize = 26;
+    pub const ORBICULARIS_ORIS_R: usize = 27;
+    pub const CHEEK_RAISER_L: usize = 28;
+    pub const CHEEK_RAISER_R: usize = 29;
+    pub const CHEEK_PUFF_L: usize = 30;
+    pub const CHEEK_PUFF_R: usize = 31;
+    pub const CHEEK_SUCK_L: usize = 32;
+    pub const CHEEK_SUCK_R: usize = 33;
+    pub const FUNNEL_L: usize = 34;
+    pub const FUNNEL_R: usize = 35;
+    pub const ROLL_UPPER_LIP_L: usize = 36;
+    pub const ROLL_UPPER_LIP_R: usize = 37;
+    pub const ROLL_LOWER_LIP_L: usize = 38;
+    pub const ROLL_LOWER_LIP_R: usize = 39;
+    pub const LIP_PRESS_L: usize = 40;
+    pub const LIP_PRESS_R: usize = 41;
+    pub const LIP_TIGHTEN_L: usize = 42;
+    pub const LIP_TIGHTEN_R: usize = 43;
+    pub const LIPS_TOGETHER_L: usize = 44;
+    pub const LIPS_TOGETHER_R: usize = 45;
+    pub const ZYGOMATICUS_MINOR_L: usize = 46;
+    pub const ZYGOMATICUS_MINOR_R: usize = 47;
+    pub const NOSTRIL_FLARE_L: usize = 48;
+    pub const NOSTRIL_FLARE_R: usize = 49;
+    pub const NOSTRIL_PRESS_L: usize = 50;
+    pub const NOSTRIL_PRESS_R: usize = 51;
+    pub const LOOK_SIDE_L: usize = 52;
+    pub const LOOK_SIDE_R: usize = 53;
+    pub const LOOK_UP_L: usize = 54;
+    pub const LOOK_UP_R: usize = 55;
+    pub const MENTALIS: usize = 56;
+    pub const JAW_OPEN: usize = 57;
+    pub const UPPER_LIP_SHRUG: usize = 58;
+    pub const JAW_SIDE: usize = 59;
+    pub const JAW_FORWARD: usize = 60;
+    pub const MOUTH_SIDE: usize = 61;
+    pub const TONGUE_OUT: usize = 62;
+    pub const TONGUE_SIDE: usize = 63;
+    pub const TONGUE_UP: usize = 64;
+}
+
+/// Stable lower-snake names for the frozen 65 facial muscle channels.
+pub const MUSCLE_NAMES: [&str; MUSCLE_COUNT] = [
+    "frontalis_inner_l",
+    "frontalis_inner_r",
+    "frontalis_outer_l",
+    "frontalis_outer_r",
+    "corrugator_l",
+    "corrugator_r",
+    "levator_palpebrae_l",
+    "levator_palpebrae_r",
+    "orbicularis_oculi_l",
+    "orbicularis_oculi_r",
+    "blink_l",
+    "blink_r",
+    "levator_labii_alaeque_nasi_l",
+    "levator_labii_alaeque_nasi_r",
+    "levator_labii_l",
+    "levator_labii_r",
+    "zygomaticus_major_l",
+    "zygomaticus_major_r",
+    "buccinator_l",
+    "buccinator_r",
+    "depressor_anguli_oris_l",
+    "depressor_anguli_oris_r",
+    "depressor_labii_l",
+    "depressor_labii_r",
+    "risorius_l",
+    "risorius_r",
+    "orbicularis_oris_l",
+    "orbicularis_oris_r",
+    "cheek_raiser_l",
+    "cheek_raiser_r",
+    "cheek_puff_l",
+    "cheek_puff_r",
+    "cheek_suck_l",
+    "cheek_suck_r",
+    "funnel_l",
+    "funnel_r",
+    "roll_upper_lip_l",
+    "roll_upper_lip_r",
+    "roll_lower_lip_l",
+    "roll_lower_lip_r",
+    "lip_press_l",
+    "lip_press_r",
+    "lip_tighten_l",
+    "lip_tighten_r",
+    "lips_together_l",
+    "lips_together_r",
+    "zygomaticus_minor_l",
+    "zygomaticus_minor_r",
+    "nostril_flare_l",
+    "nostril_flare_r",
+    "nostril_press_l",
+    "nostril_press_r",
+    "look_side_l",
+    "look_side_r",
+    "look_up_l",
+    "look_up_r",
+    "mentalis",
+    "jaw_open",
+    "upper_lip_shrug",
+    "jaw_side",
+    "jaw_forward",
+    "mouth_side",
+    "tongue_out",
+    "tongue_side",
+    "tongue_up",
+];
+
+/// Max yaw angle (radians) for `look_side_{l,r}`.
+const MAX_EYE_YAW_RAD: f32 = 0.42;
+/// Max pitch angle (radians) for `look_up_{l,r}`.
+const MAX_EYE_PITCH_RAD: f32 = 0.32;
+/// Max jaw hinge pitch (radians) for `jaw_open = 1.0`.
+const MAX_JAW_OPEN_RAD: f32 = 0.28;
+/// Max jaw lateral swing (radians) for `jaw_side = ±1.0`.
+const MAX_JAW_SIDE_RAD: f32 = 0.085;
+
+/// UV sphere latitude / longitude tessellation per eyeball.
+const EYE_LAT: usize = 16;
+const EYE_LON: usize = 24;
+
+/// Auto-detected anatomical landmarks on a conformed [`GrownHuman`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacialLandmarks {
+    pub height: f32,
+    pub scale: f32,
+    pub nose_tip: Vec3,
+    pub chin_y: f32,
+    pub mouth_center: Vec3,
+    pub mouth_corner_l: Vec3,
+    pub mouth_corner_r: Vec3,
+    pub eye_center_l: Vec3,
+    pub eye_center_r: Vec3,
+    pub eye_radius: f32,
+    pub brow_y: f32,
+    pub jaw_hinge: Vec3,
+}
+
+impl FacialLandmarks {
+    /// Detects facial landmarks directly from mesh geometry without hard-coded
+    /// vertex indices so it works across all 5 archetypes and any subdivision level.
+    #[must_use]
+    pub fn detect(human: &GrownHuman) -> Self {
+        let pos = if human.rest_positions.len() == human.positions.len()
+            && !human.rest_positions.is_empty()
+        {
+            &human.rest_positions
+        } else {
+            &human.positions
+        };
+
+        let height = measure_height(pos).unwrap_or(1.64).max(0.5);
+        // All 5 CC0-conformed archetypes maintain h / scale ≈ 1.639.
+        let scale = (height / 1.6393).max(0.3);
+
+        let nose_tip =
+            measure_nose_tip(pos, height, scale).unwrap_or(vec3(0.0, 0.916 * height, 0.115 * scale));
+        let chin_y = measure_chin_y(pos, nose_tip, height, scale)
+            .unwrap_or(nose_tip.y - 0.072 * scale);
+
+        let normals_owned;
+        let normals: &[Vec3] = if human.normals.len() == pos.len() {
+            &human.normals
+        } else {
+            normals_owned = compute_smooth_normals(pos, &human.indices);
+            &normals_owned
+        };
+
+        let eye_radius = (0.0114 * scale).max(0.006);
+        let eye_center_l = detect_eye_center(pos, normals, nose_tip, scale, 1.0, eye_radius);
+        let eye_center_r = detect_eye_center(pos, normals, nose_tip, scale, -1.0, eye_radius);
+
+        let (mouth_center, mouth_corner_l, mouth_corner_r) =
+            detect_mouth(pos, normals, nose_tip, chin_y, scale);
+
+        let eye_y = 0.5 * (eye_center_l.y + eye_center_r.y);
+        let brow_y = eye_y + 0.0165 * scale;
+        let jaw_hinge = vec3(0.0, eye_y - 0.012 * scale, nose_tip.z - 0.105 * scale);
+
+        Self {
+            height,
+            scale,
+            nose_tip,
+            chin_y,
+            mouth_center,
+            mouth_corner_l,
+            mouth_corner_r,
+            eye_center_l,
+            eye_center_r,
+            eye_radius,
+            brow_y,
+            jaw_hinge,
+        }
+    }
+}
+
+/// Detects the center of one eyeball directly from the CC0 eye socket concavity.
+///
+/// Blender Studio's CC0 `GEO-body_female_realistic` topology folds each eyelid
+/// inward around an almond aperture into a recessed socket with inward-facing
+/// lining vertices (`n.z < -0.45`). Using the horizontal midpoint of that inner
+/// aperture avoids outer-corner vertex-density bias while placing the cornea
+/// right behind the eyelid rim so it sits cleanly inside the socket across both
+/// female and male brow depths.
+fn detect_eye_center(
+    pos: &[Vec3],
+    normals: &[Vec3],
+    nose: Vec3,
+    sc: f32,
+    sign: f32,
+    eye_radius: f32,
+) -> Vec3 {
+    let mut inner_pts: Vec<Vec3> = Vec::with_capacity(128);
+    let min_x = 0.015 * sc;
+    let max_x = 0.055 * sc;
+    let min_y = nose.y + 0.019 * sc;
+    let max_y = nose.y + 0.054 * sc;
+    let min_z = nose.z - 0.075 * sc;
+
+    for (p, n) in pos.iter().zip(normals.iter()) {
+        if !p.is_finite() || !n.is_finite() {
+            continue;
+        }
+        let ax = p.x * sign;
+        if ax >= min_x
+            && ax <= max_x
+            && p.y >= min_y
+            && p.y <= max_y
+            && p.z >= min_z
+            && n.z < -0.45
+        {
+            inner_pts.push(*p);
+        }
+    }
+
+    if inner_pts.is_empty() {
+        return vec3(
+            sign * 0.0315 * sc,
+            nose.y + 0.0325 * sc,
+            nose.z - 0.036 * sc - eye_radius * 0.65,
+        );
+    }
+
+    // Use robust X midpoint (blend of trimmed bounds and centroid) to resist
+    // outer-canthus vertex clustering.
+    let mut xs: Vec<f32> = inner_pts.iter().map(|p| p.x * sign).collect();
+    let mut ys: Vec<f32> = inner_pts.iter().map(|p| p.y).collect();
+    let mut zs: Vec<f32> = inner_pts.iter().map(|p| p.z).collect();
+    xs.sort_unstable_by(f32::total_cmp);
+    ys.sort_unstable_by(f32::total_cmp);
+    zs.sort_unstable_by(f32::total_cmp);
+
+    let lo = (xs.len() / 10).min(xs.len() - 1);
+    let hi = (xs.len() * 9 / 10).min(xs.len() - 1);
+    let x_mean = xs.iter().sum::<f32>() / xs.len() as f32;
+    let x_mid = 0.5 * (xs[lo] + xs[hi]);
+    let cx = sign * (0.65 * x_mid + 0.35 * x_mean);
+
+    let y_lo = (ys.len() / 8).min(ys.len() - 1);
+    let y_hi = (ys.len() * 7 / 8).min(ys.len() - 1);
+    let y_mean = ys.iter().sum::<f32>() / ys.len() as f32;
+    let cy = 0.5 * (0.5 * (ys[y_lo] + ys[y_hi]) + y_mean);
+
+    // 78th percentile Z tracks the front eyelid-lining sheet cleanly across
+    // shallow female sockets and deeper male brow ridges.
+    let z_idx = (zs.len() * 78 / 100).min(zs.len() - 1);
+    let lid_z = zs[z_idx];
+
+    // Tuck sphere center behind lid plane so cornea peeks ~2-2.5 mm forward of
+    // the inner sheet while upper/lower rims hug the sclera naturally.
+    let cz = lid_z - eye_radius * 0.78;
+    vec3(cx, cy, cz)
+}
+
+fn detect_mouth(
+    pos: &[Vec3],
+    normals: &[Vec3],
+    nose: Vec3,
+    chin_y: f32,
+    sc: f32,
+) -> (Vec3, Vec3, Vec3) {
+    let min_y = chin_y + 0.020 * sc;
+    let max_y = nose.y - 0.011 * sc;
+    let max_ax = 0.036 * sc;
+    let min_z = nose.z - 0.042 * sc;
+
+    let mut seam_ys: Vec<f32> = Vec::with_capacity(64);
+    let mut corner_l = 0.0f32;
+    let mut corner_r = 0.0f32;
+    let mut has_l = false;
+    let mut has_r = false;
+    let mut seam_z_sum = 0.0f32;
+    let mut seam_z_n = 0usize;
+
+    for (p, n) in pos.iter().zip(normals.iter()) {
+        if !p.is_finite() || !n.is_finite() {
+            continue;
+        }
+        if p.x.abs() <= max_ax && p.y >= min_y && p.y <= max_y && p.z >= min_z && n.z < -0.35 {
+            seam_ys.push(p.y);
+            seam_z_sum += p.z;
+            seam_z_n += 1;
+            if p.x > 0.0 && (!has_l || p.x > corner_l) {
+                corner_l = p.x;
+                has_l = true;
+            }
+            if p.x < 0.0 && (!has_r || p.x < corner_r) {
+                corner_r = p.x;
+                has_r = true;
+            }
+        }
+    }
+
+    let mouth_y = if seam_ys.is_empty() {
+        chin_y + 0.56 * (nose.y - chin_y)
+    } else {
+        seam_ys.sort_unstable_by(f32::total_cmp);
+        seam_ys[seam_ys.len() / 2]
+    };
+
+    let lip_front_z = pos
+        .iter()
+        .zip(normals.iter())
+        .filter(|(p, n)| {
+            p.is_finite()
+                && n.is_finite()
+                && p.x.abs() < 0.010 * sc
+                && (p.y - mouth_y).abs() < 0.008 * sc
+                && p.z > nose.z - 0.036 * sc
+                && n.z > 0.25
+        })
+        .map(|(p, _)| p.z)
+        .reduce(f32::max)
+        .unwrap_or_else(|| {
+            if seam_z_n > 0 {
+                seam_z_sum / seam_z_n as f32 + 0.006 * sc
+            } else {
+                nose.z - 0.015 * sc
+            }
+        });
+
+    let half_w_l = if has_l {
+        corner_l.clamp(0.016 * sc, 0.032 * sc)
+    } else {
+        0.023 * sc
+    };
+    let half_w_r = if has_r {
+        (-corner_r).clamp(0.016 * sc, 0.032 * sc)
+    } else {
+        0.023 * sc
+    };
+
+    let corner_z = |sign: f32, hw: f32| -> f32 {
+        pos.iter()
+            .filter(|p| {
+                p.is_finite()
+                    && (p.x - sign * hw).abs() < 0.006 * sc
+                    && (p.y - mouth_y).abs() < 0.006 * sc
+                    && p.z > nose.z - 0.045 * sc
+            })
+            .map(|p| p.z)
+            .reduce(f32::max)
+            .unwrap_or(lip_front_z - 0.008 * sc)
+    };
+
+    let mc = vec3(0.0, mouth_y, lip_front_z);
+    let cl = vec3(half_w_l, mouth_y, corner_z(1.0, half_w_l));
+    let cr = vec3(-half_w_r, mouth_y, corner_z(-1.0, half_w_r));
+    (mc, cl, cr)
+}
+
+/// Watertight procedural left/right eyeball pair stored in eye-local unit space
+/// (scaled by `eye_radius` and rotated/translated per frame into head space).
+#[derive(Clone, Debug)]
+pub struct EyePair {
+    pub center_l: Vec3,
+    pub center_r: Vec3,
+    pub radius: f32,
+    /// Unit outward directions for one watertight UV sphere (`2 + (EYE_LAT - 1) * EYE_LON`).
+    pub unit_dirs: Vec<Vec3>,
+    /// Triangle indices for both eyes combined (left = `0..nv_one`, right = `nv_one..2*nv_one`).
+    pub indices: Vec<u32>,
+    /// Cached base vertex colors matching `last_iris_rgb` (recomputed if iris changes).
+    pub base_colors: Vec<[f32; 3]>,
+    pub iris_rgb: [f32; 3],
+}
+
+impl EyePair {
+    /// Builds a watertight, pole-clean bilateral eyeball pair centered at
+    /// `center_l` / `center_r` with radius `radius` and iris color `iris_rgb`.
+    #[must_use]
+    pub fn build(center_l: Vec3, center_r: Vec3, radius: f32, iris_rgb: [f32; 3]) -> Self {
+        let mut unit_dirs = Vec::with_capacity(2 + (EYE_LAT - 1) * EYE_LON);
+        // Front pole (+Z, center of pupil) = index 0.
+        unit_dirs.push(Vec3::Z);
+        // Intermediate latitude rings from front (+Z) toward back (-Z).
+        for lat in 1..EYE_LAT {
+            let phi = core::f32::consts::PI * (lat as f32 / EYE_LAT as f32);
+            let sp = phi.sin();
+            let cp = phi.cos();
+            for lon in 0..EYE_LON {
+                let theta = core::f32::consts::TAU * (lon as f32 / EYE_LON as f32);
+                unit_dirs.push(vec3(sp * theta.cos(), sp * theta.sin(), cp));
+            }
+        }
+        // Back pole (-Z) = last index.
+        let back_pole = unit_dirs.len() as u32;
+        unit_dirs.push(-Vec3::Z);
+
+        let nv_one = unit_dirs.len() as u32;
+        let ring_idx = |lat_r: usize, lon: usize| -> u32 {
+            1 + (lat_r * EYE_LON + (lon % EYE_LON)) as u32
+        };
+
+        // Outward CCW winding when viewed from outside (+Z looking toward -Z).
+        let mut indices_one = Vec::with_capacity(EYE_LON * 6 + (EYE_LAT - 2) * EYE_LON * 6);
+        // Front cap (+Z pole -> ring 0).
+        for lon in 0..EYE_LON {
+            let a = ring_idx(0, lon);
+            let b = ring_idx(0, lon + 1);
+            indices_one.extend_from_slice(&[0, a, b]);
+        }
+        // Middle quad strips.
+        for r in 0..(EYE_LAT - 2) {
+            for lon in 0..EYE_LON {
+                let a = ring_idx(r, lon);
+                let b = ring_idx(r + 1, lon);
+                let c = ring_idx(r + 1, lon + 1);
+                let d = ring_idx(r, lon + 1);
+                indices_one.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        // Back cap (last ring -> -Z pole).
+        let last_r = EYE_LAT - 2;
+        for lon in 0..EYE_LON {
+            let a = ring_idx(last_r, lon);
+            let b = ring_idx(last_r, lon + 1);
+            indices_one.extend_from_slice(&[back_pole, b, a]);
+        }
+
+        let mut indices = Vec::with_capacity(indices_one.len() * 2);
+        indices.extend_from_slice(&indices_one);
+        indices.extend(indices_one.iter().map(|&i| i + nv_one));
+
+        let base_colors = compute_eye_colors(&unit_dirs, iris_rgb);
+
+        Self {
+            center_l,
+            center_r,
+            radius,
+            unit_dirs,
+            indices,
+            base_colors,
+            iris_rgb,
+        }
+    }
+
+    /// Number of vertices per single eyeball.
+    #[inline]
+    #[must_use]
+    pub fn vertices_per_eye(&self) -> usize {
+        self.unit_dirs.len()
+    }
+
+    /// Computes posed world-space eye vertices, outward normals, and colors.
+    #[must_use]
+    pub fn pose(
+        &self,
+        look_side_l: f32,
+        look_up_l: f32,
+        look_side_r: f32,
+        look_up_r: f32,
+        iris_rgb: [f32; 3],
+    ) -> (Vec<Vec3>, Vec<Vec3>, Vec<[f32; 3]>) {
+        let nv_one = self.unit_dirs.len();
+        let mut positions = Vec::with_capacity(nv_one * 2);
+        let mut normals = Vec::with_capacity(nv_one * 2);
+
+        let rot_l = eye_gaze_quat(look_side_l, look_up_l);
+        let rot_r = eye_gaze_quat(look_side_r, look_up_r);
+
+        for &d in &self.unit_dirs {
+            let n = rot_l * d;
+            normals.push(n);
+            positions.push(self.center_l + n * self.radius);
+        }
+        for &d in &self.unit_dirs {
+            let n = rot_r * d;
+            normals.push(n);
+            positions.push(self.center_r + n * self.radius);
+        }
+
+        let colors = if (iris_rgb[0] - self.iris_rgb[0]).abs() < 1e-4
+            && (iris_rgb[1] - self.iris_rgb[1]).abs() < 1e-4
+            && (iris_rgb[2] - self.iris_rgb[2]).abs() < 1e-4
+        {
+            self.base_colors.clone()
+        } else {
+            compute_eye_colors(&self.unit_dirs, iris_rgb)
+        };
+
+        (positions, normals, colors)
+    }
+}
+
+#[inline]
+fn eye_gaze_quat(look_side: f32, look_up: f32) -> Quat {
+    let yaw = look_side.clamp(-1.0, 1.0) * MAX_EYE_YAW_RAD;
+    let pitch = -look_up.clamp(-1.0, 1.0) * MAX_EYE_PITCH_RAD;
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
+}
+
+fn compute_eye_colors(unit_dirs: &[Vec3], iris_rgb: [f32; 3]) -> Vec<[f32; 3]> {
+    let mut single = Vec::with_capacity(unit_dirs.len());
+    for &d in unit_dirs {
+        let ang = d.z.clamp(-1.0, 1.0).acos();
+        let theta = d.y.atan2(d.x);
+        // Subtle radial iris fibers.
+        let fiber = 0.88 + 0.12 * (theta * 19.0).sin() * (theta * 7.0 + 0.9).cos();
+        let c = if ang < 0.21 {
+            // Crisp black pupil with soft antialiased boundary.
+            let t = smoothstep(0.17, 0.21, ang);
+            lerp3([0.02, 0.02, 0.03], [iris_rgb[0] * 0.55, iris_rgb[1] * 0.55, iris_rgb[2] * 0.55], t)
+        } else if ang < 0.50 {
+            // Rich iris gradient: warm inner collarette -> saturated mid-iris -> dark limbal ring.
+            let u = ((ang - 0.21) / 0.29).clamp(0.0, 1.0);
+            let inner = [
+                (iris_rgb[0] * 1.18 + 0.08).min(1.0),
+                (iris_rgb[1] * 1.05 + 0.05).min(1.0),
+                (iris_rgb[2] * 0.82).min(1.0),
+            ];
+            let mid = [iris_rgb[0] * fiber, iris_rgb[1] * fiber, iris_rgb[2] * fiber];
+            let base = if u < 0.35 {
+                lerp3(inner, mid, u / 0.35)
+            } else {
+                let limbal = smoothstep(0.68, 1.0, u);
+                lerp3(mid, [iris_rgb[0] * 0.22, iris_rgb[1] * 0.24, iris_rgb[2] * 0.28], limbal)
+            };
+            // Blend into crisp limbal border.
+            let border = smoothstep(0.45, 0.50, ang);
+            lerp3(base, [0.10, 0.11, 0.14], border)
+        } else {
+            // Warm off-white sclera with delicate limbal feather and posterior rose tint.
+            let edge_blend = smoothstep(0.50, 0.56, ang);
+            let sclera_front = [0.94, 0.92, 0.89];
+            let sclera_back = [0.84, 0.72, 0.70];
+            let shade = smoothstep(0.95, 2.2, ang);
+            let sclera = lerp3(sclera_front, sclera_back, shade);
+            lerp3([0.14, 0.15, 0.18], sclera, edge_blend)
+        };
+        single.push(c);
+    }
+
+    let mut both = Vec::with_capacity(single.len() * 2);
+    both.extend_from_slice(&single);
+    both.extend_from_slice(&single);
+    both
+}
+
+/// Output of applying the 65-channel muscle rig onto a [`GrownHuman`].
+#[derive(Clone, Debug)]
+pub struct PosedFace {
+    pub positions: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+    /// Per-vertex dynamic wrinkle strain (`0.0..=1.0`) for micro-normal / AO shaders.
+    pub wrinkle_strain: Vec<f32>,
+    pub eye_positions: Vec<Vec3>,
+    pub eye_normals: Vec<Vec3>,
+    pub eye_colors: Vec<[f32; 3]>,
+    pub eye_indices: Vec<u32>,
+}
+
+impl PosedFace {
+    /// Returns a convenient read-only view of the eyeball mesh buffers for rendering.
+    #[inline]
+    #[must_use]
+    pub fn eye_mesh(&self) -> (&[Vec3], &[Vec3], &[[f32; 3]], &[u32]) {
+        (
+            &self.eye_positions,
+            &self.eye_normals,
+            &self.eye_colors,
+            &self.eye_indices,
+        )
+    }
+
+    /// Returns vertex counts `(body_verts, eye_verts, total_verts)`.
+    #[inline]
+    #[must_use]
+    pub fn combined_vertex_counts(&self) -> (usize, usize, usize) {
+        let b = self.positions.len();
+        let e = self.eye_positions.len();
+        (b, e, b + e)
+    }
+}
+
+/// Precomputed sparse facial muscle rig targeting `< 1.0 ms` per-frame `apply()`.
+#[derive(Clone, Debug)]
+pub struct FacialMuscleRig {
+    pub landmarks: FacialLandmarks,
+    pub eyes: EyePair,
+    pub vertex_count: usize,
+    /// Sparse `(vertex_idx, displacement)` pull table for each of the 65 channels.
+    /// Non-linear channels (gaze, jaw hinge) leave their slot empty and are handled directly.
+    muscle_deltas: Vec<Vec<(u32, Vec3)>>,
+    /// Sparse `(vertex_idx, jaw_weight)` for smooth jaw hinge rotation and shifts.
+    jaw_weights: Vec<(u32, f32)>,
+    /// Sparse wrinkle-zone weights: `[crows_feet, nasolabial, glabella, forehead]`.
+    wrinkle_zones: [Vec<(u32, f32)>; 4],
+    /// Sparse set of all face vertices whose positions can change.
+    dirty_verts: Vec<u32>,
+    /// Sparse triangles touching any movable vertex, paired with a 3-bit corner
+    /// mask (`bit 0/1/2` = corner `a/b/c` is in `dirty_verts`) for branch-light
+    /// sequential normal accumulation without random mask lookups.
+    dirty_tris: Vec<([u32; 3], u8)>,
+}
+
+impl FacialMuscleRig {
+    /// Precomputes landmarks, watertight procedural eyeballs, sparse FACS muscle
+    /// pull tables, wrinkle-strain zones, and dirty-triangle normal lists.
+    #[must_use]
+    pub fn build(human: &GrownHuman) -> Self {
+        let pos = if human.rest_positions.len() == human.positions.len()
+            && !human.rest_positions.is_empty()
+        {
+            &human.rest_positions
+        } else {
+            &human.positions
+        };
+        let normals_owned;
+        let normals: &[Vec3] = if human.normals.len() == pos.len() {
+            &human.normals
+        } else {
+            normals_owned = compute_smooth_normals(pos, &human.indices);
+            &normals_owned
+        };
+
+        let lm = FacialLandmarks::detect(human);
+        let sc = lm.scale;
+        let eyes = EyePair::build(lm.eye_center_l, lm.eye_center_r, lm.eye_radius, DEFAULT_IRIS_RGB);
+
+        let nv = pos.len();
+        let mut muscle_deltas: Vec<Vec<(u32, Vec3)>> = (0..MUSCLE_COUNT).map(|_| Vec::new()).collect();
+        let mut jaw_weights: Vec<(u32, f32)> = Vec::new();
+        let mut wrinkle_zones: [Vec<(u32, f32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut movable = vec![false; nv];
+
+        let eye_y = 0.5 * (lm.eye_center_l.y + lm.eye_center_r.y);
+        let nose = lm.nose_tip;
+        let mc = lm.mouth_center;
+        let mouth_hw = 0.5 * (lm.mouth_corner_l.x.abs() + lm.mouth_corner_r.x.abs());
+
+        // Broad front-face bounding filter so we touch zero body vertices.
+        let face_y_min = lm.chin_y - 0.032 * sc;
+        let face_y_max = lm.brow_y + 0.068 * sc;
+        let face_x_max = 0.098 * sc;
+        let face_z_min = lm.jaw_hinge.z - 0.015 * sc;
+
+        for vi in 0..nv {
+            let p = pos[vi];
+            if !p.is_finite()
+                || p.y < face_y_min
+                || p.y > face_y_max
+                || p.x.abs() > face_x_max
+                || p.z < face_z_min
+            {
+                continue;
+            }
+            let n = normals[vi];
+            let mut moved = false;
+            let mut push_delta = |chan: usize, vi: usize, delta: Vec3| {
+                if delta.length_squared() > 1e-11 && delta.is_finite() {
+                    muscle_deltas[chan].push((vi as u32, delta));
+                    moved = true;
+                }
+            };
+            let front_mask = smoothstep(-0.020 * sc, 0.012 * sc, p.z - lm.jaw_hinge.z);
+
+            // Side weights (smoothly cross midline at 0 for natural asymmetry).
+            let side_l = smoothstep(-0.004 * sc, 0.008 * sc, p.x);
+            let side_r = smoothstep(-0.004 * sc, 0.008 * sc, -p.x);
+            let ax = p.x.abs();
+
+            // Upper / lower lip separation relative to mouth parting plane.
+            let upper_lip_side = smoothstep(-0.0022 * sc, 0.0028 * sc, p.y - mc.y);
+            let lower_lip_side = smoothstep(-0.0022 * sc, 0.0028 * sc, mc.y - p.y);
+            let mouth_front = smoothstep(nose.z - 0.048 * sc, nose.z - 0.026 * sc, p.z);
+
+            // ── 1. Brows & forehead ──────────────────────────────────────────
+            let inner_brow_l = gauss(p.x - 0.014 * sc, 0.016 * sc)
+                * gauss(p.y - lm.brow_y, 0.018 * sc)
+                * front_mask;
+            let inner_brow_r = gauss(p.x + 0.014 * sc, 0.016 * sc)
+                * gauss(p.y - lm.brow_y, 0.018 * sc)
+                * front_mask;
+            let outer_brow_l = gauss(p.x - 0.042 * sc, 0.020 * sc)
+                * gauss(p.y - (lm.brow_y + 0.002 * sc), 0.020 * sc)
+                * front_mask;
+            let outer_brow_r = gauss(p.x + 0.042 * sc, 0.020 * sc)
+                * gauss(p.y - (lm.brow_y + 0.002 * sc), 0.020 * sc)
+                * front_mask;
+
+            // Keep brow pulls mostly above the eyeball opening.
+            let above_eye = smoothstep(eye_y + 0.004 * sc, eye_y + 0.011 * sc, p.y);
+
+            push_delta(
+                ch::FRONTALIS_INNER_L,
+                vi,
+                vec3(0.0, 0.0078 * sc, 0.0012 * sc) * inner_brow_l * above_eye,
+            );
+            push_delta(
+                ch::FRONTALIS_INNER_R,
+                vi,
+                vec3(0.0, 0.0078 * sc, 0.0012 * sc) * inner_brow_r * above_eye,
+            );
+            push_delta(
+                ch::FRONTALIS_OUTER_L,
+                vi,
+                vec3(0.0008 * sc, 0.0068 * sc, 0.0008 * sc) * outer_brow_l * above_eye,
+            );
+            push_delta(
+                ch::FRONTALIS_OUTER_R,
+                vi,
+                vec3(-0.0008 * sc, 0.0068 * sc, 0.0008 * sc) * outer_brow_r * above_eye,
+            );
+
+            // Corrugator: pulls brows inward & downward with frown compression.
+            let corr_l = gauss(p.x - 0.019 * sc, 0.017 * sc)
+                * gauss(p.y - (lm.brow_y - 0.002 * sc), 0.013 * sc)
+                * front_mask;
+            let corr_r = gauss(p.x + 0.019 * sc, 0.017 * sc)
+                * gauss(p.y - (lm.brow_y - 0.002 * sc), 0.013 * sc)
+                * front_mask;
+            push_delta(
+                ch::CORRUGATOR_L,
+                vi,
+                vec3(-0.0056 * sc, -0.0058 * sc, 0.0014 * sc) * corr_l * above_eye,
+            );
+            push_delta(
+                ch::CORRUGATOR_R,
+                vi,
+                vec3(0.0056 * sc, -0.0058 * sc, 0.0014 * sc) * corr_r * above_eye,
+            );
+
+            // ── 2. Eyes & eyelids (blink, levator, orbicularis oculi) ────────
+            for (side_idx, (ec, sign)) in
+                [(lm.eye_center_l, 1.0f32), (lm.eye_center_r, -1.0f32)].into_iter().enumerate()
+            {
+                let dx = p.x - ec.x;
+                let dy = p.y - ec.y;
+                let dz = p.z - ec.z;
+                // Only affect eyelid region in front of eyeball equator.
+                let lid_depth = smoothstep(-0.004 * sc, 0.005 * sc, dz);
+                if lid_depth > 0.001 {
+                    let lid_x = gauss(dx, 0.0105 * sc);
+                    let upper_band = gauss(dy - 0.0045 * sc, 0.0052 * sc)
+                        * smoothstep(-0.0012 * sc, 0.0020 * sc, dy);
+                    let lower_band = gauss(dy + 0.0045 * sc, 0.0048 * sc)
+                        * smoothstep(-0.0012 * sc, 0.0020 * sc, -dy);
+
+                    // Blink: upper lid sweeps cleanly DOWN and slightly forward over cornea,
+                    // lower lid rises slightly to meet it.
+                    let w_up = lid_x * upper_band * lid_depth;
+                    let w_lo = lid_x * lower_band * lid_depth;
+                    let blink_d = vec3(0.0, -0.0102 * sc, 0.0024 * sc) * w_up
+                        + vec3(0.0, 0.0032 * sc, 0.0009 * sc) * w_lo;
+                    push_delta(ch::BLINK_L + side_idx, vi, blink_d);
+
+                    // Levator palpebrae: widens eye by lifting upper eyelid.
+                    push_delta(
+                        ch::LEVATOR_PALPEBRAE_L + side_idx,
+                        vi,
+                        vec3(0.0, 0.0046 * sc, 0.0006 * sc) * w_up,
+                    );
+
+                    // Orbicularis oculi: Duchenne squint lifting lower lid & crinkling outer corner.
+                    let outer_corner = gauss(dx - sign * 0.014 * sc, 0.011 * sc)
+                        * gauss(dy, 0.011 * sc)
+                        * lid_depth;
+                    let sq_lo = gauss(dx, 0.014 * sc)
+                        * gauss(dy + 0.0075 * sc, 0.0075 * sc)
+                        * lid_depth;
+                    let ooc_d = vec3(-sign * 0.0022 * sc, 0.0048 * sc, 0.0012 * sc) * sq_lo
+                        + vec3(-sign * 0.0032 * sc, 0.0018 * sc, 0.0008 * sc) * outer_corner;
+                    push_delta(ch::ORBICULARIS_OCULI_L + side_idx, vi, ooc_d);
+
+                    // Crow's feet wrinkle zone.
+                    let cf_w = gauss(dx - sign * 0.017 * sc, 0.011 * sc)
+                        * gauss(dy + 0.001 * sc, 0.010 * sc)
+                        * lid_depth;
+                    if cf_w > 0.06 {
+                        wrinkle_zones[0].push((vi as u32, cf_w.min(1.0)));
+                    }
+                }
+            }
+
+            // ── 3. Nose & nostrils ───────────────────────────────────────────
+            for (side_idx, sign) in [1.0f32, -1.0f32].into_iter().enumerate() {
+                let wing = gauss(p.x - sign * 0.0135 * sc, 0.0085 * sc)
+                    * gauss(p.y - (nose.y - 0.003 * sc), 0.0085 * sc)
+                    * smoothstep(nose.z - 0.032 * sc, nose.z - 0.012 * sc, p.z);
+                push_delta(
+                    ch::NOSTRIL_FLARE_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0032 * sc, 0.0014 * sc, 0.0016 * sc) * wing,
+                );
+                push_delta(
+                    ch::NOSTRIL_PRESS_L + side_idx,
+                    vi,
+                    vec3(-sign * 0.0026 * sc, -0.0008 * sc, -0.0008 * sc) * wing,
+                );
+
+                // Levator labii alaeque nasi: nose-wing & medial upper lip sneer.
+                let llan = gauss(p.x - sign * 0.012 * sc, 0.0095 * sc)
+                    * gauss(p.y - (nose.y - 0.009 * sc), 0.012 * sc)
+                    * mouth_front;
+                push_delta(
+                    ch::LEVATOR_LABII_ALAEQUE_NASI_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0012 * sc, 0.0046 * sc, 0.0016 * sc) * llan,
+                );
+            }
+
+            // ── 4. Mouth, smile, smirk, cheeks & lips ────────────────────────
+            let cheek_front = smoothstep(nose.z - 0.068 * sc, nose.z - 0.032 * sc, p.z);
+            for (side_idx, (corner, sign)) in
+                [(lm.mouth_corner_l, 1.0f32), (lm.mouth_corner_r, -1.0f32)].into_iter().enumerate()
+            {
+                let cw = gauss(p.x - corner.x, 0.0165 * sc)
+                    * gauss(p.y - corner.y, 0.0145 * sc)
+                    * mouth_front;
+                let ec = if side_idx == 0 {
+                    lm.eye_center_l
+                } else {
+                    lm.eye_center_r
+                };
+                // Coupled upper-cheek volume bulge during Duchenne smile.
+                let cheek_w = gauss(p.x - (ec.x + sign * 0.006 * sc), 0.022 * sc)
+                    * gauss(p.y - (nose.y + 0.003 * sc), 0.018 * sc)
+                    * cheek_front;
+
+                // Zygomaticus major: lifts & widens mouth corners + bulges cheeks (+Z)!
+                push_delta(
+                    ch::ZYGOMATICUS_MAJOR_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0076 * sc, 0.0086 * sc, 0.0030 * sc) * cw
+                        + vec3(sign * 0.0018 * sc, 0.0032 * sc, 0.0038 * sc) * cheek_w,
+                );
+
+                // Zygomaticus minor: lifts lateral upper lip.
+                let zmin_w = gauss(p.x - sign * mouth_hw * 0.68, 0.012 * sc)
+                    * gauss(p.y - (mc.y + 0.007 * sc), 0.010 * sc)
+                    * upper_lip_side
+                    * mouth_front;
+                push_delta(
+                    ch::ZYGOMATICUS_MINOR_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0022 * sc, 0.0052 * sc, 0.0014 * sc) * zmin_w,
+                );
+
+                // Levator labii: lifts central-lateral upper lip.
+                let ll_w = gauss(p.x - sign * mouth_hw * 0.42, 0.012 * sc)
+                    * gauss(p.y - (mc.y + 0.008 * sc), 0.010 * sc)
+                    * upper_lip_side
+                    * mouth_front;
+                push_delta(
+                    ch::LEVATOR_LABII_L + side_idx,
+                    vi,
+                    vec3(0.0, 0.0056 * sc, 0.0018 * sc) * ll_w,
+                );
+
+                // Depressor anguli oris: pulls mouth corner downward.
+                push_delta(
+                    ch::DEPRESSOR_ANGULI_ORIS_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0010 * sc, -0.0072 * sc, -0.0004 * sc) * cw,
+                );
+
+                // Depressor labii: pulls lower lip down & slightly out.
+                let dl_w = gauss(p.x - sign * mouth_hw * 0.40, 0.013 * sc)
+                    * gauss(p.y - (mc.y - 0.008 * sc), 0.010 * sc)
+                    * lower_lip_side
+                    * mouth_front;
+                push_delta(
+                    ch::DEPRESSOR_LABII_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0008 * sc, -0.0058 * sc, 0.0014 * sc) * dl_w,
+                );
+
+                // Risorius: pulls mouth corner straight laterally.
+                push_delta(
+                    ch::RISORIUS_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0068 * sc, 0.0006 * sc, -0.0012 * sc) * cw,
+                );
+
+                // Buccinator: draws cheek corner inward & back.
+                let buc_w = gauss(p.x - sign * (mouth_hw + 0.018 * sc), 0.019 * sc)
+                    * gauss(p.y - (mc.y + 0.006 * sc), 0.018 * sc)
+                    * cheek_front;
+                push_delta(
+                    ch::BUCCINATOR_L + side_idx,
+                    vi,
+                    vec3(-sign * 0.0046 * sc, 0.0004 * sc, -0.0036 * sc) * buc_w,
+                );
+
+                // Cheek raiser (volume-preserving upward + outward malar bulge).
+                push_delta(
+                    ch::CHEEK_RAISER_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0016 * sc, 0.0048 * sc, 0.0042 * sc) * cheek_w,
+                );
+
+                // Cheek puff / suck along outward face normal.
+                let puff_w = gauss(p.x - sign * (mouth_hw + 0.022 * sc), 0.024 * sc)
+                    * gauss(p.y - (mc.y + 0.008 * sc), 0.024 * sc)
+                    * cheek_front;
+                let out_n = vec3(n.x, n.y * 0.2, n.z.max(0.15)).try_normalize().unwrap_or(vec3(sign, 0.0, 0.4));
+                push_delta(ch::CHEEK_PUFF_L + side_idx, vi, out_n * (0.0088 * sc * puff_w));
+                push_delta(ch::CHEEK_SUCK_L + side_idx, vi, -out_n * (0.0074 * sc * puff_w));
+
+                // Orbicularis oris & lip pucker / funnel / press / tighten / rolls.
+                let lip_band = gauss(p.x, mouth_hw * 1.15)
+                    * gauss(p.y - mc.y, 0.0115 * sc)
+                    * mouth_front;
+                let s_w = if side_idx == 0 { side_l } else { side_r };
+                let lw = lip_band * s_w;
+                let to_center_x = (-p.x).clamp(-mouth_hw, mouth_hw);
+                push_delta(
+                    ch::ORBICULARIS_ORIS_L + side_idx,
+                    vi,
+                    vec3(to_center_x * 0.28, (mc.y - p.y) * 0.14, 0.0046 * sc) * lw,
+                );
+                push_delta(
+                    ch::FUNNEL_L + side_idx,
+                    vi,
+                    vec3(to_center_x * 0.18, (p.y - mc.y) * 0.26, 0.0062 * sc) * lw,
+                );
+                push_delta(
+                    ch::ROLL_UPPER_LIP_L + side_idx,
+                    vi,
+                    vec3(0.0, -0.0022 * sc, -0.0030 * sc) * lw * upper_lip_side,
+                );
+                push_delta(
+                    ch::ROLL_LOWER_LIP_L + side_idx,
+                    vi,
+                    vec3(0.0, 0.0022 * sc, -0.0030 * sc) * lw * lower_lip_side,
+                );
+                push_delta(
+                    ch::LIP_PRESS_L + side_idx,
+                    vi,
+                    vec3(0.0, (mc.y - p.y) * 0.35, -0.0022 * sc) * lw,
+                );
+                push_delta(
+                    ch::LIP_TIGHTEN_L + side_idx,
+                    vi,
+                    vec3(sign * 0.0018 * sc, (mc.y - p.y) * 0.28, -0.0026 * sc) * lw,
+                );
+                push_delta(
+                    ch::LIPS_TOGETHER_L + side_idx,
+                    vi,
+                    vec3(0.0, (mc.y - p.y) * 0.42, 0.0006 * sc) * lw,
+                );
+
+                // Nasolabial fold wrinkle zone.
+                let nl_w = gauss(
+                    p.x - sign * (0.015 * sc + (nose.y - p.y).max(0.0) * 0.35),
+                    0.0095 * sc,
+                ) * smoothstep(mc.y - 0.006 * sc, mc.y + 0.006 * sc, p.y)
+                    * smoothstep(nose.y + 0.004 * sc, nose.y - 0.008 * sc, p.y)
+                    * mouth_front;
+                if nl_w > 0.06 {
+                    wrinkle_zones[1].push((vi as u32, nl_w.min(1.0)));
+                }
+            }
+
+            // ── 5. Midline muscles (mentalis, shrug, mouth_side) ─────────────
+            let chin_w = gauss(p.x, 0.018 * sc)
+                * gauss(p.y - (lm.chin_y + 0.014 * sc), 0.014 * sc)
+                * mouth_front;
+            push_delta(
+                ch::MENTALIS,
+                vi,
+                vec3(0.0, 0.0052 * sc, 0.0022 * sc) * chin_w,
+            );
+
+            let shrug_w = gauss(p.x, 0.022 * sc)
+                * gauss(p.y - (mc.y + 0.006 * sc), 0.010 * sc)
+                * upper_lip_side
+                * mouth_front;
+            push_delta(
+                ch::UPPER_LIP_SHRUG,
+                vi,
+                vec3(0.0, 0.0044 * sc, 0.0014 * sc) * shrug_w,
+            );
+
+            let mouth_side_w = gauss(p.x, mouth_hw * 1.45)
+                * gauss(p.y - mc.y, 0.018 * sc)
+                * mouth_front;
+            push_delta(
+                ch::MOUTH_SIDE,
+                vi,
+                vec3(0.0072 * sc, 0.0, 0.0) * mouth_side_w,
+            );
+
+            // Minimal oral-floor response for tongue channels (CC0 mesh has no separate tongue).
+            let tongue_w = gauss(p.x, 0.012 * sc)
+                * gauss(p.y - (mc.y - 0.006 * sc), 0.008 * sc)
+                * smoothstep(nose.z - 0.055 * sc, nose.z - 0.030 * sc, p.z)
+                * smoothstep(nose.z - 0.016 * sc, nose.z - 0.026 * sc, p.z);
+            push_delta(ch::TONGUE_OUT, vi, vec3(0.0, -0.0010 * sc, 0.0024 * sc) * tongue_w);
+            push_delta(ch::TONGUE_SIDE, vi, vec3(0.0016 * sc, 0.0, 0.0) * tongue_w);
+            push_delta(ch::TONGUE_UP, vi, vec3(0.0, 0.0016 * sc, 0.0) * tongue_w);
+
+            // ── 6. Jaw hinge weight (chin + lower lip + mandible) ────────────
+            let j_below = smoothstep(-0.0025 * sc, 0.0045 * sc, mc.y - p.y);
+            let j_neck = smoothstep(lm.chin_y - 0.028 * sc, lm.chin_y - 0.004 * sc, p.y);
+            let j_width = smoothstep(0.088 * sc, 0.038 * sc, ax);
+            let j_depth = smoothstep(lm.jaw_hinge.z - 0.008 * sc, lm.jaw_hinge.z + 0.045 * sc, p.z);
+            let jw = j_below * j_neck * j_width * j_depth;
+            drop(push_delta);
+            if jw > 0.004 {
+                jaw_weights.push((vi as u32, jw));
+                moved = true;
+            }
+            if moved {
+                movable[vi] = true;
+            }
+
+            // ── 7. Glabella & forehead wrinkle zones ─────────────────────────
+            let glab_w = gauss(p.x, 0.013 * sc)
+                * gauss(p.y - (lm.brow_y + 0.001 * sc), 0.012 * sc)
+                * front_mask;
+            if glab_w > 0.06 {
+                wrinkle_zones[2].push((vi as u32, glab_w.min(1.0)));
+            }
+            let fh_w = gauss(p.x, 0.036 * sc)
+                * gauss(p.y - (lm.brow_y + 0.026 * sc), 0.018 * sc)
+                * front_mask;
+            if fh_w > 0.06 {
+                wrinkle_zones[3].push((vi as u32, fh_w.min(1.0)));
+            }
+        }
+
+        // Precompute sparse dirty triangles touching any movable vertex so runtime
+        // normal refresh skips static body triangles while staying exact on every
+        // moved vertex (never dropping incident static triangles).
+        let mut dirty_tris = Vec::with_capacity(6_000);
+        for tri in human.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let flags = (movable[a] as u8) | ((movable[b] as u8) << 1) | ((movable[c] as u8) << 2);
+            if flags != 0 {
+                dirty_tris.push(([tri[0], tri[1], tri[2]], flags));
+            }
+        }
+        let movable_verts: Vec<u32> = movable
+            .iter()
+            .enumerate()
+            .filter_map(|(vi, &m)| m.then_some(vi as u32))
+            .collect();
+
+        Self {
+            landmarks: lm,
+            eyes,
+            vertex_count: nv,
+            muscle_deltas,
+            jaw_weights,
+            wrinkle_zones,
+            dirty_verts: movable_verts,
+            dirty_tris,
+        }
+    }
+
+    /// Applies the 65-channel muscle vector with the default iris color (`DEFAULT_IRIS_RGB`).
+    #[must_use]
+    pub fn apply(&self, human: &GrownHuman, muscles: &[f32; MUSCLE_COUNT]) -> PosedFace {
+        self.apply_into_mesh(human, muscles, DEFAULT_IRIS_RGB)
+    }
+
+    /// Applies the 65-channel muscle vector and custom iris RGB onto `human`,
+    /// returning posed body positions/normals, dynamic wrinkle strain, and posed eyeballs.
+    #[must_use]
+    pub fn apply_into_mesh(
+        &self,
+        human: &GrownHuman,
+        muscles: &[f32; MUSCLE_COUNT],
+        iris_rgb: [f32; 3],
+    ) -> PosedFace {
+        let base_pos = if human.rest_positions.len() == human.positions.len()
+            && !human.rest_positions.is_empty()
+        {
+            &human.rest_positions
+        } else {
+            &human.positions
+        };
+        debug_assert_eq!(base_pos.len(), self.vertex_count);
+
+        let mut positions = base_pos.to_vec();
+        let mut normals = human.normals.clone();
+        if normals.len() != positions.len() {
+            normals = compute_smooth_normals(&positions, &human.indices);
+        }
+
+        // 1. Apply sparse linear FACS muscle pull tables.
+        for (ci, table) in self.muscle_deltas.iter().enumerate() {
+            if table.is_empty() {
+                continue;
+            }
+            let raw = muscles[ci];
+            if !raw.is_finite() {
+                continue;
+            }
+            let w = if matches!(ci, ch::MOUTH_SIDE | ch::TONGUE_SIDE | ch::TONGUE_UP) {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                raw.clamp(0.0, 1.0)
+            };
+            if w.abs() <= 1e-5 {
+                continue;
+            }
+            for &(vi, delta) in table {
+                positions[vi as usize] += delta * w;
+            }
+        }
+
+        // 2. Apply smooth jaw hinge rotation + lateral swing + protrusion.
+        let jaw_open = sanitize_01(muscles[ch::JAW_OPEN]);
+        let jaw_side = sanitize_sym(muscles[ch::JAW_SIDE]);
+        let jaw_fwd = sanitize_01(muscles[ch::JAW_FORWARD]);
+        if jaw_open > 1e-4 || jaw_side.abs() > 1e-4 || jaw_fwd > 1e-4 {
+            let hinge = self.landmarks.jaw_hinge;
+            let q_jaw = Quat::from_rotation_y(jaw_side * MAX_JAW_SIDE_RAD)
+                * Quat::from_rotation_x(jaw_open * MAX_JAW_OPEN_RAD);
+            let fwd_shift = vec3(0.0, 0.0, jaw_fwd * 0.0085 * self.landmarks.scale);
+            for &(vi, jw) in &self.jaw_weights {
+                let idx = vi as usize;
+                let p = positions[idx];
+                let target = hinge + q_jaw * (p - hinge) + fwd_shift;
+                positions[idx] = p.lerp(target, jw);
+            }
+        }
+
+        // 3. Recompute exact smooth normals on the movable face vertices only.
+        for &vi in &self.dirty_verts {
+            normals[vi as usize] = Vec3::ZERO;
+        }
+        for &([a, b, c], flags) in &self.dirty_tris {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            let fn_ = (positions[ib] - positions[ia]).cross(positions[ic] - positions[ia]);
+            if (flags & 1) != 0 {
+                normals[ia] += fn_;
+            }
+            if (flags & 2) != 0 {
+                normals[ib] += fn_;
+            }
+            if (flags & 4) != 0 {
+                normals[ic] += fn_;
+            }
+        }
+        for &vi in &self.dirty_verts {
+            let n = &mut normals[vi as usize];
+            *n = n.try_normalize().unwrap_or(Vec3::Y);
+        }
+
+        // 4. Compute sparse dynamic wrinkle strain (0..=1).
+        let mut wrinkle_strain = vec![0.0f32; self.vertex_count];
+        let ooc_l = sanitize_01(muscles[ch::ORBICULARIS_OCULI_L]);
+        let ooc_r = sanitize_01(muscles[ch::ORBICULARIS_OCULI_R]);
+        let zyg_l = sanitize_01(muscles[ch::ZYGOMATICUS_MAJOR_L]);
+        let zyg_r = sanitize_01(muscles[ch::ZYGOMATICUS_MAJOR_R]);
+        let zmn_l = sanitize_01(muscles[ch::ZYGOMATICUS_MINOR_L]);
+        let zmn_r = sanitize_01(muscles[ch::ZYGOMATICUS_MINOR_R]);
+        let chk_l = sanitize_01(muscles[ch::CHEEK_RAISER_L]);
+        let chk_r = sanitize_01(muscles[ch::CHEEK_RAISER_R]);
+        let lev_l = sanitize_01(muscles[ch::LEVATOR_LABII_L]);
+        let lev_r = sanitize_01(muscles[ch::LEVATOR_LABII_R]);
+        let llan_l = sanitize_01(muscles[ch::LEVATOR_LABII_ALAEQUE_NASI_L]);
+        let llan_r = sanitize_01(muscles[ch::LEVATOR_LABII_ALAEQUE_NASI_R]);
+        let corr_l = sanitize_01(muscles[ch::CORRUGATOR_L]);
+        let corr_r = sanitize_01(muscles[ch::CORRUGATOR_R]);
+        let np_l = sanitize_01(muscles[ch::NOSTRIL_PRESS_L]);
+        let np_r = sanitize_01(muscles[ch::NOSTRIL_PRESS_R]);
+        let fr_in = 0.5 * (sanitize_01(muscles[ch::FRONTALIS_INNER_L]) + sanitize_01(muscles[ch::FRONTALIS_INNER_R]));
+        let fr_out = 0.5 * (sanitize_01(muscles[ch::FRONTALIS_OUTER_L]) + sanitize_01(muscles[ch::FRONTALIS_OUTER_R]));
+
+        let crows_drive_l = (ooc_l + 0.55 * zyg_l + 0.45 * chk_l).clamp(0.0, 1.0);
+        let crows_drive_r = (ooc_r + 0.55 * zyg_r + 0.45 * chk_r).clamp(0.0, 1.0);
+        let naso_drive_l = (zyg_l + 0.7 * zmn_l + 0.6 * lev_l + 0.5 * llan_l).clamp(0.0, 1.0);
+        let naso_drive_r = (zyg_r + 0.7 * zmn_r + 0.6 * lev_r + 0.5 * llan_r).clamp(0.0, 1.0);
+        let glab_drive = (0.5 * (corr_l + corr_r) + 0.5 * corr_l.max(corr_r) + 0.25 * 0.5 * (np_l + np_r)).clamp(0.0, 1.0);
+        let fh_drive = (0.7 * fr_in + 0.7 * fr_out).clamp(0.0, 1.0);
+
+        if crows_drive_l > 1e-4 || crows_drive_r > 1e-4 {
+            for &(vi, w) in &self.wrinkle_zones[0] {
+                let d = if positions[vi as usize].x >= 0.0 { crows_drive_l } else { crows_drive_r };
+                let s = &mut wrinkle_strain[vi as usize];
+                *s = (*s).max((d * w).clamp(0.0, 1.0));
+            }
+        }
+        if naso_drive_l > 1e-4 || naso_drive_r > 1e-4 {
+            for &(vi, w) in &self.wrinkle_zones[1] {
+                let d = if positions[vi as usize].x >= 0.0 { naso_drive_l } else { naso_drive_r };
+                let s = &mut wrinkle_strain[vi as usize];
+                *s = (*s).max((d * w).clamp(0.0, 1.0));
+            }
+        }
+        if glab_drive > 1e-4 {
+            for &(vi, w) in &self.wrinkle_zones[2] {
+                let s = &mut wrinkle_strain[vi as usize];
+                *s = (*s).max((glab_drive * w).clamp(0.0, 1.0));
+            }
+        }
+        if fh_drive > 1e-4 {
+            for &(vi, w) in &self.wrinkle_zones[3] {
+                let s = &mut wrinkle_strain[vi as usize];
+                *s = (*s).max((fh_drive * w).clamp(0.0, 1.0));
+            }
+        }
+
+        // 5. Pose procedural watertight eyeballs.
+        let (eye_positions, eye_normals, eye_colors) = self.eyes.pose(
+            muscles[ch::LOOK_SIDE_L],
+            muscles[ch::LOOK_UP_L],
+            muscles[ch::LOOK_SIDE_R],
+            muscles[ch::LOOK_UP_R],
+            iris_rgb,
+        );
+
+        PosedFace {
+            positions,
+            normals,
+            wrinkle_strain,
+            eye_positions,
+            eye_normals,
+            eye_colors,
+            eye_indices: self.eyes.indices.clone(),
+        }
+    }
+}
+
+#[inline]
+fn sanitize_01(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_sym(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+#[inline]
+fn gauss(d: f32, sigma: f32) -> f32 {
+    let s2 = (2.0 * sigma * sigma).max(1e-10);
+    (-(d * d) / s2).exp()
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-9 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let u = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * u,
+        a[1] + (b[1] - a[1]) * u,
+        a[2] + (b[2] - a[2]) * u,
+    ]
+}
