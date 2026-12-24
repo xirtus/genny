@@ -41,7 +41,9 @@ fn fast_subd_matches_build_human_exact_vertex_parity() {
 
     for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
         let (in_pos, scale, skin_rgb) = archetype_rest_positions(cage, basis, arch);
-        let baseline = cage.build_human(
+        // Compare against cloned BaseCage so `build_human` executes the legacy `subdivide_catmull_clark` path.
+        let cloned_cage = cage.clone();
+        let baseline = cloned_cage.build_human(
             &in_pos,
             scale,
             skin_rgb,
@@ -49,6 +51,25 @@ fn fast_subd_matches_build_human_exact_vertex_parity() {
             &rest_drive,
             &opts,
         );
+        let fast_human = cage.build_human(
+            &in_pos,
+            scale,
+            skin_rgb,
+            PelvicAnatomyKind::Neutral,
+            &rest_drive,
+            &opts,
+        );
+        assert_eq!(stencil.bones.len(), baseline.bones.len());
+        assert_eq!(stencil.skin_weights.len(), baseline.weights.len());
+        assert_eq!(stencil.bones, baseline.bones);
+        for (&wa, &wb) in stencil.skin_weights.iter().zip(&baseline.weights) {
+            for k in 0..4 {
+                assert!((wa[k] - wb[k]).abs() < 1e-6);
+            }
+        }
+        assert_eq!(fast_human.positions.len(), baseline.positions.len());
+        assert_eq!(fast_human.bones, baseline.bones);
+        assert_eq!(fast_human.indices, baseline.indices);
 
         stencil.apply_positions(&in_pos, &mut out_pos);
         assert_eq!(
@@ -110,11 +131,16 @@ fn fast_subd_matches_build_human_exact_vertex_parity() {
         assert_eq!(&out_uv[..stencil.in_verts], in_uv.as_slice());
         assert!(out_uv.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite()));
     }
+    // Checked API must reject wrong-length slices without panicking (GAP-08).
+    assert!(stencil.try_apply_positions(&[], &mut out_pos).is_err());
+    assert!(stencil.try_apply_uvs(&[], &mut out_uv).is_err());
+    assert!(stencil.in_faces() > 0);
 }
 
 #[test]
 fn fast_subd_m2_release_micro_bench() {
     let cage = BaseCage::builtin_ref();
+    let cloned_cage = cage.clone();
     let basis = GennyV5Basis::builtin_ref();
     let stencil = FastSubdStencil::builtin();
     let (in_pos, scale, skin_rgb) =
@@ -126,9 +152,19 @@ fn fast_subd_m2_release_micro_bench() {
     };
     let rest_drive = PelvicTissueDrive::default();
 
-    // Warmup both paths.
+    // Warmup both build paths + stencil-only path.
     let mut out_pos = Vec::with_capacity(stencil.out_verts);
-    stencil.apply_positions(&in_pos, &mut out_pos);
+    for _ in 0..5 {
+        stencil.apply_positions(&in_pos, &mut out_pos);
+    }
+    let _ = black_box(cloned_cage.build_human(
+        &in_pos,
+        scale,
+        skin_rgb,
+        PelvicAnatomyKind::Neutral,
+        &rest_drive,
+        &opts,
+    ));
     let _ = black_box(cage.build_human(
         &in_pos,
         scale,
@@ -138,13 +174,12 @@ fn fast_subd_m2_release_micro_bench() {
         &opts,
     ));
 
-    const ITERS: usize = 20;
-    let mut base_ms = Vec::with_capacity(ITERS);
-    let mut fast_ms = Vec::with_capacity(ITERS);
-
-    for _ in 0..ITERS {
+    const BUILD_ITERS: usize = 15;
+    let mut legacy_build_ms = Vec::with_capacity(BUILD_ITERS);
+    let mut fast_build_ms = Vec::with_capacity(BUILD_ITERS);
+    for _ in 0..BUILD_ITERS {
         let t0 = Instant::now();
-        let h = cage.build_human(
+        let h = cloned_cage.build_human(
             black_box(&in_pos),
             scale,
             skin_rgb,
@@ -153,9 +188,24 @@ fn fast_subd_m2_release_micro_bench() {
             &opts,
         );
         black_box(h.positions.len());
-        base_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        legacy_build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let t1 = Instant::now();
+        let hf = cage.build_human(
+            black_box(&in_pos),
+            scale,
+            skin_rgb,
+            PelvicAnatomyKind::Neutral,
+            &rest_drive,
+            &opts,
+        );
+        black_box(hf.positions.len());
+        fast_build_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
     }
 
+    const ITERS: usize = 100;
+    let p99_idx = ((ITERS * 99 + 99) / 100).saturating_sub(1).min(ITERS - 1);
+    let mut fast_ms = Vec::with_capacity(ITERS);
     for _ in 0..ITERS {
         let t0 = Instant::now();
         stencil.apply_positions(black_box(&in_pos), &mut out_pos);
@@ -163,25 +213,25 @@ fn fast_subd_m2_release_micro_bench() {
         fast_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
 
-    base_ms.sort_by(f64::total_cmp);
+    legacy_build_ms.sort_by(f64::total_cmp);
+    fast_build_ms.sort_by(f64::total_cmp);
     fast_ms.sort_by(f64::total_cmp);
 
-    let base_min = base_ms[0];
-    let base_p50 = base_ms[ITERS / 2];
-    let base_p99 = base_ms[ITERS - 1];
+    let leg_p50 = legacy_build_ms[BUILD_ITERS / 2];
+    let fb_p50 = fast_build_ms[BUILD_ITERS / 2];
     let fast_min = fast_ms[0];
     let fast_p50 = fast_ms[ITERS / 2];
-    let fast_p99 = fast_ms[ITERS - 1];
-    let speedup = base_p50 / fast_p50.max(1e-9);
+    let fast_p99 = fast_ms[p99_idx];
+    let build_speedup = leg_p50 / fb_p50.max(1e-9);
     let status = if fast_p50 < 5.0 { "PASS" } else { "FAIL" };
 
     println!(
-        "[M2 bench] baseline build_human: min={base_min:.3}ms p50={base_p50:.3}ms p99={base_p99:.3}ms"
+        "[M2 e2e] legacy build_human p50={leg_p50:.3}ms | fast_subd-wired build_human p50={fb_p50:.3}ms | e2e speedup={build_speedup:.2}x"
     );
     println!(
-        "[M2 bench] fast_subd CSR apply:  min={fast_min:.3}ms p50={fast_p50:.3}ms p99={fast_p99:.3}ms | speedup={speedup:.1}x | M2(p50<5ms)={status}"
+        "[M2 stencil-only] min={fast_min:.3}ms p50={fast_p50:.3}ms p99={fast_p99:.3}ms (iters={ITERS}) | M2(p50<5ms)={status}"
     );
-    assert!(fast_p50.is_finite() && base_p50.is_finite());
+    assert!(fast_p50.is_finite() && fb_p50.is_finite() && leg_p50.is_finite());
 }
 
 #[test]

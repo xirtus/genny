@@ -210,6 +210,46 @@ impl FaceContext {
             speech_open: clean_unit(self.speech_open),
         }
     }
+
+    /// Infers an approximate [`FaceContext`] directly from observable muscle
+    /// activations (for self-supervised fine-tuning on imported ARKit CSV clips).
+    #[must_use]
+    pub fn infer_from_muscles(st: &FaceMuscleState) -> Self {
+        let v = &st.clamped().values;
+        let smile = 0.5 * (v[16] + v[17]);
+        let cheek = 0.5 * (v[28] + v[29]);
+        let brow_up = 0.25 * (v[0] + v[1] + v[2] + v[3]);
+        let frown = 0.5 * (v[4] + v[5]);
+        let dep = 0.5 * (v[20] + v[21]);
+        let disgust = (0.5 * (v[50] + v[51]) + 0.5 * (v[12] + v[13])).clamp(0.0, 1.0);
+        let jaw_open = v[57];
+        let valence = (smile + 0.35 * cheek - 0.85 * frown - 0.65 * dep - 0.5 * disgust).clamp(-1.0, 1.0);
+        let arousal = (brow_up + 0.6 * jaw_open + 0.5 * frown + 0.4 * smile).clamp(0.0, 1.0);
+        let surprise = (brow_up * 0.75 + jaw_open * 0.55).clamp(0.0, 1.0);
+        let gaze_x = 0.5 * (v[52] + v[53]);
+        let gaze_y = 0.5 * (v[54] + v[55]);
+        let speech_open = jaw_open;
+        let speech_energy = (0.5 * jaw_open + 0.25 * (v[34] + v[35])).clamp(0.0, 1.0);
+        Self {
+            valence,
+            arousal,
+            dominance: (0.4 * frown - 0.3 * dep).clamp(-1.0, 1.0),
+            social_smile: smile,
+            effort: 0.0,
+            pain: 0.0,
+            surprise,
+            disgust,
+            heart_norm: 0.0,
+            breath_phase: 0.0,
+            fatigue: 0.0,
+            fear: (0.5 * brow_up + 0.35 * (0.5 * (v[6] + v[7]))).clamp(0.0, 1.0),
+            gaze_x,
+            gaze_y,
+            speech_energy,
+            speech_open,
+        }
+        .sanitized()
+    }
 }
 
 /// 65-channel FACS-aligned muscle activation state on `/rig/biped/face`.
@@ -1553,6 +1593,22 @@ mod tests {
         let frames = FaceMuscleState::from_arkit_csv(csv).expect("parse forgiving ARKit CSV");
         assert_eq!(frames.len(), 3);
         assert!((frames[0].values[16] - 0.75).abs() < 1e-6);
+
+        // infer_from_muscles round-trip supports self-supervised ARKit fine-tuning.
+        // Row 0 has unilateral mouthSmileLeft=0.75, mouthSmileRight=0.0 -> mean smile=0.375.
+        let inferred = FaceContext::infer_from_muscles(&frames[0]);
+        assert!(inferred.social_smile > 0.35 && inferred.valence > 0.35);
+        let samples: Vec<_> = frames
+            .iter()
+            .map(|&f| (FaceContext::infer_from_muscles(&f), f))
+            .collect();
+        let untrained = FaceInstinct::neutral("neutral").rms_error(&samples);
+        let adapted = FaceInstinct::train_from_samples(&samples, 120, 77, "arkit_test");
+        let trained_rms = adapted.rms_error(&samples);
+        assert!(
+            trained_rms < untrained,
+            "ARKit adaptation should lower RMS: {untrained:.4} -> {trained_rms:.4}"
+        );
         assert_eq!(frames[0].values[57], 0.0);
         assert_eq!(frames[0].values[11], 0.0);
         assert!((frames[0].values[62] - 0.25).abs() < 1e-6);

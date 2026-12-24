@@ -11,7 +11,10 @@
 
 use bevy_math::{Quat, Vec3, vec3};
 
-use crate::{GrownHuman, compute_smooth_normals, measure_chin_y, measure_height, measure_nose_tip};
+use crate::{
+    GrownHuman, compute_smooth_normals, measure_chin_y, measure_height, measure_mouth_seam_y,
+    measure_nose_tip,
+};
 
 /// Total number of frozen facial muscle channels.
 pub const MUSCLE_COUNT: usize = 65;
@@ -361,12 +364,8 @@ fn detect_mouth(
         }
     }
 
-    let mouth_y = if seam_ys.is_empty() {
-        chin_y + 0.56 * (nose.y - chin_y)
-    } else {
-        seam_ys.sort_unstable_by(f32::total_cmp);
-        seam_ys[seam_ys.len() / 2]
-    };
+    let mouth_y = measure_mouth_seam_y(pos, normals, nose, chin_y, sc)
+        .unwrap_or(chin_y + 0.57 * (nose.y - chin_y));
 
     let lip_front_z = pos
         .iter()
@@ -512,6 +511,63 @@ impl EyePair {
         self.unit_dirs.len()
     }
 
+    /// Writes posed world-space eye vertices, outward normals, and colors into
+    /// caller-owned buffers with zero heap allocations on steady-state reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pose_into(
+        &self,
+        look_side_l: f32,
+        look_up_l: f32,
+        look_side_r: f32,
+        look_up_r: f32,
+        iris_rgb: [f32; 3],
+        last_iris_rgb: &mut [f32; 3],
+        out_pos: &mut Vec<Vec3>,
+        out_norm: &mut Vec<Vec3>,
+        out_colors: &mut Vec<[f32; 3]>,
+    ) {
+        let nv_one = self.unit_dirs.len();
+        let total = nv_one * 2;
+        out_pos.resize(total, Vec3::ZERO);
+        out_norm.resize(total, Vec3::Z);
+
+        let rot_l = eye_gaze_quat(look_side_l, look_up_l);
+        let rot_r = eye_gaze_quat(look_side_r, look_up_r);
+
+        for (i, &d) in self.unit_dirs.iter().enumerate() {
+            let n = rot_l * d;
+            out_norm[i] = n;
+            out_pos[i] = self.center_l + n * self.radius;
+        }
+        for (i, &d) in self.unit_dirs.iter().enumerate() {
+            let n = rot_r * d;
+            out_norm[nv_one + i] = n;
+            out_pos[nv_one + i] = self.center_r + n * self.radius;
+        }
+
+        let clean_iris = [
+            sanitize_01(iris_rgb[0]),
+            sanitize_01(iris_rgb[1]),
+            sanitize_01(iris_rgb[2]),
+        ];
+        let cache_hit = out_colors.len() == total
+            && (clean_iris[0] - last_iris_rgb[0]).abs() < 1e-4
+            && (clean_iris[1] - last_iris_rgb[1]).abs() < 1e-4
+            && (clean_iris[2] - last_iris_rgb[2]).abs() < 1e-4;
+        if !cache_hit {
+            if (clean_iris[0] - self.iris_rgb[0]).abs() < 1e-4
+                && (clean_iris[1] - self.iris_rgb[1]).abs() < 1e-4
+                && (clean_iris[2] - self.iris_rgb[2]).abs() < 1e-4
+            {
+                out_colors.clear();
+                out_colors.extend_from_slice(&self.base_colors);
+            } else {
+                *out_colors = compute_eye_colors(&self.unit_dirs, clean_iris);
+            }
+            *last_iris_rgb = clean_iris;
+        }
+    }
+
     /// Computes posed world-space eye vertices, outward normals, and colors.
     #[must_use]
     pub fn pose(
@@ -522,38 +578,21 @@ impl EyePair {
         look_up_r: f32,
         iris_rgb: [f32; 3],
     ) -> (Vec<Vec3>, Vec<Vec3>, Vec<[f32; 3]>) {
-        let nv_one = self.unit_dirs.len();
-        let mut positions = Vec::with_capacity(nv_one * 2);
-        let mut normals = Vec::with_capacity(nv_one * 2);
-
-        let rot_l = eye_gaze_quat(look_side_l, look_up_l);
-        let rot_r = eye_gaze_quat(look_side_r, look_up_r);
-
-        for &d in &self.unit_dirs {
-            let n = rot_l * d;
-            normals.push(n);
-            positions.push(self.center_l + n * self.radius);
-        }
-        for &d in &self.unit_dirs {
-            let n = rot_r * d;
-            normals.push(n);
-            positions.push(self.center_r + n * self.radius);
-        }
-
-        let clean_iris = [
-            sanitize_01(iris_rgb[0]),
-            sanitize_01(iris_rgb[1]),
-            sanitize_01(iris_rgb[2]),
-        ];
-        let colors = if (clean_iris[0] - self.iris_rgb[0]).abs() < 1e-4
-            && (clean_iris[1] - self.iris_rgb[1]).abs() < 1e-4
-            && (clean_iris[2] - self.iris_rgb[2]).abs() < 1e-4
-        {
-            self.base_colors.clone()
-        } else {
-            compute_eye_colors(&self.unit_dirs, clean_iris)
-        };
-
+        let mut positions = Vec::with_capacity(self.unit_dirs.len() * 2);
+        let mut normals = Vec::with_capacity(self.unit_dirs.len() * 2);
+        let mut colors = Vec::new();
+        let mut last_iris = [f32::NAN; 3];
+        self.pose_into(
+            look_side_l,
+            look_up_l,
+            look_side_r,
+            look_up_r,
+            iris_rgb,
+            &mut last_iris,
+            &mut positions,
+            &mut normals,
+            &mut colors,
+        );
         (positions, normals, colors)
     }
 }
@@ -628,9 +667,39 @@ pub struct PosedFace {
     pub eye_normals: Vec<Vec3>,
     pub eye_colors: Vec<[f32; 3]>,
     pub eye_indices: Vec<u32>,
+    eye_iris_rgb: [f32; 3],
 }
 
 impl PosedFace {
+    /// Pre-allocates a reusable [`PosedFace`] seeded from `human` and `rig` for
+    /// zero-allocation per-frame evaluation via [`FacialMuscleRig::apply_into`].
+    #[must_use]
+    pub fn for_rig(human: &GrownHuman, rig: &FacialMuscleRig) -> Self {
+        let base_pos = if human.rest_positions.len() == human.positions.len()
+            && !human.rest_positions.is_empty()
+        {
+            &human.rest_positions
+        } else {
+            &human.positions
+        };
+        let normals = if human.normals.len() == base_pos.len() {
+            human.normals.clone()
+        } else {
+            compute_smooth_normals(base_pos, &human.indices)
+        };
+        let (eye_positions, eye_normals, eye_colors) =
+            rig.eyes.pose(0.0, 0.0, 0.0, 0.0, rig.eyes.iris_rgb);
+        Self {
+            positions: base_pos.to_vec(),
+            normals,
+            wrinkle_strain: vec![0.0; base_pos.len()],
+            eye_positions,
+            eye_normals,
+            eye_colors,
+            eye_indices: rig.eyes.indices.clone(),
+            eye_iris_rgb: rig.eyes.iris_rgb,
+        }
+    }
     /// Returns a convenient read-only view of the eyeball mesh buffers for rendering.
     #[inline]
     #[must_use]
@@ -1172,13 +1241,59 @@ impl FacialMuscleRig {
                 eye_normals,
                 eye_colors,
                 eye_indices: self.eyes.indices.clone(),
+                eye_iris_rgb: [
+                    sanitize_01(iris_rgb[0]),
+                    sanitize_01(iris_rgb[1]),
+                    sanitize_01(iris_rgb[2]),
+                ],
             };
         }
 
-        let mut positions = base_pos.to_vec();
-        let mut normals = human.normals.clone();
-        if normals.len() != positions.len() {
-            normals = compute_smooth_normals(&positions, &human.indices);
+        let mut out = PosedFace::for_rig(human, self);
+        self.apply_into(human, muscles, iris_rgb, &mut out);
+        out
+    }
+
+    /// Zero-allocation per-frame evaluation into a reusable [`PosedFace`]
+    /// created with [`PosedFace::for_rig`].
+    ///
+    /// Resets only `dirty_verts` and `wrinkle_zones` (never copying untouched
+    /// body vertices or cloning `eye_indices`). Falls back safely without panic
+    /// if `human` or `out` vertex counts do not match `self.vertex_count`.
+    pub fn apply_into(
+        &self,
+        human: &GrownHuman,
+        muscles: &[f32; MUSCLE_COUNT],
+        iris_rgb: [f32; 3],
+        out: &mut PosedFace,
+    ) {
+        let base_pos = if human.rest_positions.len() == human.positions.len()
+            && !human.rest_positions.is_empty()
+        {
+            &human.rest_positions
+        } else {
+            &human.positions
+        };
+        if base_pos.len() != self.vertex_count {
+            *out = self.apply_into_mesh(human, muscles, iris_rgb);
+            return;
+        }
+        if out.positions.len() != self.vertex_count
+            || out.normals.len() != self.vertex_count
+            || out.wrinkle_strain.len() != self.vertex_count
+            || out.eye_indices.len() != self.eyes.indices.len()
+        {
+            *out = PosedFace::for_rig(human, self);
+        }
+
+        // Reset ONLY movable face vertices back to rest (zero full-body copy!).
+        for &vi in &self.dirty_verts {
+            out.positions[vi as usize] = base_pos[vi as usize];
+        }
+        for zone in &self.wrinkle_zones {
+            for &(vi, _) in zone {
+                out.wrinkle_strain[vi as usize] = 0.0;
+            }
         }
 
         // 1. Apply sparse linear FACS muscle pull tables.
@@ -1199,7 +1314,7 @@ impl FacialMuscleRig {
                 continue;
             }
             for &(vi, delta) in table {
-                positions[vi as usize] += delta * w;
+                out.positions[vi as usize] += delta * w;
             }
         }
 
@@ -1214,36 +1329,36 @@ impl FacialMuscleRig {
             let fwd_shift = vec3(0.0, 0.0, jaw_fwd * 0.0085 * self.landmarks.scale);
             for &(vi, jw) in &self.jaw_weights {
                 let idx = vi as usize;
-                let p = positions[idx];
+                let p = out.positions[idx];
                 let target = hinge + q_jaw * (p - hinge) + fwd_shift;
-                positions[idx] = p.lerp(target, jw);
+                out.positions[idx] = p.lerp(target, jw);
             }
         }
 
         // 3. Recompute exact smooth normals on the movable face vertices only.
         for &vi in &self.dirty_verts {
-            normals[vi as usize] = Vec3::ZERO;
+            out.normals[vi as usize] = Vec3::ZERO;
         }
         for &([a, b, c], flags) in &self.dirty_tris {
             let (ia, ib, ic) = (a as usize, b as usize, c as usize);
-            let fn_ = (positions[ib] - positions[ia]).cross(positions[ic] - positions[ia]);
+            let fn_ = (out.positions[ib] - out.positions[ia])
+                .cross(out.positions[ic] - out.positions[ia]);
             if (flags & 1) != 0 {
-                normals[ia] += fn_;
+                out.normals[ia] += fn_;
             }
             if (flags & 2) != 0 {
-                normals[ib] += fn_;
+                out.normals[ib] += fn_;
             }
             if (flags & 4) != 0 {
-                normals[ic] += fn_;
+                out.normals[ic] += fn_;
             }
         }
         for &vi in &self.dirty_verts {
-            let n = &mut normals[vi as usize];
+            let n = &mut out.normals[vi as usize];
             *n = n.try_normalize().unwrap_or(Vec3::Y);
         }
 
         // 4. Compute sparse dynamic wrinkle strain (0..=1).
-        let mut wrinkle_strain = vec![0.0f32; self.vertex_count];
         let ooc_l = sanitize_01(muscles[ch::ORBICULARIS_OCULI_L]);
         let ooc_r = sanitize_01(muscles[ch::ORBICULARIS_OCULI_R]);
         let zyg_l = sanitize_01(muscles[ch::ZYGOMATICUS_MAJOR_L]);
@@ -1260,61 +1375,69 @@ impl FacialMuscleRig {
         let corr_r = sanitize_01(muscles[ch::CORRUGATOR_R]);
         let np_l = sanitize_01(muscles[ch::NOSTRIL_PRESS_L]);
         let np_r = sanitize_01(muscles[ch::NOSTRIL_PRESS_R]);
-        let fr_in = 0.5 * (sanitize_01(muscles[ch::FRONTALIS_INNER_L]) + sanitize_01(muscles[ch::FRONTALIS_INNER_R]));
-        let fr_out = 0.5 * (sanitize_01(muscles[ch::FRONTALIS_OUTER_L]) + sanitize_01(muscles[ch::FRONTALIS_OUTER_R]));
+        let fr_in = 0.5
+            * (sanitize_01(muscles[ch::FRONTALIS_INNER_L])
+                + sanitize_01(muscles[ch::FRONTALIS_INNER_R]));
+        let fr_out = 0.5
+            * (sanitize_01(muscles[ch::FRONTALIS_OUTER_L])
+                + sanitize_01(muscles[ch::FRONTALIS_OUTER_R]));
 
         let crows_drive_l = (ooc_l + 0.55 * zyg_l + 0.45 * chk_l).clamp(0.0, 1.0);
         let crows_drive_r = (ooc_r + 0.55 * zyg_r + 0.45 * chk_r).clamp(0.0, 1.0);
         let naso_drive_l = (zyg_l + 0.7 * zmn_l + 0.6 * lev_l + 0.5 * llan_l).clamp(0.0, 1.0);
         let naso_drive_r = (zyg_r + 0.7 * zmn_r + 0.6 * lev_r + 0.5 * llan_r).clamp(0.0, 1.0);
-        let glab_drive = (0.5 * (corr_l + corr_r) + 0.5 * corr_l.max(corr_r) + 0.25 * 0.5 * (np_l + np_r)).clamp(0.0, 1.0);
+        let glab_drive =
+            (0.5 * (corr_l + corr_r) + 0.5 * corr_l.max(corr_r) + 0.25 * 0.5 * (np_l + np_r))
+                .clamp(0.0, 1.0);
         let fh_drive = (0.7 * fr_in + 0.7 * fr_out).clamp(0.0, 1.0);
 
         if crows_drive_l > 1e-4 || crows_drive_r > 1e-4 {
             for &(vi, w) in &self.wrinkle_zones[0] {
-                let d = if positions[vi as usize].x >= 0.0 { crows_drive_l } else { crows_drive_r };
-                let s = &mut wrinkle_strain[vi as usize];
+                let d = if out.positions[vi as usize].x >= 0.0 {
+                    crows_drive_l
+                } else {
+                    crows_drive_r
+                };
+                let s = &mut out.wrinkle_strain[vi as usize];
                 *s = (*s).max((d * w).clamp(0.0, 1.0));
             }
         }
         if naso_drive_l > 1e-4 || naso_drive_r > 1e-4 {
             for &(vi, w) in &self.wrinkle_zones[1] {
-                let d = if positions[vi as usize].x >= 0.0 { naso_drive_l } else { naso_drive_r };
-                let s = &mut wrinkle_strain[vi as usize];
+                let d = if out.positions[vi as usize].x >= 0.0 {
+                    naso_drive_l
+                } else {
+                    naso_drive_r
+                };
+                let s = &mut out.wrinkle_strain[vi as usize];
                 *s = (*s).max((d * w).clamp(0.0, 1.0));
             }
         }
         if glab_drive > 1e-4 {
             for &(vi, w) in &self.wrinkle_zones[2] {
-                let s = &mut wrinkle_strain[vi as usize];
+                let s = &mut out.wrinkle_strain[vi as usize];
                 *s = (*s).max((glab_drive * w).clamp(0.0, 1.0));
             }
         }
         if fh_drive > 1e-4 {
             for &(vi, w) in &self.wrinkle_zones[3] {
-                let s = &mut wrinkle_strain[vi as usize];
+                let s = &mut out.wrinkle_strain[vi as usize];
                 *s = (*s).max((fh_drive * w).clamp(0.0, 1.0));
             }
         }
 
-        // 5. Pose procedural watertight eyeballs.
-        let (eye_positions, eye_normals, eye_colors) = self.eyes.pose(
+        // 5. Pose procedural watertight eyeballs into existing buffers.
+        self.eyes.pose_into(
             muscles[ch::LOOK_SIDE_L],
             muscles[ch::LOOK_UP_L],
             muscles[ch::LOOK_SIDE_R],
             muscles[ch::LOOK_UP_R],
             iris_rgb,
+            &mut out.eye_iris_rgb,
+            &mut out.eye_positions,
+            &mut out.eye_normals,
+            &mut out.eye_colors,
         );
-
-        PosedFace {
-            positions,
-            normals,
-            wrinkle_strain,
-            eye_positions,
-            eye_normals,
-            eye_colors,
-            eye_indices: self.eyes.indices.clone(),
-        }
     }
 }
 

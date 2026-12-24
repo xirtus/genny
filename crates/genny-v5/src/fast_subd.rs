@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 use bevy_math::Vec3;
 use crate::BaseCage;
+use crate::cage::avg_skin;
 
 /// Precomputed sparse CSR stencil for exact level-1 Catmull-Clark subdivision.
 ///
@@ -36,6 +37,10 @@ pub struct FastSubdStencil {
     pub polys: Vec<Vec<u32>>,
     /// Deterministic triangulation of `polys` (`6` indices per quad).
     pub triangles: Vec<u32>,
+    /// Precomputed subdivided bone indices matching `subdivide_catmull_clark`.
+    pub bones: Vec<[u8; 4]>,
+    /// Precomputed subdivided bone weights matching `subdivide_catmull_clark`.
+    pub skin_weights: Vec<[f32; 4]>,
     // Compact exact UV topology (original UVs stay unsmoothed; edges use midpoint).
     in_faces: usize,
     face_ptr: Vec<usize>,
@@ -224,6 +229,31 @@ impl FastSubdStencil {
             }
         }
 
+        // Precomputed subdivided skinning (original -> face averages -> sorted edge averages),
+        // matching `subdivide_catmull_clark` vertex-for-vertex.
+        let mut bones = Vec::with_capacity(out_verts);
+        let mut skin_weights = Vec::with_capacity(out_verts);
+        bones.extend_from_slice(&cage.bones);
+        skin_weights.extend_from_slice(&cage.weights);
+        let mut sk: Vec<([u8; 4], [f32; 4])> = Vec::with_capacity(8);
+        for f in &cage.polys {
+            sk.clear();
+            for &v in f {
+                sk.push((cage.bones[v as usize], cage.weights[v as usize]));
+            }
+            let (fb, fw) = avg_skin(&sk);
+            bones.push(fb);
+            skin_weights.push(fw);
+        }
+        for &[a, b] in &edge_verts {
+            let (eb, ew) = avg_skin(&[
+                (cage.bones[a as usize], cage.weights[a as usize]),
+                (cage.bones[b as usize], cage.weights[b as usize]),
+            ]);
+            bones.push(eb);
+            skin_weights.push(ew);
+        }
+
         Self {
             row_ptr,
             col_idx,
@@ -232,6 +262,8 @@ impl FastSubdStencil {
             out_verts,
             polys,
             triangles,
+            bones,
+            skin_weights,
             in_faces: nf,
             face_ptr,
             face_verts,
@@ -239,17 +271,26 @@ impl FastSubdStencil {
         }
     }
 
-    /// Evaluates the exact level-1 Catmull-Clark subdivided positions into `out_pos`.
-    ///
-    /// Performs zero heap allocations when `out_pos.capacity() >= self.out_verts`.
-    pub fn apply_positions(&self, in_pos: &[Vec3], out_pos: &mut Vec<Vec3>) {
-        assert_eq!(
-            in_pos.len(),
-            self.in_verts,
-            "FastSubdStencil::apply_positions expected {} input vertices, got {}",
-            self.in_verts,
-            in_pos.len()
-        );
+    /// Number of input control-cage faces baked into this stencil.
+    #[inline]
+    #[must_use]
+    pub fn in_faces(&self) -> usize {
+        self.in_faces
+    }
+
+    /// Panic-free checked variant of [`Self::apply_positions`].
+    pub fn try_apply_positions(
+        &self,
+        in_pos: &[Vec3],
+        out_pos: &mut Vec<Vec3>,
+    ) -> Result<(), String> {
+        if in_pos.len() != self.in_verts {
+            return Err(format!(
+                "FastSubdStencil::apply_positions expected {} input vertices, got {}",
+                self.in_verts,
+                in_pos.len()
+            ));
+        }
         out_pos.resize(self.out_verts, Vec3::ZERO);
 
         let mut start = self.row_ptr[0];
@@ -263,21 +304,30 @@ impl FastSubdStencil {
             *dst = acc;
             start = end;
         }
+        Ok(())
     }
 
-    /// Evaluates the exact level-1 subdivided UVs into `out_uv`, matching
-    /// `subdivide_catmull_clark` (original UVs preserved, face UVs averaged,
-    /// edge UVs linearly midpointed).
+    /// Evaluates the exact level-1 Catmull-Clark subdivided positions into `out_pos`.
     ///
-    /// Performs zero heap allocations when `out_uv.capacity() >= self.out_verts`.
-    pub fn apply_uvs(&self, in_uv: &[[f32; 2]], out_uv: &mut Vec<[f32; 2]>) {
-        assert_eq!(
-            in_uv.len(),
-            self.in_verts,
-            "FastSubdStencil::apply_uvs expected {} input UVs, got {}",
-            self.in_verts,
-            in_uv.len()
-        );
+    /// Performs zero heap allocations when `out_pos.capacity() >= self.out_verts`.
+    pub fn apply_positions(&self, in_pos: &[Vec3], out_pos: &mut Vec<Vec3>) {
+        self.try_apply_positions(in_pos, out_pos)
+            .expect("FastSubdStencil::apply_positions input length mismatch");
+    }
+
+    /// Panic-free checked variant of [`Self::apply_uvs`].
+    pub fn try_apply_uvs(
+        &self,
+        in_uv: &[[f32; 2]],
+        out_uv: &mut Vec<[f32; 2]>,
+    ) -> Result<(), String> {
+        if in_uv.len() != self.in_verts {
+            return Err(format!(
+                "FastSubdStencil::apply_uvs expected {} input UVs, got {}",
+                self.in_verts,
+                in_uv.len()
+            ));
+        }
         out_uv.resize(self.out_verts, [0.0, 0.0]);
 
         let nv = self.in_verts;
@@ -312,5 +362,16 @@ impl FastSubdStencil {
             let ub = in_uv[b as usize];
             *dst = [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])];
         }
+        Ok(())
+    }
+
+    /// Evaluates the exact level-1 subdivided UVs into `out_uv`, matching
+    /// `subdivide_catmull_clark` (original UVs preserved, face UVs averaged,
+    /// edge UVs linearly midpointed).
+    ///
+    /// Performs zero heap allocations when `out_uv.capacity() >= self.out_verts`.
+    pub fn apply_uvs(&self, in_uv: &[[f32; 2]], out_uv: &mut Vec<[f32; 2]>) {
+        self.try_apply_uvs(in_uv, out_uv)
+            .expect("FastSubdStencil::apply_uvs input length mismatch");
     }
 }
