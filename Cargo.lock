@@ -486,6 +486,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "genny-v5"
+version = "0.1.0"
+dependencies = [
+ "bevy_math",
+ "foreplay-physiology",
+ "image",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
