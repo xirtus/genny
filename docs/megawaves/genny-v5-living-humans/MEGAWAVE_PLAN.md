@@ -65,8 +65,9 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | S0 | Kintsugi landmark/cache/no-putty spine | 0 (done) | - | `crates/genny-v5/src/{cage,presets,fitter,lib}.rs` | `foreplay-skin`, `foreplay-physiology` | `cargo test --release -p genny-v5` (6/6) |
 | S1 | Rigged PBR `.glb` exporter | 1 | S0 | `crates/genny-v5/src/glb_export.rs` | `skin_synth.rs`, `HumanSkeleton` | Round-trip glTF JSON/BIN test + `wt=(0,0)` + valid IBM |
-| S2 | Live `foreplay-skin` `Vitals` driver + `M1` fast subd | 1 | S0 | `crates/genny-v5/src/{living,fast_subd}.rs` | `foreplay-skin` (`Vitals`, `SkinSlide`, `look`) | `<5 ms` p50 rebuild + sweat/flush monotonic test |
-| S3 | Factory asset: `genny-v5` CLI + HTML QA sheet | 1 | S0 | `crates/genny-v5/src/bin/genny_v5.rs` | `skin_synth.rs`, `S1` optional | Single-cmd build+bake+HTML sheet `<3 s`, zero ICP |
+| S2 | Live `foreplay-skin` `Vitals` driver + `M1` fast subd | 1 (**done**) | S0 | `crates/genny-v5/src/{living,fast_subd}.rs` | `foreplay-skin` (`Vitals`, `SkinSlide`, `look`) | `<5 ms` p50 rebuild + sweat/flush monotonic test |
+| S3 | Factory asset: `genny-v5` CLI (`build`, `train-face-pack`, `bench`) | 1 (**done**) | S0 | `crates/genny-v5/src/bin/genny_v5.rs` | `skin_synth.rs`, `face_instinct.rs` | Single-cmd build (`<0.3 s`) + FPACK02 train (`<1 s`), zero ICP |
+| S3b | Isolated `/rig/biped/face` 65-ch Facial Instinct (`FPFACE01`) + `FacialMuscleRig` + eyeballs | 1 (**done**) | S0 | `foreplay-motion/src/face_instinct.rs`, `genny-v5/src/face_muscles.rs` | `FPACK02` `SECTION_FACE = 5` | `<2 µs` infer, `<0.5 ms` p50 apply, `ClassMismatch` isolated |
 | S4 | `Super Persona` `genny-v5` viewport & slider panel | 2 | S1, S2 | `fp-engine/crates/foreplay-editor/src/super_persona_v5.rs` | `Foreplay#463` slot (`GPL-3.0-only`) | `cargo test --release -p foreplay-editor --lib super_persona_` |
 | S5 | 21-bone → Instinct `FPACK02` retarget bridge | 1 | S0 | `crates/genny-v5/src/retarget.rs` | `foreplay-motion` `InstinctBus` | Walk/Run + `/rig/biped/anatomy` isolation (`ClassMismatch`) |
 

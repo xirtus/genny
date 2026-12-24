@@ -10,6 +10,7 @@
 //! - `core` (`FPINST01`): `/rig/biped/core`
 //! - `buses` (`FPINST02`, zero or more): `/rig/biped/anatomy`, `/rig/biped/aux`,
 //!   `/rig/quadruped`, `/rig/arachnid`, `/rig/avian`, `/rig/custom/<slug>`
+//! - `face` (`FPFACE01`, optional): `/rig/biped/face` (65-channel FACS muscle controller)
 //!
 //! `FPACK02` layout:
 //! - Magic: `FPACK02` (7 bytes)
@@ -18,9 +19,9 @@
 //! - Metadata JSON bytes (UTF-8, [`PackMetadata`])
 //! - Section count: `u32` LE
 //! - For each section:
-//!   - Section kind: `u8` (`1 = core`, `2 = legacy aux`, `3 = legacy universal`, `4 = isolated bus`)
+//!   - Section kind: `u8` (`1 = core`, `2 = legacy aux`, `3 = legacy universal`, `4 = isolated bus`, `5 = face`)
 //!   - Section byte length: `u32` LE
-//!   - Payload bytes (`FPINST01` for `core`, `FPINST02` for `aux`/`universal`/`bus`)
+//!   - Payload bytes (`FPINST01` for `core`, `FPINST02` for `aux`/`universal`/`bus`, `FPFACE01` for `face`)
 //! - Integrity checksum: `u64` LE FNV-1a 64-bit over all preceding bytes
 //!
 //! A `.fipack` stores only metadata and learned network weights — never raw
@@ -656,10 +657,33 @@ impl InstinctPack {
         self.core
     }
 
-    /// Unwraps all components.
+    /// Unwraps legacy components (`metadata`, `core`, `buses`).
+    ///
+    /// Use [`Self::into_all_parts`] to also extract the optional `SECTION_FACE`
+    /// ([`FaceInstinct`]) controller without dropping it.
     #[must_use]
     pub fn into_parts(self) -> (PackMetadata, Option<Instinct>, Vec<RigInstinct>) {
         (self.metadata, self.core, self.buses)
+    }
+
+    /// Unwraps all pack components including the optional `SECTION_FACE`
+    /// ([`FaceInstinct`]) controller.
+    #[must_use]
+    pub fn into_all_parts(
+        self,
+    ) -> (
+        PackMetadata,
+        Option<Instinct>,
+        Vec<RigInstinct>,
+        Option<FaceInstinct>,
+    ) {
+        (self.metadata, self.core, self.buses, self.face)
+    }
+
+    /// Consumes the pack and returns its embedded [`FaceInstinct`], if present.
+    #[must_use]
+    pub fn into_face(self) -> Option<FaceInstinct> {
+        self.face
     }
 
     /// Encodes this pack to the `FPACK02` binary format.
@@ -866,8 +890,9 @@ fn split_and_verify(bytes: &[u8]) -> Result<SplitSections<'_>, PackError> {
 
     let mut cursor = 8usize;
     let read_u32 = |c: &mut usize| -> Result<usize, PackError> {
-        let slice = body.get(*c..*c + 4).ok_or(PackError::LengthOverflow)?;
-        *c += 4;
+        let end = c.checked_add(4).ok_or(PackError::LengthOverflow)?;
+        let slice = body.get(*c..end).ok_or(PackError::LengthOverflow)?;
+        *c = end;
         Ok(u32::from_le_bytes(slice.try_into().map_err(|_| PackError::LengthOverflow)?) as usize)
     };
 

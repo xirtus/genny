@@ -589,13 +589,14 @@ impl FaceMuscleState {
         }
 
         if matched_gaze {
-            s.values[52] = look_in_l - look_out_l;
-            s.values[53] = look_out_r - look_in_r;
+            // +X is character left: +yaw rotates +Z toward +X (left).
+            s.values[52] = look_out_l - look_in_l;
+            s.values[53] = look_in_r - look_out_r;
             s.values[54] = look_up_l - look_dn_l;
             s.values[55] = look_up_r - look_dn_r;
         }
-        s.values[59] = jaw_r - jaw_l;
-        s.values[61] = mouth_r - mouth_l;
+        s.values[59] = jaw_l - jaw_r;
+        s.values[61] = mouth_l - mouth_r;
         s.clamped()
     }
 
@@ -1531,10 +1532,10 @@ mod tests {
         assert!((st.values[28] - 0.5).abs() < 1e-6);
         assert!((st.values[10] - 1.0).abs() < 1e-6);
         assert!((st.values[57] - 0.4).abs() < 1e-6);
-        assert!((st.values[59] - 0.5).abs() < 1e-6);
-        assert!((st.values[61] - (-0.5)).abs() < 1e-6);
-        assert!((st.values[52] - 0.5).abs() < 1e-6);
-        assert!((st.values[53] - 0.5).abs() < 1e-6);
+        assert!((st.values[59] - (-0.5)).abs() < 1e-6);
+        assert!((st.values[61] - 0.5).abs() < 1e-6);
+        assert!((st.values[52] - (-0.5)).abs() < 1e-6);
+        assert!((st.values[53] - (-0.5)).abs() < 1e-6);
         assert!((st.values[54] - 0.3).abs() < 1e-6);
         assert!((st.values[55] - (-0.4)).abs() < 1e-6);
         assert!((st.values[62] - 0.9).abs() < 1e-6);

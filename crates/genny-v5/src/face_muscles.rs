@@ -217,7 +217,7 @@ impl FacialLandmarks {
             &normals_owned
         };
 
-        let eye_radius = (0.0114 * scale).max(0.006);
+        let eye_radius = (0.0098 * scale).max(0.006);
         let eye_center_l = detect_eye_center(pos, normals, nose_tip, scale, 1.0, eye_radius);
         let eye_center_r = detect_eye_center(pos, normals, nose_tip, scale, -1.0, eye_radius);
 
@@ -262,8 +262,8 @@ fn detect_eye_center(
     eye_radius: f32,
 ) -> Vec3 {
     let mut inner_pts: Vec<Vec3> = Vec::with_capacity(128);
-    let min_x = 0.015 * sc;
-    let max_x = 0.055 * sc;
+    let min_x = 0.016 * sc;
+    let max_x = 0.046 * sc;
     let min_y = nose.y + 0.019 * sc;
     let max_y = nose.y + 0.054 * sc;
     let min_z = nose.z - 0.075 * sc;
@@ -278,7 +278,7 @@ fn detect_eye_center(
             && p.y >= min_y
             && p.y <= max_y
             && p.z >= min_z
-            && n.z < -0.45
+            && n.z < -0.50
         {
             inner_pts.push(*p);
         }
@@ -305,21 +305,20 @@ fn detect_eye_center(
     let hi = (xs.len() * 9 / 10).min(xs.len() - 1);
     let x_mean = xs.iter().sum::<f32>() / xs.len() as f32;
     let x_mid = 0.5 * (xs[lo] + xs[hi]);
-    let cx = sign * (0.65 * x_mid + 0.35 * x_mean);
+    let cx = sign * (0.65 * x_mid + 0.35 * x_mean).clamp(0.0275 * sc, 0.0320 * sc);
 
     let y_lo = (ys.len() / 8).min(ys.len() - 1);
     let y_hi = (ys.len() * 7 / 8).min(ys.len() - 1);
     let y_mean = ys.iter().sum::<f32>() / ys.len() as f32;
     let cy = 0.5 * (0.5 * (ys[y_lo] + ys[y_hi]) + y_mean);
 
-    // 78th percentile Z tracks the front eyelid-lining sheet cleanly across
-    // shallow female sockets and deeper male brow ridges.
-    let z_idx = (zs.len() * 78 / 100).min(zs.len() - 1);
+    // 74th percentile Z places the cornea cleanly in front of the closed concave
+    // socket bowl across all 5 archetypes while keeping the tighter 0.0098*scale
+    // lateral sclera tucked inside the almond canthi.
+    let z_idx = (zs.len() * 74 / 100).min(zs.len() - 1);
     let lid_z = zs[z_idx];
 
-    // Tuck sphere center behind lid plane so cornea peeks ~2-2.5 mm forward of
-    // the inner sheet while upper/lower rims hug the sclera naturally.
-    let cz = lid_z - eye_radius * 0.78;
+    let cz = lid_z - eye_radius * 0.72;
     vec3(cx, cy, cz)
 }
 
@@ -541,13 +540,18 @@ impl EyePair {
             positions.push(self.center_r + n * self.radius);
         }
 
-        let colors = if (iris_rgb[0] - self.iris_rgb[0]).abs() < 1e-4
-            && (iris_rgb[1] - self.iris_rgb[1]).abs() < 1e-4
-            && (iris_rgb[2] - self.iris_rgb[2]).abs() < 1e-4
+        let clean_iris = [
+            sanitize_01(iris_rgb[0]),
+            sanitize_01(iris_rgb[1]),
+            sanitize_01(iris_rgb[2]),
+        ];
+        let colors = if (clean_iris[0] - self.iris_rgb[0]).abs() < 1e-4
+            && (clean_iris[1] - self.iris_rgb[1]).abs() < 1e-4
+            && (clean_iris[2] - self.iris_rgb[2]).abs() < 1e-4
         {
             self.base_colors.clone()
         } else {
-            compute_eye_colors(&self.unit_dirs, iris_rgb)
+            compute_eye_colors(&self.unit_dirs, clean_iris)
         };
 
         (positions, normals, colors)
@@ -556,12 +560,17 @@ impl EyePair {
 
 #[inline]
 fn eye_gaze_quat(look_side: f32, look_up: f32) -> Quat {
-    let yaw = look_side.clamp(-1.0, 1.0) * MAX_EYE_YAW_RAD;
-    let pitch = -look_up.clamp(-1.0, 1.0) * MAX_EYE_PITCH_RAD;
+    let yaw = sanitize_sym(look_side) * MAX_EYE_YAW_RAD;
+    let pitch = -sanitize_sym(look_up) * MAX_EYE_PITCH_RAD;
     Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
 }
 
 fn compute_eye_colors(unit_dirs: &[Vec3], iris_rgb: [f32; 3]) -> Vec<[f32; 3]> {
+    let iris_rgb = [
+        sanitize_01(iris_rgb[0]),
+        sanitize_01(iris_rgb[1]),
+        sanitize_01(iris_rgb[2]),
+    ];
     let mut single = Vec::with_capacity(unit_dirs.len());
     for &d in unit_dirs {
         let ang = d.z.clamp(-1.0, 1.0).acos();
@@ -756,22 +765,22 @@ impl FacialMuscleRig {
             push_delta(
                 ch::FRONTALIS_INNER_L,
                 vi,
-                vec3(0.0, 0.0078 * sc, 0.0012 * sc) * inner_brow_l * above_eye,
+                vec3(0.0, 0.0056 * sc, 0.0010 * sc) * inner_brow_l * above_eye,
             );
             push_delta(
                 ch::FRONTALIS_INNER_R,
                 vi,
-                vec3(0.0, 0.0078 * sc, 0.0012 * sc) * inner_brow_r * above_eye,
+                vec3(0.0, 0.0056 * sc, 0.0010 * sc) * inner_brow_r * above_eye,
             );
             push_delta(
                 ch::FRONTALIS_OUTER_L,
                 vi,
-                vec3(0.0008 * sc, 0.0068 * sc, 0.0008 * sc) * outer_brow_l * above_eye,
+                vec3(0.0006 * sc, 0.0050 * sc, 0.0007 * sc) * outer_brow_l * above_eye,
             );
             push_delta(
                 ch::FRONTALIS_OUTER_R,
                 vi,
-                vec3(-0.0008 * sc, 0.0068 * sc, 0.0008 * sc) * outer_brow_r * above_eye,
+                vec3(-0.0006 * sc, 0.0050 * sc, 0.0007 * sc) * outer_brow_r * above_eye,
             );
 
             // Corrugator: pulls brows inward & downward with frown compression.
@@ -784,12 +793,12 @@ impl FacialMuscleRig {
             push_delta(
                 ch::CORRUGATOR_L,
                 vi,
-                vec3(-0.0056 * sc, -0.0058 * sc, 0.0014 * sc) * corr_l * above_eye,
+                vec3(-0.0040 * sc, -0.0042 * sc, 0.0010 * sc) * corr_l * above_eye,
             );
             push_delta(
                 ch::CORRUGATOR_R,
                 vi,
-                vec3(0.0056 * sc, -0.0058 * sc, 0.0014 * sc) * corr_r * above_eye,
+                vec3(0.0040 * sc, -0.0042 * sc, 0.0010 * sc) * corr_r * above_eye,
             );
 
             // ── 2. Eyes & eyelids (blink, levator, orbicularis oculi) ────────
@@ -812,8 +821,8 @@ impl FacialMuscleRig {
                     // lower lid rises slightly to meet it.
                     let w_up = lid_x * upper_band * lid_depth;
                     let w_lo = lid_x * lower_band * lid_depth;
-                    let blink_d = vec3(0.0, -0.0102 * sc, 0.0024 * sc) * w_up
-                        + vec3(0.0, 0.0032 * sc, 0.0009 * sc) * w_lo;
+                    let blink_d = vec3(0.0, -0.0102 * sc, 0.0036 * sc) * w_up
+                        + vec3(0.0, 0.0032 * sc, 0.0014 * sc) * w_lo;
                     push_delta(ch::BLINK_L + side_idx, vi, blink_d);
 
                     // Levator palpebrae: widens eye by lifting upper eyelid.
@@ -873,11 +882,12 @@ impl FacialMuscleRig {
 
             // ── 4. Mouth, smile, smirk, cheeks & lips ────────────────────────
             let cheek_front = smoothstep(nose.z - 0.068 * sc, nose.z - 0.032 * sc, p.z);
+            let below_nose_base = smoothstep(nose.y - 0.005 * sc, nose.y - 0.016 * sc, p.y);
             for (side_idx, (corner, sign)) in
                 [(lm.mouth_corner_l, 1.0f32), (lm.mouth_corner_r, -1.0f32)].into_iter().enumerate()
             {
-                let cw = gauss(p.x - corner.x, 0.0165 * sc)
-                    * gauss(p.y - corner.y, 0.0145 * sc)
+                let cw = gauss(p.x - corner.x, 0.0135 * sc)
+                    * gauss(p.y - corner.y, 0.0115 * sc)
                     * mouth_front;
                 let ec = if side_idx == 0 {
                     lm.eye_center_l
@@ -893,30 +903,32 @@ impl FacialMuscleRig {
                 push_delta(
                     ch::ZYGOMATICUS_MAJOR_L + side_idx,
                     vi,
-                    vec3(sign * 0.0076 * sc, 0.0086 * sc, 0.0030 * sc) * cw
-                        + vec3(sign * 0.0018 * sc, 0.0032 * sc, 0.0038 * sc) * cheek_w,
+                    vec3(sign * 0.0068 * sc, 0.0066 * sc, 0.0020 * sc) * cw
+                        + vec3(sign * 0.0014 * sc, 0.0028 * sc, 0.0030 * sc) * cheek_w,
                 );
 
-                // Zygomaticus minor: lifts lateral upper lip.
+                // Zygomaticus minor: lifts lateral upper lip (gated below nose base).
                 let zmin_w = gauss(p.x - sign * mouth_hw * 0.68, 0.012 * sc)
                     * gauss(p.y - (mc.y + 0.007 * sc), 0.010 * sc)
                     * upper_lip_side
+                    * below_nose_base
                     * mouth_front;
                 push_delta(
                     ch::ZYGOMATICUS_MINOR_L + side_idx,
                     vi,
-                    vec3(sign * 0.0022 * sc, 0.0052 * sc, 0.0014 * sc) * zmin_w,
+                    vec3(sign * 0.0014 * sc, 0.0026 * sc, 0.0010 * sc) * zmin_w,
                 );
 
-                // Levator labii: lifts central-lateral upper lip.
+                // Levator labii: lifts central-lateral upper lip (gated below nose base).
                 let ll_w = gauss(p.x - sign * mouth_hw * 0.42, 0.012 * sc)
                     * gauss(p.y - (mc.y + 0.008 * sc), 0.010 * sc)
                     * upper_lip_side
+                    * below_nose_base
                     * mouth_front;
                 push_delta(
                     ch::LEVATOR_LABII_L + side_idx,
                     vi,
-                    vec3(0.0, 0.0056 * sc, 0.0018 * sc) * ll_w,
+                    vec3(0.0, 0.0030 * sc, 0.0012 * sc) * ll_w,
                 );
 
                 // Depressor anguli oris: pulls mouth corner downward.
@@ -1143,7 +1155,25 @@ impl FacialMuscleRig {
         } else {
             &human.positions
         };
-        debug_assert_eq!(base_pos.len(), self.vertex_count);
+        if base_pos.len() != self.vertex_count {
+            // Return unmodified neutral pose safely instead of panicking or indexing OOB.
+            let normals = if human.normals.len() == base_pos.len() {
+                human.normals.clone()
+            } else {
+                compute_smooth_normals(base_pos, &human.indices)
+            };
+            let (eye_positions, eye_normals, eye_colors) =
+                self.eyes.pose(0.0, 0.0, 0.0, 0.0, iris_rgb);
+            return PosedFace {
+                positions: base_pos.to_vec(),
+                normals,
+                wrinkle_strain: vec![0.0; base_pos.len()],
+                eye_positions,
+                eye_normals,
+                eye_colors,
+                eye_indices: self.eyes.indices.clone(),
+            };
+        }
 
         let mut positions = base_pos.to_vec();
         let mut normals = human.normals.clone();

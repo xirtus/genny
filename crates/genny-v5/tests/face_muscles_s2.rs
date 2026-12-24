@@ -8,15 +8,9 @@ use std::time::Instant;
 
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, GennyV5Basis, GrownHuman, compute_smooth_normals,
-    measure_chin_y, measure_height, measure_nose_tip,
+    Archetype, BaseCage, BuildOptions, FacialLandmarks, FacialMuscleRig, GennyV5Basis, GrownHuman,
+    MUSCLE_COUNT, MUSCLE_NAMES, compute_smooth_normals, face_ch as ch,
 };
-
-#[allow(dead_code)]
-#[path = "../src/face_muscles.rs"]
-mod face_muscles;
-
-use face_muscles::{FacialLandmarks, FacialMuscleRig, MUSCLE_COUNT, MUSCLE_NAMES, ch};
 
 fn build_human(arch: Archetype) -> GrownHuman {
     let cage = BaseCage::builtin_ref();
@@ -345,4 +339,36 @@ fn apply_latency_benchmark() {
         min_ms < 1.0,
         "release apply() min latency {min_ms:.4} ms exceeded 1.0 ms target"
     );
+}
+
+#[test]
+fn nan_gaze_iris_and_mismatched_mesh_do_not_panic_or_poison() {
+    let human = build_human(Archetype::SlimAthleticFemale);
+    let rig = FacialMuscleRig::build(&human);
+    let mut muscles = [f32::NAN; MUSCLE_COUNT];
+    muscles[ch::LOOK_SIDE_L] = f32::NAN;
+    muscles[ch::LOOK_UP_R] = f32::INFINITY;
+    muscles[ch::ZYGOMATICUS_MAJOR_L] = f32::NEG_INFINITY;
+    let posed = rig.apply_into_mesh(&human, &muscles, [f32::NAN, -2.0, 5.0]);
+    assert!(posed.positions.iter().all(|p| p.is_finite()));
+    assert!(posed.normals.iter().all(|n| n.is_finite()));
+    assert!(posed.eye_positions.iter().all(|p| p.is_finite()));
+    assert!(posed.eye_normals.iter().all(|n| n.is_finite()));
+    assert!(
+        posed
+            .eye_colors
+            .iter()
+            .flatten()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+    );
+
+    // Mismatched smaller mesh must return safely without panicking OOB.
+    let mut tiny = human.clone();
+    tiny.rest_positions.truncate(16);
+    tiny.positions.truncate(16);
+    tiny.normals.truncate(16);
+    tiny.indices.retain(|&i| (i as usize) < 16);
+    let safe = rig.apply(&tiny, &muscles);
+    assert_eq!(safe.positions.len(), 16);
+    assert_eq!(safe.wrinkle_strain.len(), 16);
 }

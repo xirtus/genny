@@ -10,6 +10,8 @@
 //! works for **any** articulated skeleton or isolated secondary rig bus:
 //! - `/rig/biped/anatomy` ([`RigClass::BipedAnatomy`]): pelvic, chest, soft-tissue,
 //!   and anatomical extra bones on a biped.
+//! - `/rig/biped/face` ([`RigClass::BipedFace`]): 65-channel scalar FACS facial
+//!   muscle controller (`FPFACE01`, strictly excluded from `BipedAnatomy`).
 //! - `/rig/biped/aux` ([`RigClass::BipedAux`]): fingers, jaw, eyes, ears, hair,
 //!   cloth, and non-anatomy extra bones on a biped.
 //! - `/rig/quadruped` ([`RigClass::Quadruped`]): horses, dogs, wolves, deer, etc.
@@ -665,7 +667,8 @@ impl RigInstinct {
                 let bytes = self.take(n.checked_mul(4)?)?;
                 let mut v = Vec::with_capacity(n);
                 for chunk in bytes.chunks_exact(4) {
-                    let x = f32::from_le_bytes(chunk.try_into().unwrap());
+                    let arr: [u8; 4] = chunk.try_into().ok()?;
+                    let x = f32::from_le_bytes(arr);
                     if !x.is_finite() {
                         return None;
                     }

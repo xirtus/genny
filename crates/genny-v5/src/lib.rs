@@ -12,7 +12,10 @@
 #![forbid(unsafe_code)]
 
 pub mod cage;
+pub mod face_muscles;
+pub mod fast_subd;
 pub mod fitter;
+pub mod living;
 pub mod presets;
 pub mod skin_synth;
 
@@ -22,6 +25,12 @@ pub use cage::{
     SkinSurfaceMask, compute_smooth_normals, measure_chin_y, measure_crotch_y, measure_height,
     measure_nose_tip, pose_for_motion,
 };
+pub use face_muscles::{
+    DEFAULT_IRIS_RGB, EyePair, FacialLandmarks, FacialMuscleRig, MUSCLE_COUNT, MUSCLE_NAMES,
+    PosedFace, ch as face_ch,
+};
+pub use fast_subd::FastSubdStencil;
 pub use fitter::{BenchmarkMetrics, CageFitResult, FpmMesh, evaluate_benchmark, fit_cage_to_mesh};
+pub use living::{LivingFaceDrive, LivingHuman};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
 pub use skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};

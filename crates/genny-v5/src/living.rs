@@ -8,7 +8,7 @@
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_skin::vitals::DRIP_G_M2;
 use foreplay_skin::{Drive, Physique, REGIONS, SkinRegion, Surroundings, Vitals};
-use genny_v5::{GrownHuman, SkinChartRegion};
+use crate::{GrownHuman, SkinChartRegion};
 
 const REST_VO2: f32 = 3.5;
 const MAX_SUBSTEP_S: f32 = 0.25;
@@ -153,10 +153,12 @@ impl LivingHuman {
         let clean_drive = sanitize_drive(drive);
         self.drive = clean_drive;
 
+        const MAX_SUBSTEPS: u32 = 10_000;
         let vo2_max = self.physique.vo2_max().max(REST_VO2 + 1.0);
         if dt.is_finite() && dt > 0.0 {
-            let steps = (dt / MAX_SUBSTEP_S).ceil().max(1.0) as u32;
-            let h = dt / steps as f32;
+            let dt_clamped = dt.min(MAX_SUBSTEPS as f32 * MAX_SUBSTEP_S);
+            let steps = ((dt_clamped / MAX_SUBSTEP_S).ceil().max(1.0) as u32).min(MAX_SUBSTEPS);
+            let h = dt_clamped / steps as f32;
             for _ in 0..steps {
                 self.vitals.step(h, &clean_drive, &self.surroundings);
                 let bpm = clean_range(self.vitals.breaths_per_min(), 8.0, 62.0);

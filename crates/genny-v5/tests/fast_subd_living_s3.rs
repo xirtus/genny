@@ -8,15 +8,10 @@ use std::time::Instant;
 use bevy_math::Vec3;
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_skin::{Drive, Physique, SkinRegion, Surroundings};
-use genny_v5::{Archetype, BaseCage, BuildOptions, GennyV5Basis, PelvicAnatomyKind};
-
-#[path = "../src/fast_subd.rs"]
-mod fast_subd;
-#[path = "../src/living.rs"]
-mod living;
-
-use fast_subd::FastSubdStencil;
-use living::LivingHuman;
+use genny_v5::{
+    Archetype, BaseCage, BuildOptions, FastSubdStencil, GennyV5Basis, LivingHuman,
+    PelvicAnatomyKind,
+};
 
 fn archetype_rest_positions(cage: &BaseCage, basis: &GennyV5Basis, arch: Archetype) -> (Vec<Vec3>, f32, [f32; 3]) {
     let e = &basis.entries[arch.index()];

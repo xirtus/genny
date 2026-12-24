@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use bevy_math::Vec3;
-use genny_v5::BaseCage;
+use crate::BaseCage;
 
 /// Precomputed sparse CSR stencil for exact level-1 Catmull-Clark subdivision.
 ///
