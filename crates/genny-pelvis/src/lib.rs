@@ -40,6 +40,8 @@
 //!   opt-in [`PelvisMorphableProvider`].
 //! * [`body_inverse`] — Optional `#[cfg(feature = "people")]` two-stage
 //!   whole-body inverse fitter with `40x` crotch stiffness.
+//! * [`live_conformer`] — Live interactive transparent-overlay conformer for
+//!   both curved-host pelvis and 19-slider whole-body fitting.
 //! * [`qa`] — Automated 3D topology, anti-fin/anti-cliff, self-intersection,
 //!   and 6-angle clay-render QA suite.
 //! * [`adapters`] — Pure-math adapters converting [`PelvicTissueDrive`] into
@@ -55,6 +57,7 @@ pub mod body_inverse;
 pub mod bus;
 pub mod cage_provider;
 pub mod inverse_fit;
+pub mod live_conformer;
 pub mod physiology;
 pub mod procedural;
 pub mod qa;
@@ -89,6 +92,12 @@ pub use inverse_fit::{
     FitErrorMetrics, InverseFitConfig, InverseFitResult, LaplacianPreconditioner, OrientedPoint,
     SubdivisionOperator, UniformSpatialHash, build_folded_overhang_cage, build_regular_grid_cage,
     evaluate_fit_metrics, fit_multires_lspia, fit_nicolet, load_oriented_csv, refine_cage_linear,
+};
+#[cfg(feature = "people")]
+pub use live_conformer::{BodySolverMode, WholeBodyLiveConformer};
+pub use live_conformer::{
+    ComparatorFrame, ConformerStats, HostSaddleSurface, OverlayMode, PelvicSliderLocks,
+    PelvisLiveConformer, PelvisSolverMode, SimpleObjMesh, render_comparator_quad,
 };
 pub use physiology::{
     MAX_PELVIS_POOLED_BLOOD_L, PelvisPhysiologyConfig, PelvisPhysiologyPlugin, PelvisStimulus,
