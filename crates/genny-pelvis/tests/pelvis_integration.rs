@@ -961,3 +961,225 @@ fn procedural_provider_is_opt_in_valid_symmetric_and_physiologically_responsive(
     assert!(bus_out.is_valid());
     assert_ne!(bus_out.positions, aroused.positions);
 }
+
+#[test]
+fn control_cage_obj_roundtrip_and_catmull_clark_manifold_qa() {
+    use genny_pelvis::{
+        ControlCage, QaThresholds, SubdCageSurfaceProvider, evaluate_full_qa,
+    };
+
+    let dna = AnatomyDna::default();
+    let asset = generate_anatomy(&dna).expect("generate anatomy");
+    let anchors = PelvicAnchorFrame::from_asset(&asset).expect("pelvic anchors");
+
+    // EmptySurfaceProvider remains default zero-geometry.
+    let empty = EmptySurfaceProvider.build(
+        &anchors,
+        &PelvicParameters::default(),
+        &PelvicTissueDrive::default(),
+    );
+    assert!(empty.is_empty());
+
+    // Roundtrip starter quad cage through Blender-ready Wavefront .obj.
+    let starter = ControlCage::starter_cage();
+    let obj_text = starter.to_obj();
+    let parsed = ControlCage::from_obj(&obj_text).expect("parse exported starter OBJ");
+    assert_eq!(parsed.vertices.len(), starter.vertices.len());
+    assert_eq!(parsed.faces.len(), starter.faces.len());
+
+    let provider = SubdCageSurfaceProvider::new(parsed, 2);
+    assert_eq!(provider.id(), "genny.pelvis.subd_cage");
+
+    let params = PelvicParameters::default();
+    let rest_drive = PelvicTissueDrive::default();
+    let surface = provider.build(&anchors, &params, &rest_drive);
+    assert!(surface.is_valid());
+    assert!(!surface.is_empty());
+
+    let verdict = evaluate_full_qa(&surface, &anchors, 160, &QaThresholds::default());
+    assert!(
+        verdict.passed,
+        "starter Catmull-Clark cage failed QA: {:?}",
+        verdict.failures
+    );
+    assert_eq!(verdict.geometry.non_manifold_edges, 0);
+    assert_eq!(verdict.geometry.inconsistent_winding_edges, 0);
+    assert_eq!(verdict.geometry.degenerate_triangles, 0);
+    assert_eq!(verdict.geometry.self_intersections, 0);
+    assert!(verdict.geometry.symmetry_max_mm < 0.05);
+    assert!(verdict.geometry.rim_max_offset_mm < 0.05);
+    assert_eq!(verdict.multi_angle.views.len(), 6);
+
+    // Parameters + physiology drive deform cage smoothly and stay QA-clean.
+    let aroused = PelvicTissueDrive {
+        perfusion: 0.9,
+        engorgement: 0.85,
+        compliance_scale: 0.65,
+        moisture: 0.75,
+        temp_delta_c: 1.2,
+        color_shift: 0.85,
+        pelvic_floor_tone: 0.25,
+    };
+    let open_params = PelvicParameters {
+        aperture_width: 0.8,
+        aperture_length: 0.6,
+        ..params
+    };
+    let open_surface = provider.build(&anchors, &open_params, &aroused);
+    assert!(open_surface.is_valid());
+    assert_ne!(open_surface.positions, surface.positions);
+    let open_verdict = evaluate_full_qa(&open_surface, &anchors, 160, &QaThresholds::default());
+    assert!(
+        open_verdict.passed,
+        "deformed Catmull-Clark cage failed QA: {:?}",
+        open_verdict.failures
+    );
+    assert!(
+        open_verdict.geometry.symmetry_max_mm < 0.05,
+        "symmetric deformation broke midline symmetry: {:.3} mm",
+        open_verdict.geometry.symmetry_max_mm
+    );
+
+    // Optional /rig/biped/anatomy bus prediction modulates cleanly.
+    let pred = vec![(
+        foreplay_motion::Quat::from_rotation_x(0.25),
+        Some(foreplay_motion::Vec3::new(0.0, -0.02, 0.01)),
+    )];
+    let bus_surface =
+        provider.build_with_anatomy_bus(&anchors, &params, &aroused, Some(&pred));
+    assert!(bus_surface.is_valid());
+    assert_ne!(bus_surface.positions, surface.positions);
+}
+
+#[test]
+fn multi_angle_qa_rejects_razor_fin_height_field() {
+    use genny_pelvis::{QaThresholds, evaluate_full_qa};
+
+    let asset = generate_anatomy(&AnatomyDna::default()).expect("generate anatomy");
+    let anchors = PelvicAnchorFrame::from_asset(&asset).expect("pelvic anchors");
+    let origin = anchors.pelvic_floor_center();
+    let basis = anchors.pelvic_basis();
+    let x_axis = basis.x_axis.truncate().normalize();
+    let out_axis = -basis.y_axis.truncate().normalize();
+    let z_axis = basis.z_axis.truncate().normalize();
+
+    // Synthetic 12.5:1 razor-fin height-field mirroring the Lane-3 W1=0.6 / D1=4.5 defect.
+    let nx = 21usize;
+    let nz = 21usize;
+    let mut positions = Vec::with_capacity(nx * nz);
+    let mut uvs = Vec::with_capacity(nx * nz);
+    for j in 0..nz {
+        let v = j as f32 / (nz - 1) as f32;
+        let z = (-0.5 + v) * 0.04;
+        for i in 0..nx {
+            let u = i as f32 / (nx - 1) as f32;
+            let x = (-0.5 + u) * 0.02;
+            let dx = x / 0.00036;
+            let fin = -0.0045 * (-0.5 * dx * dx).exp();
+            positions.push(origin + x_axis * x + out_axis * fin + z_axis * z);
+            uvs.push(Vec2::new(u, v));
+        }
+    }
+    let mut indices = Vec::new();
+    for j in 0..(nz - 1) {
+        for i in 0..(nx - 1) {
+            let a = (j * nx + i) as u32;
+            let b = a + 1;
+            let c = a + nx as u32;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+    let mut normals = vec![Vec3::ZERO; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let fn_ = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]);
+        normals[i0] += fn_;
+        normals[i1] += fn_;
+        normals[i2] += fn_;
+    }
+    for n in &mut normals {
+        *n = n.try_normalize().unwrap_or(out_axis);
+    }
+
+    let surface = PelvicSurfaceOutput {
+        positions,
+        normals,
+        indices,
+        uvs,
+        color_shifts: vec![0.0; nx * nz],
+        metadata: PelvicSurfaceMetadata {
+            provider_id: "test.razor_fin",
+            region_tag: "test.razor_fin",
+            anchor_origin: origin,
+            is_empty: false,
+            vertex_count: nx * nz,
+            triangle_count: (nx - 1) * (nz - 1) * 2,
+        },
+    };
+    let verdict = evaluate_full_qa(&surface, &anchors, 128, &QaThresholds::default());
+    assert!(!verdict.passed, "QA must reject 12.5:1 razor-fin geometry");
+    assert!(
+        verdict.geometry.dihedral_max_deg > 75.0,
+        "expected sharp dihedral wall on razor fin, got {:.1} deg",
+        verdict.geometry.dihedral_max_deg
+    );
+}
+
+#[test]
+fn skin_frame_so3_is_exact_at_rest_and_continuous_across_shared_edges() {
+    use genny_pelvis::PelvicSkinBinder;
+
+    // Small 3x2 grid: left strip sacrum-pure, right column femur-hinged -45 deg around X.
+    let rest = vec![
+        Vec3::new(-0.02, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.02, 0.0, 0.0),
+        Vec3::new(-0.02, 0.0, 0.02),
+        Vec3::new(0.0, 0.0, 0.02),
+        Vec3::new(0.02, 0.0, 0.02),
+    ];
+    let tris = vec![
+        [0, 1, 4],
+        [0, 4, 3],
+        [1, 2, 5],
+        [1, 5, 4],
+    ];
+    let sacrum_pure = vec![true, true, false, true, true, false];
+    let binder = PelvicSkinBinder::build(&rest, &tris, &sacrum_pure);
+
+    // Rest identity check.
+    let rest_rots = binder.vertex_rotations(&rest);
+    let offset = Vec3::new(0.0, -0.0098, 0.0);
+    let p_rest = binder.place_vertex([0, 1, 4], [0.2, 0.5, 0.3], offset, &rest, &rest_rots);
+    let expected_rest = rest[0] * 0.2 + rest[1] * 0.5 + rest[4] * 0.3 + offset;
+    assert!((p_rest - expected_rest).length() < 1e-6);
+
+    // Pose right column -45 deg around X (femur flexion), keep sacrum-pure vertices stationary.
+    let angle = -45.0f32.to_radians();
+    let (s, c) = angle.sin_cos();
+    let mut posed = rest.clone();
+    for i in [2usize, 5usize] {
+        let p = rest[i];
+        posed[i] = Vec3::new(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
+    }
+    let posed_rots = binder.vertex_rotations(&posed);
+
+    // Zero femur leak on sacrum-pure vertex 1 (adjacent to moving vertices 2 and 5).
+    let r1 = binder.rotation_of(1, &posed_rots).expect("vertex 1 rotation");
+    for r in 0..3 {
+        for col in 0..3 {
+            let want = if r == col { 1.0 } else { 0.0 };
+            assert!(
+                (r1[r][col] - want).abs() < 1e-12,
+                "femur motion leaked onto sacrum-pure vertex 1: r[{r}][{col}]={}",
+                r1[r][col]
+            );
+        }
+    }
+
+    // Shared interior edge (1, 4) produces bit-identical positions from both adjacent triangles.
+    let p_left = binder.place_vertex([0, 1, 4], [0.0, 0.4, 0.6], offset, &posed, &posed_rots);
+    let p_right = binder.place_vertex([1, 5, 4], [0.4, 0.0, 0.6], offset, &posed, &posed_rots);
+    assert!((p_left - p_right).length() < 1e-6);
+}
