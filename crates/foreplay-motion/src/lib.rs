@@ -73,6 +73,7 @@ pub mod comfort;
 pub mod control;
 pub mod database;
 pub mod duo;
+pub mod face_dynamics;
 pub mod face_instinct;
 pub mod grow;
 pub mod ik;
@@ -91,6 +92,7 @@ pub mod skeleton;
 pub mod swim;
 
 pub use bevy_math::{Quat, Vec3};
+pub use face_dynamics::{FaceMicroLife, MicroExpressionKind, SpeechVisemeDriver};
 pub use face_instinct::{
     FACE_CHANNEL_NAMES, FACE_CONTEXT_DIM, FACE_HIDDEN_DIM, FACE_INSTINCT_MAGIC,
     FACE_INSTINCT_VERSION, FACE_MUSCLE_CHANNELS, FaceContext, FaceInstinct, FaceMuscleState,
