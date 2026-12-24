@@ -1,3 +1,5 @@
 target/
 *.grig
 *.npz
+__pycache__/
+*.pyc
