@@ -183,6 +183,45 @@ pub struct GrownHuman {
     pub parents: [Option<u8>; BONE_COUNT],
 }
 
+/// User-tunable procedural pelvic anatomy proportion sliders.
+///
+/// Defaults (`1.0`) represent balanced, Catmull-Clark-compensated adult
+/// proportions independent of character archetype or skin tone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PelvicAnatomyParams {
+    pub length_scale: f32,
+    pub girth_scale: f32,
+    pub scrotum_scale: f32,
+    pub hang_drop: f32,
+}
+
+impl Default for PelvicAnatomyParams {
+    fn default() -> Self {
+        Self {
+            length_scale: 1.0,
+            girth_scale: 1.0,
+            scrotum_scale: 1.0,
+            hang_drop: 1.0,
+        }
+    }
+}
+
+impl PelvicAnatomyParams {
+    /// Replaces non-finite values with `1.0` and clamps scales to safe ranges.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32, lo: f32, hi: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { 1.0 }
+        };
+        Self {
+            length_scale: clean(self.length_scale, 0.55, 1.65),
+            girth_scale: clean(self.girth_scale, 0.60, 1.60),
+            scrotum_scale: clean(self.scrotum_scale, 0.55, 1.60),
+            hang_drop: clean(self.hang_drop, 0.60, 1.40),
+        }
+    }
+}
+
 /// Options controlling subdivision & native whole-mesh pelvic refinement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BuildOptions {
@@ -190,6 +229,8 @@ pub struct BuildOptions {
     pub subd_levels: u8,
     /// Additional watertight Red-Green local refinement passes inside the pelvis (`0..=2`).
     pub pelvis_refine_levels: u8,
+    /// Procedural anatomy proportion parameters (used only when anatomy is enabled).
+    pub anatomy_params: PelvicAnatomyParams,
 }
 
 impl Default for BuildOptions {
@@ -197,6 +238,7 @@ impl Default for BuildOptions {
         Self {
             subd_levels: 1,
             pelvis_refine_levels: 1,
+            anatomy_params: PelvicAnatomyParams::default(),
         }
     }
 }
@@ -501,7 +543,7 @@ impl BaseCage {
 
         // Topologically extrude full male shaft + glans + bilateral scrotum
         // directly from the native pelvic floor quads BEFORE Catmull-Clark!
-        if pelvic_kind == PelvicAnatomyKind::Male {
+        let glans_info = if pelvic_kind == PelvicAnatomyKind::Male {
             extrude_male_genitalia(
                 &mut base_pos,
                 &mut base_polys,
@@ -511,8 +553,11 @@ impl BaseCage {
                 pel_z_base,
                 sc_base,
                 drive,
-            );
-        }
+                opts.anatomy_params,
+            )
+        } else {
+            None
+        };
 
         let (mut pos, polys, mut bones, mut weights) = subdivide_catmull_clark(
             &base_pos,
@@ -557,6 +602,7 @@ impl BaseCage {
             pelvic_kind,
             drive,
             skin_rgb,
+            glans_info,
         );
 
         let normals = compute_smooth_normals(&pos, &indices);
@@ -1041,9 +1087,8 @@ fn extrude_quad_island(
         let mut cur_ring = Vec::with_capacity(k);
         for &phi in &phis {
             let (sp, cp) = phi.sin_cos();
-            let cp2 = cp * cp;
-            let indent = raphe * cp2 * cp2;
-            let p = c + u * (rx * cp) + v * (ry * sp - indent);
+            let sp2 = sp * sp;
+            let p = c + u * (rx * cp) + v * (ry * sp - raphe * sp * sp2);
             let id = verts.len() as u32;
             verts.push(p);
             bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
@@ -1071,6 +1116,10 @@ fn extrude_quad_island(
 
 /// Topologically extrudes realistic resting/aroused male shaft + coronal ridge
 /// + glans + hanging bilateral scrotum straight from the CC0 pelvic quads!
+///
+/// Uses canonical vertex-disjoint CC0 polygon pairs (`[3439, 8656]` for the
+/// shaft root and `[3502, 8719]` for the scrotum root) whenever `polys.len() == 10_590`
+/// so every male archetype and blend deterministically receives both structures.
 #[allow(clippy::too_many_arguments)]
 fn extrude_male_genitalia(
     verts: &mut Vec<Vec3>,
@@ -1081,33 +1130,51 @@ fn extrude_male_genitalia(
     pelvis_z: f32,
     sc: f32,
     drive: &PelvicTissueDrive,
-) {
+    params: PelvicAnatomyParams,
+) -> Option<(Vec3, f32)> {
+    const CANONICAL_POLY_COUNT: usize = 10_590;
+    const CANONICAL_SHAFT_FACES: [usize; 2] = [3439, 8656];
+    const CANONICAL_SCROTUM_FACES: [usize; 2] = [3502, 8719];
+
     let poly_center = |f: &[u32], vs: &[Vec3]| -> Vec3 {
         f.iter().map(|&vi| vs[vi as usize]).sum::<Vec3>() / f.len().max(1) as f32
     };
     let eng = drive.sanitized().engorgement;
+    let ap = params.sanitized();
 
-    // 1. Find the 2 symmetric anterior pubic-arch quads for the shaft root.
-    let mut shaft_cands: Vec<(usize, f32)> = polys
-        .iter()
-        .enumerate()
-        .filter_map(|(fi, f)| {
-            let c = poly_center(f, verts);
-            if c.x.abs() < 0.028 * sc
-                && c.y > crotch_y + 0.015 * sc
-                && c.y < crotch_y + 0.072 * sc
-                && c.z > pelvis_z + 0.042 * sc
-            {
-                let target = vec3(0.0, crotch_y + 0.042 * sc, pelvis_z + 0.085 * sc);
-                Some((fi, c.distance_squared(target)))
-            } else {
-                None
-            }
-        })
-        .collect();
-    shaft_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let shaft_faces: HashSet<usize> = shaft_cands.iter().take(2).map(|&(fi, _)| fi).collect();
+    // Capture canonical vertex-disjoint scrotum polygon signatures BEFORE shaft extrusion mutates `polys`.
+    let (shaft_faces, scro_vert_sigs): (HashSet<usize>, Option<[Vec<u32>; 2]>) =
+        if polys.len() == CANONICAL_POLY_COUNT {
+            (
+                HashSet::from(CANONICAL_SHAFT_FACES),
+                Some([
+                    polys[CANONICAL_SCROTUM_FACES[0]].clone(),
+                    polys[CANONICAL_SCROTUM_FACES[1]].clone(),
+                ]),
+            )
+        } else {
+            let mut shaft_cands: Vec<(usize, f32)> = polys
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, f)| {
+                    let c = poly_center(f, verts);
+                    if c.x.abs() < 0.028 * sc
+                        && c.y > crotch_y + 0.015 * sc
+                        && c.y < crotch_y + 0.072 * sc
+                        && c.z > pelvis_z + 0.042 * sc
+                    {
+                        let target = vec3(0.0, crotch_y + 0.042 * sc, pelvis_z + 0.085 * sc);
+                        Some((fi, c.distance_squared(target)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            shaft_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+            (shaft_cands.iter().take(2).map(|&(fi, _)| fi).collect(), None)
+        };
 
+    let mut glans_info = None;
     if shaft_faces.len() == 2 {
         // Compute exact root center right on the selected quads' surface.
         let root_pts: Vec<Vec3> = shaft_faces
@@ -1115,14 +1182,15 @@ fn extrude_male_genitalia(
             .flat_map(|&fi| polys[fi].iter().map(|&vi| verts[vi as usize]))
             .collect();
         let root_c = root_pts.iter().copied().sum::<Vec3>() / root_pts.len() as f32;
-        let len = (0.105 + 0.050 * eng) * sc;
-        let r_base = (0.0165 + 0.0040 * eng) * sc;
+        let len = (0.126 + 0.060 * eng) * ap.length_scale * sc;
+        let r_base = (0.0225 + 0.0055 * eng) * ap.girth_scale * sc;
+        let hang = ap.hang_drop;
 
-        // Smooth natural downward-forward hang curve (resting) -> lifted (aroused).
+        // Smooth natural downward-draping hang curve (resting) -> lifted (aroused).
         let p0 = root_c;
-        let p1 = root_c + vec3(0.0, (-0.30 + 0.65 * eng) * len, (0.55 - 0.10 * eng) * len);
-        let p2 = root_c + vec3(0.0, (-0.82 + 1.15 * eng) * len, (0.72 + 0.25 * eng) * len);
-        let p3 = root_c + vec3(0.0, (-1.05 + 1.45 * eng) * len, (0.78 + 0.35 * eng) * len);
+        let p1 = root_c + vec3(0.0, (-0.16 + 0.44 * eng) * len, (0.36 + 0.14 * eng) * len);
+        let p2 = root_c + vec3(0.0, (-0.64 * hang + 1.04 * eng) * len, (0.38 + 0.50 * eng) * len);
+        let p3 = root_c + vec3(0.0, (-1.04 * hang + 1.48 * eng) * len, (0.28 + 0.78 * eng) * len);
         let bezier = |t: f32| -> (Vec3, Vec3) {
             let u = 1.0 - t;
             let pos = p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
@@ -1134,15 +1202,15 @@ fn extrude_male_genitalia(
 
         // 9 anatomical rings: root flare -> shaft -> coronal sulcus -> coronal ridge -> glans -> tip.
         let profile: [(f32, f32, f32); 9] = [
-            (0.06, 1.24, 1.18),
-            (0.22, 1.02, 1.00),
-            (0.40, 0.99, 0.98),
-            (0.56, 0.96, 0.95),
-            (0.68, 0.92, 0.92),
-            (0.74, 0.85, 0.86), // coronal sulcus
-            (0.81, 1.16, 1.14), // coronal ridge
-            (0.91, 0.94, 0.92), // mid-glans
-            (0.98, 0.50, 0.48), // glans taper
+            (0.05, 1.24, 1.18),
+            (0.20, 1.04, 1.02),
+            (0.38, 1.01, 1.00),
+            (0.54, 0.99, 0.98),
+            (0.66, 0.96, 0.96),
+            (0.73, 0.88, 0.89), // coronal sulcus
+            (0.80, 1.18, 1.15), // coronal ridge
+            (0.90, 0.96, 0.94), // mid-glans
+            (0.97, 0.54, 0.52), // glans taper
         ];
         let mut rings = Vec::with_capacity(profile.len());
         for &(t, rx_m, ry_m) in &profile {
@@ -1153,31 +1221,40 @@ fn extrude_male_genitalia(
         }
         let (tip_p, tip_t) = bezier(1.0);
         let cap_center = tip_p + tip_t * (0.004 * sc);
+        glans_info = Some((bezier(0.88).0, r_base * 1.45));
 
         extrude_quad_island(verts, polys, bones, weights, &shaft_faces, &rings, cap_center);
     }
 
-    // 2. Find the 2 symmetric inferior scrotal quads immediately beneath the shaft root.
-    let mut scro_cands: Vec<(usize, f32)> = polys
-        .iter()
-        .enumerate()
-        .filter_map(|(fi, f)| {
-            let c = poly_center(f, verts);
-            if c.x.abs() < 0.036 * sc
-                && c.y > crotch_y - 0.025 * sc
-                && c.y < crotch_y + 0.034 * sc
-                && c.z > pelvis_z - 0.022 * sc
-                && c.z < pelvis_z + 0.056 * sc
-            {
-                let target = vec3(0.0, crotch_y + 0.002 * sc, pelvis_z + 0.018 * sc);
-                Some((fi, c.distance_squared(target)))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scro_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let scro_faces: HashSet<usize> = scro_cands.iter().take(2).map(|&(fi, _)| fi).collect();
+    // 2. Locate the 2 symmetric inferior scrotal quads deterministically by saved canonical signature.
+    let scro_faces: HashSet<usize> = if let Some(sigs) = scro_vert_sigs {
+        polys
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| (f == &sigs[0] || f == &sigs[1]).then_some(fi))
+            .collect()
+    } else {
+        let mut scro_cands: Vec<(usize, f32)> = polys
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| {
+                let c = poly_center(f, verts);
+                if c.x.abs() < 0.036 * sc
+                    && c.y > crotch_y - 0.025 * sc
+                    && c.y < crotch_y + 0.034 * sc
+                    && c.z > pelvis_z - 0.022 * sc
+                    && c.z < pelvis_z + 0.056 * sc
+                {
+                    let target = vec3(0.0, crotch_y + 0.002 * sc, pelvis_z + 0.018 * sc);
+                    Some((fi, c.distance_squared(target)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        scro_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        scro_cands.iter().take(2).map(|&(fi, _)| fi).collect()
+    };
 
     if scro_faces.len() == 2 {
         let scro_pts: Vec<Vec3> = scro_faces
@@ -1185,23 +1262,28 @@ fn extrude_male_genitalia(
             .flat_map(|&fi| polys[fi].iter().map(|&vi| verts[vi as usize]))
             .collect();
         let scro_c = scro_pts.iter().copied().sum::<Vec3>() / scro_pts.len() as f32;
-        let drop = (0.056 - 0.010 * eng) * sc;
+        let ss = ap.scrotum_scale;
+        let drop = (0.072 - 0.014 * eng) * ss * sc;
+        let z_fwd = 0.022 * sc;
         let u_ax = Vec3::X;
         let v_ax = Vec3::Z;
         let rings = [
-            (scro_c + vec3(0.0, -0.18 * drop, 0.004 * sc), u_ax, v_ax, 0.023 * sc, 0.020 * sc, 0.002 * sc),
-            (scro_c + vec3(0.0, -0.48 * drop, 0.008 * sc), u_ax, v_ax, 0.028 * sc, 0.024 * sc, 0.0045 * sc),
-            (scro_c + vec3(0.0, -0.78 * drop, 0.007 * sc), u_ax, v_ax, 0.025 * sc, 0.021 * sc, 0.005 * sc),
-            (scro_c + vec3(0.0, -0.96 * drop, 0.004 * sc), u_ax, v_ax, 0.015 * sc, 0.012 * sc, 0.003 * sc),
+            (scro_c + vec3(0.0, -0.16 * drop, 0.45 * z_fwd), u_ax, v_ax, 0.030 * ss * sc, 0.026 * ss * sc, 0.002 * ss * sc),
+            (scro_c + vec3(0.0, -0.44 * drop, 0.90 * z_fwd), u_ax, v_ax, 0.038 * ss * sc, 0.031 * ss * sc, 0.004 * ss * sc),
+            (scro_c + vec3(0.0, -0.76 * drop, 1.00 * z_fwd), u_ax, v_ax, 0.036 * ss * sc, 0.029 * ss * sc, 0.005 * ss * sc),
+            (scro_c + vec3(0.0, -0.95 * drop, 0.80 * z_fwd), u_ax, v_ax, 0.022 * ss * sc, 0.018 * ss * sc, 0.003 * ss * sc),
         ];
-        let cap_center = scro_c + vec3(0.0, -drop * 1.04, 0.003 * sc);
+        let cap_center = scro_c + vec3(0.0, -1.03 * drop, 0.72 * z_fwd);
         extrude_quad_island(verts, polys, bones, weights, &scro_faces, &rings, cap_center);
     }
+
+    glans_info
 }
 
 /// Sculpts high-detail native **Female** vulvar anatomy (mons, majora, minora,
 /// hood/glans, deep vestibule/introitus, perineum, anus) OR subtle **Male**
 /// glans/anus finish directly onto the unified mesh (ZERO patching!).
+#[allow(clippy::too_many_arguments)]
 fn sculpt_native_pelvis(
     pos: &mut [Vec3],
     normals: &[Vec3],
@@ -1211,6 +1293,7 @@ fn sculpt_native_pelvis(
     kind: PelvicAnatomyKind,
     drive: &PelvicTissueDrive,
     base_col: [f32; 3],
+    glans_info: Option<(Vec3, f32)>,
 ) {
     if kind == PelvicAnatomyKind::Neutral {
         return;
@@ -1272,10 +1355,12 @@ fn sculpt_native_pelvis(
                 let anus_env = 1.0 - smoothstep(0.015, 0.030, ax);
                 let anus = -0.009 * g2(ax, 0.0065) * g2(lz + 0.044, 0.0070) * anus_env;
                 shift_out = anus;
-                let tip_y = pf.y - (0.055 - 0.08 * eng) * sc;
-                let is_glans = rel.z > 0.055 * sc && p.y < tip_y + 0.022 * sc && ax < 0.026;
-                mucosa = if is_glans { 0.42 } else { 0.0 }
-                    + g2(ax, 0.007) * g2(lz + 0.044, 0.008) * 0.45 * anus_env;
+                let glans_tint = if let Some((gc, gr)) = glans_info {
+                    0.42 * g2(p.distance(gc), gr)
+                } else {
+                    0.0
+                };
+                mucosa = glans_tint + g2(ax, 0.007) * g2(lz + 0.044, 0.008) * 0.45 * anus_env;
             }
         }
 

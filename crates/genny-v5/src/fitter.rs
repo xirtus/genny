@@ -250,6 +250,10 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
     }
     align_pose.root_offset.z = z_shift;
 
+    // Snapshot unshifted posed cage BEFORE head alignment so `rest_deltas` preserves
+    // `head_dy` / `head_dz` / `y_scale` in canonical rest space (instead of subtracting them out).
+    let pre_head_init = x.clone();
+
     // 2-landmark face alignment (nose tip + chin): locks eyes, nose, lips & chin cleanly!
     let find_nose = |pts: &[Vec3]| -> Option<Vec3> {
         pts.iter()
@@ -264,8 +268,8 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
             .fold(None, |acc: Option<f32>, y| Some(acc.map_or(y, |c| c.min(y))))
     };
     if let (Some(nt), Some(ns)) = (find_nose(&target.positions), find_nose(&x)) {
-        let head_dy = (nt.y - ns.y).clamp(-0.035, 0.035);
-        let head_dz = (nt.z - ns.z).clamp(-0.035, 0.035);
+        let head_dy = (nt.y - ns.y).clamp(-0.045, 0.045);
+        let head_dz = (nt.z - ns.z).clamp(-0.12, 0.12);
         let y_scale = if let (Some(ct), Some(cs)) = (find_chin_y(&target.positions, nt), find_chin_y(&x, ns)) {
             ((nt.y - ct) / (ns.y - cs).max(0.03)).clamp(0.84, 1.18)
         } else {
@@ -280,6 +284,12 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
         }
     }
     let aligned_init = x.clone();
+    let aligned_nose = find_nose(&aligned_init).unwrap_or(vec3(0.0, 0.915 * h_tgt, 0.11));
+    let aligned_chin_y = find_chin_y(&aligned_init, aligned_nose).unwrap_or(aligned_nose.y - 0.068 * h_tgt);
+    let smoothstep = |e0: f32, e1: f32, v: f32| -> f32 {
+        let t = ((v - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
 
     // Detect target crotch nadir & build cutout-shield skip mask!
     let crotch_tgt = target
@@ -311,14 +321,29 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
                 40.0
             } else if p.x.abs() > hand_cut || p.y < 0.052 * h_tgt {
                 6.0
-            } else if p.y > neck_y && p.z > tgt_hz && init_nrms[i].z < 0.45 && p.x.abs() < 0.055 {
-                // Keep inner eyelid/lip/nostril folds crisp & never self-folded.
-                14.0
-            } else if p.y > neck_y && p.y < neck_y + 0.095 * h_tgt && p.z > tgt_hz && p.x.abs() < 0.042 {
-                // Smooth outer mouth/nose/eye region so CC0 sculpted lips never pinch.
-                7.5
             } else if p.y > neck_y {
-                2.8
+                let mut s = 2.8f64;
+                if p.z > tgt_hz {
+                    // Smooth face stiffness ramp avoids any abrupt cheek/mouth-corner boundary step.
+                    let wx = 1.0 - smoothstep(0.032, 0.065, p.x.abs());
+                    let wy_lo = smoothstep(aligned_chin_y - 0.018, aligned_chin_y + 0.002, p.y);
+                    let wy_hi = 1.0 - smoothstep(aligned_nose.y + 0.025, aligned_nose.y + 0.048, p.y);
+                    let face_w = wx * wy_lo * wy_hi;
+                    s += f64::from(face_w) * (9.0 - 2.8);
+
+                    // Extra smooth protection across the mouth slit & lip corners.
+                    let mx = 1.0 - smoothstep(0.028, 0.048, p.x.abs());
+                    let my_lo = smoothstep(aligned_chin_y + 0.010, aligned_chin_y + 0.020, p.y);
+                    let my_hi = 1.0 - smoothstep(aligned_nose.y - 0.020, aligned_nose.y - 0.008, p.y);
+                    let mz = smoothstep(aligned_nose.z - 0.056, aligned_nose.z - 0.036, p.z);
+                    s += f64::from(mx * my_lo * my_hi * mz) * 10.0;
+
+                    if init_nrms[i].z < 0.45 && p.x.abs() < 0.055 {
+                        // Keep inner eyelid/lip/nostril folds crisp & never self-folded.
+                        s = s.max(14.0);
+                    }
+                }
+                s
             } else {
                 1.0
             }
@@ -366,7 +391,14 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
                 continue;
             }
             let is_face = tp.y > neck_y && tp.z > tgt_hz - 0.02 && tp.x.abs() < 0.055;
-            if is_face && tn.z < 0.45 {
+            if is_face && tn.z < 0.55 {
+                continue;
+            }
+            if tp.y > aligned_chin_y + 0.014
+                && tp.y < aligned_nose.y - 0.012
+                && tp.x.abs() < 0.050
+                && tp.z > aligned_nose.z - 0.055
+            {
                 continue;
             }
             let mc = if is_face { min_cos.max(0.55) } else { min_cos };
@@ -446,7 +478,7 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
     let xf = cage.bone_xforms(&scaled_heads, &align_pose);
     let mut rest_deltas = Vec::with_capacity(nv);
     for i in 0..nv {
-        let posed_d = x[i] - aligned_init[i];
+        let posed_d = x[i] - pre_head_init[i];
         let ids = cage.bones[i];
         let ws = cage.weights[i];
         let mut r_blend = bevy_math::Mat3::ZERO;
