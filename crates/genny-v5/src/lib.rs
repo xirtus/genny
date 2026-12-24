@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! **Genny v5**: 100% cleanroom all-quad watertight human generator.
+//!
+//! Starts from Blender Studio's **CC0 Public Domain** `GEO-body_female_realistic`
+//! topology (`10,582` vertices, `0` boundary edges, `0` non-manifold edges),
+//! applies compact multi-archetype morph deltas (`FPB5`), subdivides via
+//! Catmull-Clark + watertight Red-Green local pelvic refinement, and sculpts
+//! native whole-mesh `Neutral` / `Female` / `Male` pelvic anatomy directly on
+//! the body mesh (ZERO patching, ZERO cutouts, ZERO seams).
+
+#![forbid(unsafe_code)]
+
+pub mod cage;
+pub mod fitter;
+pub mod presets;
+
+pub use cage::{
+    BONE_COUNT, BaseCage, BoneDef, BuildOptions, GrownHuman, HumanBone, HumanPose, HumanSkeleton,
+    MeshTopologyStats, MotionKind, PelvicAnatomyKind, compute_smooth_normals, pose_for_motion,
+};
+pub use fitter::{BenchmarkMetrics, CageFitResult, FpmMesh, evaluate_benchmark, fit_cage_to_mesh};
+pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};

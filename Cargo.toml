@@ -9,6 +9,7 @@ members = [
     "crates/foreplay-skin",
     "crates/genny-pelvis",
     "crates/genny-tissue",
+    "crates/genny-v5",
 ]
 
 [workspace.package]

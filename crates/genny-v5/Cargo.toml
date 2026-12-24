@@ -1,0 +1,19 @@
+[package]
+name = "genny-v5"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+description = "100% procedural, zero-patching, single-watertight-mesh human generator using fauna-style SDF Surface Nets + bone-local C2 Wendland RBF fitting."
+repository = "https://github.com/xirtus/genny"
+publish = false
+
+[dependencies]
+bevy_math.workspace = true
+foreplay-physiology = { path = "../foreplay-physiology", default-features = false }
+
+[dev-dependencies]
+image.workspace = true
+
+[lints]
+workspace = true
