@@ -1684,10 +1684,29 @@ fn classify_skin_masks(
     let d = drive.sanitized();
     let g2 = |u: f32, s: f32| (-(u * u) / (2.0 * s * s).max(1e-6)).exp();
 
-    // Auto-detect nose tip, chin, and bilateral breast/pec apices directly from mesh geometry.
+    // Auto-detect nose tip, chin, mouth seam, and bilateral breast/pec apices directly from mesh geometry.
     let nose = measure_nose_tip(pos, h, sc).unwrap_or(vec3(0.0, 0.915 * h, 0.11 * sc));
     let chin_y = measure_chin_y(pos, nose, h, sc).unwrap_or(nose.y - 0.072 * sc);
-    let mouth_y = chin_y + 0.44 * (nose.y - chin_y);
+    let mut mouth_seam_ys: Vec<f32> = pos
+        .iter()
+        .zip(normals.iter())
+        .filter(|(p, n)| {
+            p.is_finite()
+                && n.is_finite()
+                && p.x.abs() <= 0.036 * sc
+                && p.y >= chin_y + 0.020 * sc
+                && p.y <= nose.y - 0.011 * sc
+                && p.z >= nose.z - 0.042 * sc
+                && n.z < -0.35
+        })
+        .map(|(p, _)| p.y)
+        .collect();
+    let mouth_y = if mouth_seam_ys.is_empty() {
+        chin_y + 0.58 * (nose.y - chin_y)
+    } else {
+        mouth_seam_ys.sort_unstable_by(f32::total_cmp);
+        mouth_seam_ys[mouth_seam_ys.len() / 2]
+    };
 
     let find_apex = |sign: f32| -> Option<Vec3> {
         let lo_y = 0.68 * h;
@@ -1773,7 +1792,7 @@ fn classify_skin_masks(
             melanin = 0.10;
             flush = 0.18 + 0.10 * g2(ax - 0.035 * sc, 0.024 * sc) * g2(p.y - nose.y, 0.028 * sc);
             roughness = 0.44 - 0.06 * g2(ax, 0.018 * sc);
-            let lip_w = g2(ax, 0.019 * sc) * g2(p.y - mouth_y, 0.0085 * sc);
+            let lip_w = g2(ax, 0.019 * sc) * g2(p.y - mouth_y, 0.0068 * sc);
             if lip_w > 0.45 && p.z > nose.z - 0.036 * sc && n.z > 0.25 {
                 chart = SkinChartRegion::Lips;
                 melanin = 0.04;

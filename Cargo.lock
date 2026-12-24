@@ -490,6 +490,7 @@ name = "genny-v5"
 version = "0.1.0"
 dependencies = [
  "bevy_math",
+ "foreplay-motion",
  "foreplay-physiology",
  "foreplay-skin",
  "image",

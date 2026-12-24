@@ -73,6 +73,7 @@ pub mod comfort;
 pub mod control;
 pub mod database;
 pub mod duo;
+pub mod face_instinct;
 pub mod grow;
 pub mod ik;
 pub mod inertia;
@@ -90,10 +91,14 @@ pub mod skeleton;
 pub mod swim;
 
 pub use bevy_math::{Quat, Vec3};
+pub use face_instinct::{
+    FACE_CHANNEL_NAMES, FACE_CONTEXT_DIM, FACE_HIDDEN_DIM, FACE_INSTINCT_MAGIC,
+    FACE_INSTINCT_VERSION, FACE_MUSCLE_CHANNELS, FaceContext, FaceInstinct, FaceMuscleState,
+};
 pub use pack::{InstinctPack, PackBusInfo, PackError, PackLicense, PackMetadata};
 pub use rig_instinct::{
     InstinctBus, RIG_INSTINCT_MAGIC, RigChannel, RigClass, RigError, RigInstinct, RigSchema,
-    is_biped_anatomy_bone,
+    is_biped_anatomy_bone, is_biped_face_bone,
 };
 
 #[cfg(test)]

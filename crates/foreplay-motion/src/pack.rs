@@ -10,6 +10,7 @@
 //! - `core` (`FPINST01`): `/rig/biped/core`
 //! - `buses` (`FPINST02`, zero or more): `/rig/biped/anatomy`, `/rig/biped/aux`,
 //!   `/rig/quadruped`, `/rig/arachnid`, `/rig/avian`, `/rig/custom/<slug>`
+//! - `face` (`FPFACE01`, optional): `/rig/biped/face` (65-channel FACS muscle controller)
 //!
 //! `FPACK02` layout:
 //! - Magic: `FPACK02` (7 bytes)
@@ -18,14 +19,15 @@
 //! - Metadata JSON bytes (UTF-8, [`PackMetadata`])
 //! - Section count: `u32` LE
 //! - For each section:
-//!   - Section kind: `u8` (`1 = core`, `2 = legacy aux`, `3 = legacy universal`, `4 = isolated bus`)
+//!   - Section kind: `u8` (`1 = core`, `2 = legacy aux`, `3 = legacy universal`, `4 = isolated bus`, `5 = face`)
 //!   - Section byte length: `u32` LE
-//!   - Payload bytes (`FPINST01` for `core`, `FPINST02` for `aux`/`universal`/`bus`)
+//!   - Payload bytes (`FPINST01` for `core`, `FPINST02` for `aux`/`universal`/`bus`, `FPFACE01` for `face`)
 //! - Integrity checksum: `u64` LE FNV-1a 64-bit over all preceding bytes
 //!
 //! A `.fipack` stores only metadata and learned network weights — never raw
 //! animation clips or third-party keyframes.
 
+use crate::face_instinct::{FACE_INSTINCT_MAGIC, FaceInstinct};
 use crate::instinct::Instinct;
 use crate::rig_instinct::{InstinctBus, RIG_INSTINCT_MAGIC, RigClass, RigInstinct};
 use std::collections::HashSet;
@@ -49,6 +51,8 @@ pub const SECTION_AUX: u8 = 2;
 pub const SECTION_UNIVERSAL: u8 = 3;
 /// `FPACK02` section tag for an isolated multi-bus `FPINST02` (multiple allowed).
 pub const SECTION_BUS: u8 = 4;
+/// `FPACK02` section tag for an isolated facial-muscle `FPFACE01` (`/rig/biped/face`).
+pub const SECTION_FACE: u8 = 5;
 
 /// Hard bound on JSON metadata header size (4 MiB).
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
@@ -507,6 +511,7 @@ pub struct InstinctPack {
     metadata: PackMetadata,
     core: Option<Instinct>,
     buses: Vec<RigInstinct>,
+    face: Option<FaceInstinct>,
 }
 
 impl InstinctPack {
@@ -517,6 +522,7 @@ impl InstinctPack {
             metadata,
             core: Some(instinct),
             buses: Vec::new(),
+            face: None,
         }
     }
 
@@ -532,6 +538,7 @@ impl InstinctPack {
             metadata,
             core,
             buses,
+            face: None,
         }
     }
 
@@ -546,6 +553,7 @@ impl InstinctPack {
             metadata,
             core: Some(core),
             buses: aux.into_iter().collect(),
+            face: None,
         }
     }
 
@@ -556,7 +564,21 @@ impl InstinctPack {
             metadata,
             core: None,
             buses: vec![universal],
+            face: None,
         }
+    }
+
+    /// Attaches an isolated facial-muscle controller (`FPFACE01`, `/rig/biped/face`).
+    #[must_use]
+    pub fn with_face(mut self, face: FaceInstinct) -> Self {
+        self.face = Some(face);
+        self
+    }
+
+    /// Borrow embedded isolated facial-muscle controller (`/rig/biped/face`), if present.
+    #[must_use]
+    pub fn face(&self) -> Option<&FaceInstinct> {
+        self.face.as_ref()
     }
 
     /// Borrow pack metadata.
@@ -615,7 +637,10 @@ impl InstinctPack {
         self.buses.iter().find(|b| {
             !matches!(
                 b.rig_class(),
-                RigClass::BipedCore | RigClass::BipedAnatomy | RigClass::BipedAux
+                RigClass::BipedCore
+                    | RigClass::BipedAnatomy
+                    | RigClass::BipedAux
+                    | RigClass::BipedFace
             )
         })
     }
@@ -632,10 +657,33 @@ impl InstinctPack {
         self.core
     }
 
-    /// Unwraps all components.
+    /// Unwraps legacy components (`metadata`, `core`, `buses`).
+    ///
+    /// Use [`Self::into_all_parts`] to also extract the optional `SECTION_FACE`
+    /// ([`FaceInstinct`]) controller without dropping it.
     #[must_use]
     pub fn into_parts(self) -> (PackMetadata, Option<Instinct>, Vec<RigInstinct>) {
         (self.metadata, self.core, self.buses)
+    }
+
+    /// Unwraps all pack components including the optional `SECTION_FACE`
+    /// ([`FaceInstinct`]) controller.
+    #[must_use]
+    pub fn into_all_parts(
+        self,
+    ) -> (
+        PackMetadata,
+        Option<Instinct>,
+        Vec<RigInstinct>,
+        Option<FaceInstinct>,
+    ) {
+        (self.metadata, self.core, self.buses, self.face)
+    }
+
+    /// Consumes the pack and returns its embedded [`FaceInstinct`], if present.
+    #[must_use]
+    pub fn into_face(self) -> Option<FaceInstinct> {
+        self.face
     }
 
     /// Encodes this pack to the `FPACK02` binary format.
@@ -649,6 +697,9 @@ impl InstinctPack {
         }
         for bus in &self.buses {
             sections.push((SECTION_BUS, bus.to_bytes()));
+        }
+        if let Some(face) = &self.face {
+            sections.push((SECTION_FACE, face.to_bytes()));
         }
         let sec_bytes: usize = sections.iter().map(|(_, p)| 1 + 4 + p.len()).sum();
         let mut out =
@@ -702,10 +753,12 @@ impl InstinctPack {
                 metadata,
                 core: Some(core),
                 buses: Vec::new(),
+                face: None,
             });
         }
         let mut core = None;
         let mut buses = Vec::new();
+        let mut face = None;
         let mut seen_buses: HashSet<(String, u64)> = HashSet::new();
         for (kind, payload) in sections {
             match kind {
@@ -727,16 +780,23 @@ impl InstinctPack {
                     }
                     buses.push(bus);
                 }
+                SECTION_FACE => {
+                    if face.is_some() {
+                        return Err(PackError::DuplicateSection(kind));
+                    }
+                    face = Some(FaceInstinct::from_bytes(payload).ok_or(PackError::InvalidInstinct)?);
+                }
                 other => return Err(PackError::InvalidSection(other)),
             }
         }
-        if core.is_none() && buses.is_empty() {
+        if core.is_none() && buses.is_empty() && face.is_none() {
             return Err(PackError::EmptyPack);
         }
         Ok(Self {
             metadata,
             core,
             buses,
+            face,
         })
     }
 
@@ -753,6 +813,7 @@ impl InstinctPack {
             return Err(PackError::EmptyPack);
         }
         let mut seen_core = false;
+        let mut seen_face = false;
         for (kind, payload) in sections {
             match kind {
                 SECTION_CORE => {
@@ -766,6 +827,15 @@ impl InstinctPack {
                 }
                 SECTION_AUX | SECTION_UNIVERSAL | SECTION_BUS => {
                     if !payload.starts_with(RIG_INSTINCT_MAGIC) {
+                        return Err(PackError::InvalidInstinct);
+                    }
+                }
+                SECTION_FACE => {
+                    if seen_face {
+                        return Err(PackError::DuplicateSection(kind));
+                    }
+                    seen_face = true;
+                    if !payload.starts_with(FACE_INSTINCT_MAGIC) {
                         return Err(PackError::InvalidInstinct);
                     }
                 }
@@ -820,8 +890,9 @@ fn split_and_verify(bytes: &[u8]) -> Result<SplitSections<'_>, PackError> {
 
     let mut cursor = 8usize;
     let read_u32 = |c: &mut usize| -> Result<usize, PackError> {
-        let slice = body.get(*c..*c + 4).ok_or(PackError::LengthOverflow)?;
-        *c += 4;
+        let end = c.checked_add(4).ok_or(PackError::LengthOverflow)?;
+        let slice = body.get(*c..end).ok_or(PackError::LengthOverflow)?;
+        *c = end;
         Ok(u32::from_le_bytes(slice.try_into().map_err(|_| PackError::LengthOverflow)?) as usize)
     };
 
@@ -1392,5 +1463,33 @@ mod tests {
         assert_eq!(g.pos.len(), sk.len());
         assert!(g.pos.iter().all(|p| p.is_finite()));
         assert!(g.rot.iter().all(|q| q.is_finite()));
+    }
+
+    #[test]
+    fn round_trip_fpack02_with_core_buses_and_face() {
+        let anat = sample_rig_bus(
+            RigClass::BipedAnatomy,
+            "pelvis",
+            &["LeftHand", "RightHand"],
+            "Vulva.001",
+        );
+        let face = FaceInstinct::train_default_starter();
+        let pack = InstinctPack::new_multi_bus(
+            sample_meta(),
+            Some(sample_instinct()),
+            vec![anat.clone()],
+        )
+        .with_face(face.clone());
+
+        let bytes = pack.to_bytes();
+        let decoded = InstinctPack::from_bytes(&bytes).expect("decode FPACK02 with face");
+        assert_eq!(decoded, pack);
+        assert_eq!(decoded.core(), pack.core());
+        assert_eq!(decoded.bus("/rig/biped/anatomy"), Some(&anat));
+        assert_eq!(decoded.face(), Some(&face));
+
+        let (inspected, checksum) = InstinctPack::inspect_bytes(&bytes).expect("inspect with face");
+        assert_eq!(inspected.name, pack.metadata().name);
+        assert_ne!(checksum, 0);
     }
 }
