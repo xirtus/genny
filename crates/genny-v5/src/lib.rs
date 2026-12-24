@@ -32,14 +32,15 @@ pub use cage::{
     measure_mouth_seam_y, measure_nose_tip, pose_for_motion,
 };
 pub use face_muscles::{
-    DEFAULT_IRIS_RGB, EyePair, FacialLandmarks, FacialMuscleRig, MUSCLE_COUNT, MUSCLE_NAMES,
-    PosedFace, ch as face_ch,
+    CORNEA_F0, CORNEA_IOR, DEFAULT_IRIS_RGB, EyePair, FacialLandmarks, FacialMuscleRig,
+    MUSCLE_COUNT, MUSCLE_NAMES, PosedFace, ch as face_ch, cornea_caustic_color,
 };
 pub use fast_subd::FastSubdStencil;
 pub use fitter::{BenchmarkMetrics, CageFitResult, FpmMesh, evaluate_benchmark, fit_cage_to_mesh};
 pub use glb_export::{
     ExtraSubmesh, GlbExportOptions, GlbSummary, export_rigged_glb, validate_glb_bytes,
 };
+pub use hair_groom::{FaceAndScalpGroom, HairColorPreset, HairMesh, HairStylePreset};
 pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
@@ -48,3 +49,11 @@ pub use retarget::{
     retarget_skeleton_pose_to_human,
 };
 pub use skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};
+pub use spectral_skin::{
+    BiophysicalChromophores, BurleyDiffusionProfile, SPECTRAL_BANDS, SPECTRAL_WAVELENGTHS_NM,
+    cornea_f0, cornea_fresnel_schlick,
+};
+pub use tissue_physics::{
+    CheekJiggleDynamics, KelvinletBrush, KelvinletKind, StrainSample, SurfaceStrainSolver,
+    apply_kelvinlets_into, cheek_compression_bulge, eval_kelvinlet,
+};

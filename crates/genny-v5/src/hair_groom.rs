@@ -711,8 +711,15 @@ impl HeadSurface {
     }
 
     /// Ensures a scalp control point stays outside the cranial ellipsoid and
-    /// clear of the anterior face/cheek volume.
-    fn push_outside_skull_and_face(&self, mut p: Vec3, lm: &FacialLandmarks, sc: f32, clearance: f32) -> Vec3 {
+    /// clear of the anterior face/cheek volume with a style-aware smooth ramp.
+    fn push_outside_skull_and_face(
+        &self,
+        mut p: Vec3,
+        lm: &FacialLandmarks,
+        sc: f32,
+        clearance: f32,
+        style: HairStylePreset,
+    ) -> Vec3 {
         let r = self.skull_radii + Vec3::splat(clearance);
         let rel = (p - self.skull_center) / r.max(Vec3::splat(1e-4));
         let d2 = rel.length_squared();
@@ -721,15 +728,30 @@ impl HeadSurface {
             p = self.skull_center + rel * inv_d * r;
         }
 
-        // Keep long/bob hair clear of the front face/eyes/nose/mouth corridor.
-        let face_top = lm.brow_y + 0.032 * sc;
+        // Style-aware keepout corridor:
+        // - LongWaves/BobWaves start smoothly above the brows with a vertical ramp
+        //   so zero strands clip eyes/brows and there is no sharp temple kink.
+        // - ShortCrop/SlickBack keep the keepout just above the brows so short
+        //   forehead fringe hugs the upper forehead cleanly (no horizontal visor bar!).
+        let face_top = match style {
+            HairStylePreset::BobWaves | HairStylePreset::LongWaves => lm.brow_y + 0.036 * sc,
+            HairStylePreset::ShortCrop | HairStylePreset::SlickBack | HairStylePreset::None => {
+                lm.brow_y + 0.015 * sc
+            }
+        };
         let face_bot = lm.chin_y - 0.025 * sc;
         if p.y < face_top && p.y > face_bot && p.z > lm.jaw_hinge.z + 0.008 * sc {
             let min_side_x = (self.head_half_w * 0.96).max(0.072 * sc) + clearance;
             if p.x.abs() < min_side_x {
                 let sign = if p.x >= 0.0 { 1.0 } else { -1.0 };
-                let z_depth = smoothstep(lm.jaw_hinge.z + 0.008 * sc, lm.nose_tip.z - 0.035 * sc, p.z);
-                p.x = sign * lerp(p.x.abs(), min_side_x, z_depth);
+                let z_depth = smoothstep(lm.jaw_hinge.z + 0.008 * sc, lm.nose_tip.z - 0.032 * sc, p.z);
+                let y_blend = match style {
+                    HairStylePreset::BobWaves | HairStylePreset::LongWaves => {
+                        1.0 - smoothstep(face_top - 0.012 * sc, face_top, p.y)
+                    }
+                    HairStylePreset::ShortCrop | HairStylePreset::SlickBack | HairStylePreset::None => 1.0,
+                };
+                p.x = sign * lerp(p.x.abs(), min_side_x, z_depth * y_blend);
             }
         }
 
@@ -1201,10 +1223,10 @@ fn build_scalp_hair(
 ) -> usize {
     let (target_strands, rings, hw_scale, base_lift, swing_max) = match style {
         HairStylePreset::None => return 0,
-        HairStylePreset::ShortCrop => (420usize, 5usize, 0.0082 * sc, 0.0022 * sc, 0.16),
-        HairStylePreset::BobWaves => (460usize, 6usize, 0.0098 * sc, 0.0036 * sc, 0.65),
-        HairStylePreset::LongWaves => (480usize, 7usize, 0.0108 * sc, 0.0044 * sc, 1.00),
-        HairStylePreset::SlickBack => (400usize, 5usize, 0.0088 * sc, 0.0020 * sc, 0.22),
+        HairStylePreset::ShortCrop => (420usize, 5usize, 0.0084 * sc, 0.0012 * sc, 0.16),
+        HairStylePreset::BobWaves => (460usize, 6usize, 0.0098 * sc, 0.0016 * sc, 0.65),
+        HairStylePreset::LongWaves => (480usize, 7usize, 0.0106 * sc, 0.0019 * sc, 1.00),
+        HairStylePreset::SlickBack => (400usize, 5usize, 0.0090 * sc, 0.0011 * sc, 0.22),
     };
 
     let root_rgb = color.root_rgb();
@@ -1255,7 +1277,7 @@ fn build_scalp_hair(
         let probe_dist = head.skull_radii * 1.48;
         let probe = head.skull_center + dir * probe_dist;
         let Some((anchor, ht, root)) =
-            head.project_surface(probe, dir, 0.025 * sc, 0.12, 0.0014 * sc)
+            head.project_surface(probe, dir, 0.025 * sc, 0.12, 0.0022 * sc)
         else {
             continue;
         };
@@ -1286,47 +1308,47 @@ fn build_scalp_hair(
 
         let (len, flow_dir, wave_amp, wave_freq, flex) = match style {
             HairStylePreset::ShortCrop => {
-                // Neat layered crop sweeping slightly forward/side on crown, tapering short on nape.
-                let crown_l = lerp(0.032 * sc, 0.068 * sc, top_frac);
-                let l = crown_l * lerp(0.86, 1.14, rand_01(&mut rng));
+                // Hug forehead/temples cleanly with subtle side sweep (no cap brim!).
+                let crown_l = lerp(0.024 * sc, 0.046 * sc, top_frac);
+                let l = crown_l * lerp(0.86, 1.12, rand_01(&mut rng));
                 let flow = vec3(
-                    side_sign * (0.34 + 0.25 * top_frac),
-                    lerp(-0.92, -0.30, top_frac),
-                    lerp(-0.28, 0.68, top_frac * (1.0 - back_frac * 0.85)),
+                    side_sign * (0.18 + 0.14 * top_frac),
+                    lerp(-0.96, -0.68, top_frac),
+                    lerp(-0.28, 0.10, top_frac * (1.0 - back_frac * 0.90)),
                 );
-                (l, flow, 0.0020 * sc, 2.2, swing_max * (0.4 + 0.6 * top_frac))
+                (l, flow, 0.0014 * sc, 2.0, swing_max * (0.4 + 0.6 * top_frac))
             }
             HairStylePreset::BobWaves => {
-                let target_y = lm.chin_y - 0.014 * sc - 0.012 * sc * back_frac;
-                let natural_drop = (root.y - target_y).max(0.055 * sc);
-                let l = (natural_drop * 1.10 + 0.018 * sc) * lerp(0.92, 1.08, rand_01(&mut rng));
+                let target_y = lm.chin_y - 0.016 * sc - 0.010 * sc * back_frac;
+                let natural_drop = (root.y - target_y).max(0.052 * sc);
+                let l = (natural_drop * 1.06 + 0.014 * sc) * lerp(0.92, 1.08, rand_01(&mut rng));
                 let flow = vec3(
-                    side_sign * lerp(0.18, 0.52, top_frac),
+                    side_sign * lerp(0.14, 0.34, top_frac),
                     -0.96,
-                    lerp(-0.24, -0.05, 1.0 - back_frac),
+                    lerp(-0.28, -0.10, 1.0 - back_frac),
                 );
-                (l, flow, 0.0082 * sc, 5.2, swing_max * (0.45 + 0.55 * top_frac))
+                (l, flow, 0.0056 * sc, 5.2, swing_max * (0.45 + 0.55 * top_frac))
             }
             HairStylePreset::LongWaves => {
-                let target_y = lm.chin_y - 0.145 * sc - 0.030 * sc * back_frac;
-                let natural_drop = (root.y - target_y).max(0.125 * sc);
-                let l = (natural_drop * 1.08 + 0.025 * sc) * lerp(0.92, 1.09, rand_01(&mut rng));
+                let target_y = lm.chin_y - 0.145 * sc - 0.026 * sc * back_frac;
+                let natural_drop = (root.y - target_y).max(0.120 * sc);
+                let l = (natural_drop * 1.04 + 0.020 * sc) * lerp(0.93, 1.07, rand_01(&mut rng));
                 let flow = vec3(
-                    side_sign * lerp(0.16, 0.44, top_frac),
+                    side_sign * lerp(0.12, 0.30, top_frac),
                     -0.97,
-                    lerp(-0.30, -0.10, 1.0 - back_frac),
+                    lerp(-0.30, -0.12, 1.0 - back_frac),
                 );
-                (l, flow, 0.0125 * sc, 7.6, swing_max * (0.35 + 0.65 * top_frac))
+                (l, flow, 0.0080 * sc, 7.2, swing_max * (0.35 + 0.65 * top_frac))
             }
             HairStylePreset::SlickBack => {
-                let l = lerp(0.060 * sc, 0.118 * sc, (1.0 - back_frac) * 0.65 + top_frac * 0.35)
+                let l = lerp(0.055 * sc, 0.108 * sc, (1.0 - back_frac) * 0.62 + top_frac * 0.38)
                     * lerp(0.90, 1.10, rand_01(&mut rng));
                 let flow = vec3(
-                    side_sign * 0.08 * (1.0 - back_frac),
-                    lerp(-0.92, -0.18, 1.0 - back_frac),
+                    side_sign * 0.06 * (1.0 - back_frac),
+                    lerp(-0.92, -0.22, 1.0 - back_frac),
                     lerp(-0.96, -0.45, back_frac),
                 );
-                (l, flow, 0.0022 * sc, 2.0, swing_max * (0.4 + 0.6 * top_frac))
+                (l, flow, 0.0018 * sc, 2.0, swing_max * (0.4 + 0.6 * top_frac))
             }
             HairStylePreset::None => unreachable!(),
         };
@@ -1343,39 +1365,53 @@ fn build_scalp_hair(
             let p = if r == 0 {
                 root
             } else {
-                // Smooth transition from scalp-tangent crown sweep into gravity drape.
+                // Tight transition from scalp-tangent crown sweep straight into gravity drape.
                 let drape = match style {
-                    HairStylePreset::ShortCrop => vec3(flow_dir.x * 0.4, -0.82, flow_dir.z * 0.5),
-                    HairStylePreset::SlickBack => vec3(0.0, -0.55, -0.84),
+                    HairStylePreset::ShortCrop => vec3(flow_dir.x * 0.22, -0.96, -0.08),
+                    HairStylePreset::SlickBack => vec3(0.0, -0.58, -0.82),
                     HairStylePreset::BobWaves | HairStylePreset::LongWaves => {
-                        vec3(side_sign * 0.12 * (1.0 - s), -0.98, -0.16)
+                        vec3(side_sign * 0.02 * (1.0 - s), -0.995, -0.08)
                     }
                     HairStylePreset::None => Vec3::NEG_Y,
                 }
                 .normalize();
-                let step_dir = tang0.lerp(drape, s.powf(0.75)).normalize();
+                let blend = match style {
+                    HairStylePreset::BobWaves | HairStylePreset::LongWaves => s.powf(0.45),
+                    _ => s.powf(0.65),
+                };
+                let step_dir = tang0.lerp(drape, blend).normalize();
                 let mut next = prev + step_dir * seg_len;
 
-                // Lift crown volume cleanly off skull while keeping tips cohesive.
+                // Subtle natural root lift hugging the skull closely (no balloon flare!).
                 let out_n = (next - head.skull_center).try_normalize().unwrap_or(ht.normal);
-                next += out_n * (lift * (s * PI * 0.92).sin());
+                next += out_n * (lift * (s * PI * 0.85).sin());
+
+                // Tuck LongWaves / BobWaves smoothly inward past the crown toward the cheeks/shoulders
+                // so the silhouette follows the skull rather than flaring out like a tent.
+                if matches!(style, HairStylePreset::BobWaves | HairStylePreset::LongWaves) {
+                    let target_lat_max = head.skull_radii.x + 0.020 * sc + 0.012 * sc * s;
+                    if next.x.abs() > target_lat_max {
+                        let excess = next.x.abs() - target_lat_max;
+                        next.x -= next.x.signum() * excess * 0.72;
+                    }
+                }
 
                 // Organic S-wave modulation.
-                let wave_env = s * smoothstep(0.05, 0.35, s);
+                let wave_env = s * smoothstep(0.08, 0.40, s);
                 let wave = (s * wave_freq + strand_phase).sin() * wave_amp * wave_env;
                 let wave_axis = out_n.cross(step_dir).try_normalize().unwrap_or(Vec3::X);
                 next += wave_axis * wave;
 
                 // Hard clearance outside skull, face keepout corridor, and neck/shoulders.
-                let clearance = 0.0014 * sc + 0.0020 * sc * s;
-                next = head.push_outside_skull_and_face(next, lm, sc, clearance);
+                let clearance = 0.0012 * sc + 0.0016 * sc * s;
+                next = head.push_outside_skull_and_face(next, lm, sc, clearance, style);
                 last_out_n = (next - head.skull_center).try_normalize().unwrap_or(out_n);
                 prev = next;
                 next
             };
 
             pts.push(p);
-            hws.push(hw_root * lerp(1.0, 0.14, s.powf(1.25)));
+            hws.push(hw_root * lerp(1.18, 0.14, s.powf(1.25)));
             norms.push(last_out_n);
             let grad = lerp_rgb(scalp_root_dark, tip_rgb, s.powf(0.95));
             let base_mix = lerp_rgb(grad, root_rgb, 0.25 * (1.0 - s));
@@ -1414,8 +1450,8 @@ fn inside_scalp_cap(dir: Vec3, style: HairStylePreset) -> bool {
     if dir.z > 0.20 && dir.y < min_forehead_y {
         return false;
     }
-    // Smooth temple recess around ears/side cheeks.
-    if dir.z > -0.10 && dir.y < 0.12 && dir.x.abs() > 0.55 {
+    // Smooth temple recess around ears/side cheeks (drop slightly closer to ear tops).
+    if dir.z > 0.06 && dir.y < 0.02 && dir.x.abs() > 0.62 {
         return false;
     }
     true
