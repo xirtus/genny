@@ -23,6 +23,10 @@
 //! * [`surface`] — Pure-data [`PelvicParameters`], [`PelvicSurfaceOutput`],
 //!   [`PelvicSurfaceProvider`] trait, and the default zero-geometry
 //!   [`EmptySurfaceProvider`].
+//! * [`procedural`] — Opt-in C1/C2 continuous
+//!   [`ProceduralPelvicSurfaceProvider`] anchored strictly to
+//!   [`PelvicAnchorFrame`] and modulated by [`PelvicTissueDrive`] and optional
+//!   `/rig/biped/anatomy` bus predictions (not used by default).
 //! * [`adapters`] — Pure-math adapters converting [`PelvicTissueDrive`] into
 //!   `foreplay-skin` shader deltas and `foreplay-people::Jiggle` /
 //!   `genny-tissue::GennyCharacter` mechanical multipliers.
@@ -33,6 +37,7 @@ pub mod adapters;
 pub mod anchors;
 pub mod bus;
 pub mod physiology;
+pub mod procedural;
 pub mod surface;
 
 #[cfg(feature = "people")]
@@ -53,6 +58,9 @@ pub use foreplay_physiology::plugin::{
 };
 pub use physiology::{
     MAX_PELVIS_POOLED_BLOOD_L, PelvisPhysiologyConfig, PelvisPhysiologyPlugin, PelvisStimulus,
+};
+pub use procedural::{
+    PROCEDURAL_GRID_NX, PROCEDURAL_GRID_NY, ProceduralPelvicSurfaceProvider,
 };
 pub use surface::{
     EmptySurfaceProvider, PelvicParameters, PelvicSurfaceMetadata, PelvicSurfaceOutput,

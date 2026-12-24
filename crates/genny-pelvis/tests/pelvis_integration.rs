@@ -850,3 +850,114 @@ fn pelvic_anatomy_bus_consumer_handles_absent_disabled_valid_and_mismatched_buse
     assert_eq!(rot[0], orig_rot[0]);
     assert_eq!(pos[0], orig_pos[0]);
 }
+
+#[test]
+fn procedural_provider_is_opt_in_valid_symmetric_and_physiologically_responsive() {
+    use genny_pelvis::ProceduralPelvicSurfaceProvider;
+    let dna = AnatomyDna::default();
+    let asset = generate_anatomy(&dna).expect("generate anatomy");
+    let anchors = PelvicAnchorFrame::from_asset(&asset).expect("pelvic anchors");
+
+    // Default provider remains strictly zero-geometry.
+    let empty = EmptySurfaceProvider.build(
+        &anchors,
+        &PelvicParameters::default(),
+        &PelvicTissueDrive::default(),
+    );
+    assert!(empty.is_empty());
+    assert!(empty.is_valid());
+    assert_eq!(empty.metadata.vertex_count, 0);
+    assert_eq!(empty.metadata.triangle_count, 0);
+
+    // Opt-in procedural provider builds a valid, non-degenerate surface.
+    let provider = ProceduralPelvicSurfaceProvider::new();
+    assert_eq!(provider.id(), "genny.pelvis.procedural");
+    let params = PelvicParameters::default();
+    let rest_drive = PelvicTissueDrive::default();
+    let rest = provider.build(&anchors, &params, &rest_drive);
+    assert!(!rest.is_empty());
+    assert!(rest.is_valid());
+    assert_eq!(rest.metadata.anchor_origin, anchors.pelvic_floor_center());
+    for tri in rest.indices.chunks_exact(3) {
+        let a = rest.positions[tri[0] as usize];
+        let b = rest.positions[tri[1] as usize];
+        let c = rest.positions[tri[2] as usize];
+        let area2 = (b - a).cross(c - a).length();
+        assert!(area2 > 1e-8, "degenerate procedural triangle area2={area2}");
+    }
+
+    // Bilateral symmetry when inner_fold_asymmetry == 0.0.
+    let nx = genny_pelvis::PROCEDURAL_GRID_NX;
+    let ny = genny_pelvis::PROCEDURAL_GRID_NY;
+    let basis = anchors.pelvic_basis();
+    let x_axis = basis.x_axis.truncate().normalize();
+    let y_axis = basis.y_axis.truncate().normalize();
+    let origin = anchors.pelvic_floor_center();
+    for j in 0..ny {
+        for i in 0..(nx / 2) {
+            let l = rest.positions[j * nx + i] - origin;
+            let r = rest.positions[j * nx + (nx - 1 - i)] - origin;
+            assert!((l.dot(x_axis) + r.dot(x_axis)).abs() < 1e-5);
+            assert!((l.dot(y_axis) - r.dot(y_axis)).abs() < 1e-5);
+        }
+    }
+
+    // Responsive to PelvicTissueDrive engorgement + color shift.
+    let aroused_drive = PelvicTissueDrive {
+        perfusion: 0.9,
+        engorgement: 0.85,
+        compliance_scale: 0.65,
+        moisture: 0.8,
+        temp_delta_c: 1.4,
+        color_shift: 0.85,
+        pelvic_floor_tone: 0.3,
+    };
+    let aroused = provider.build(&anchors, &params, &aroused_drive);
+    assert!(aroused.is_valid());
+    let mean_color = |s: &PelvicSurfaceOutput| -> f32 {
+        s.color_shifts.iter().sum::<f32>() / s.color_shifts.len() as f32
+    };
+    assert!(
+        mean_color(&aroused) > mean_color(&rest) + 0.1,
+        "color_shift should increase with arousal"
+    );
+    let mean_fold_disp = |s: &PelvicSurfaceOutput| -> f32 {
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for j in (ny / 3)..(ny * 2 / 3) {
+            for i in (nx / 4)..(nx * 3 / 4) {
+                sum += (s.positions[j * nx + i] - origin).dot(-y_axis);
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f32
+    };
+    assert!(
+        mean_fold_disp(&aroused) > mean_fold_disp(&rest),
+        "engorgement should increase labial/hood tissue projection ({} vs {})",
+        mean_fold_disp(&aroused),
+        mean_fold_disp(&rest)
+    );
+
+    // Responsive to PelvicParameters::aperture_width (central point recedes).
+    let open_params = PelvicParameters {
+        aperture_width: 1.0,
+        aperture_length: 1.0,
+        ..params
+    };
+    let opened = provider.build(&anchors, &open_params, &rest_drive);
+    assert!(opened.is_valid());
+    let center_idx = (ny / 2) * nx + (nx / 2);
+    let rest_c = (rest.positions[center_idx] - origin).dot(-y_axis);
+    let open_c = (opened.positions[center_idx] - origin).dot(-y_axis);
+    assert!(open_c < rest_c, "aperture_width should deepen central recess ({open_c} vs {rest_c})");
+
+    // Optional /rig/biped/anatomy bus modulation stays finite & valid.
+    let pred = vec![(
+        foreplay_motion::Quat::from_rotation_x(0.3),
+        Some(foreplay_motion::Vec3::new(0.0, -0.004, 0.002)),
+    )];
+    let bus_out = provider.build_with_anatomy_bus(&anchors, &params, &aroused_drive, Some(&pred));
+    assert!(bus_out.is_valid());
+    assert_ne!(bus_out.positions, aroused.positions);
+}
