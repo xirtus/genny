@@ -1183,3 +1183,199 @@ fn skin_frame_so3_is_exact_at_rest_and_continuous_across_shared_edges() {
     let p_right = binder.place_vertex([1, 5, 4], [0.4, 0.0, 0.6], offset, &posed, &posed_rots);
     assert!((p_left - p_right).length() < 1e-6);
 }
+
+#[test]
+fn subdivision_operator_matches_catmull_clark_exactly() {
+    use genny_pelvis::{ControlCage, SubdivisionOperator};
+
+    let mut cage = ControlCage::starter_cage();
+    // Include semi-sharp creases along interior edges to cover crease rules too.
+    cage.creases.push((30, 31, 0.65));
+    cage.creases.push((31, 32, 0.65));
+    cage.creases.push((32, 33, 1.40));
+
+    for level in 0..=2u8 {
+        let direct = cage.subdivide(level);
+        let op = SubdivisionOperator::build(&cage, level);
+        let via_op = op.apply(&cage.vertices);
+        assert_eq!(direct.positions.len(), via_op.len());
+        let max_err = direct
+            .positions
+            .iter()
+            .zip(&via_op)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-6,
+            "level {level}: SubdivisionOperator diverged from ControlCage::subdivide by {max_err}"
+        );
+    }
+}
+
+#[test]
+fn inverse_fitter_recovers_synthetic_3d_overhang_cage_and_passes_qa() {
+    use genny_pelvis::{
+        InverseFitConfig, OrientedPoint, PelvicParameters, PelvicTissueDrive, QaThresholds,
+        SubdCageSurfaceProvider, build_folded_overhang_cage, build_regular_grid_cage,
+        evaluate_full_qa, fit_nicolet,
+    };
+
+    // Known ground-truth target: deformed smooth 3D cage with anterior hood arch & central pocket.
+    let mut target_cage = build_folded_overhang_cage(13, 15, 0.38, 0.56, 0.12);
+    for (i, v) in target_cage.vertices.iter_mut().enumerate() {
+        let w = target_cage.weights[i];
+        let free = 1.0 - w.rim;
+        if free > 0.0 {
+            v.y += (0.045 * w.mons + 0.030 * w.outer_fold - 0.032 * w.vestibule) * free;
+        } else {
+            v.y = 0.0;
+        }
+    }
+    let target_sub = target_cage.subdivide(2);
+    let target_cloud: Vec<OrientedPoint> = target_sub
+        .positions
+        .iter()
+        .zip(&target_sub.normals)
+        .map(|(&p, &n)| OrientedPoint::new(p, n))
+        .collect();
+
+    let init = build_regular_grid_cage(13, 15, 0.38, 0.56, 0.08);
+    let cfg = InverseFitConfig {
+        iterations: 70,
+        scale_m: 0.115,
+        ..InverseFitConfig::default()
+    };
+    let res = fit_nicolet("synthetic_test", &init, &target_cloud, &cfg);
+    assert!(
+        res.metrics.chamfer_rmse_mm < 0.8,
+        "expected synthetic recovery RMSE < 0.8 mm, got {:.3} mm",
+        res.metrics.chamfer_rmse_mm
+    );
+
+    let asset = generate_anatomy(&AnatomyDna::default()).unwrap();
+    let anchors = PelvicAnchorFrame::from_asset(&asset).unwrap();
+    let prov = SubdCageSurfaceProvider::new(res.cage, 2);
+    let surf = prov.build_with_anatomy_bus(
+        &anchors,
+        &PelvicParameters::default(),
+        &PelvicTissueDrive::default(),
+        None,
+    );
+    let verdict = evaluate_full_qa(&surf, &anchors, 160, &QaThresholds::default());
+    assert!(verdict.passed, "synthetic fit QA failed: {:?}", verdict.failures);
+}
+
+#[test]
+fn pelvis_morphable_provider_presets_pass_full_6_angle_qa() {
+    use genny_pelvis::{
+        PelvicParameters, PelvicTissueDrive, PelvisMorphableProvider, PelvisPreset,
+        PelvisShapeSpace, QaThresholds, build_folded_overhang_cage, evaluate_full_qa,
+    };
+
+    let base = build_folded_overhang_cage(13, 15, 0.38, 0.56, 0.12);
+    let mut c_a = base.clone();
+    let mut c_b = base.clone();
+    let mut c_c = base.clone();
+    for (i, v) in c_a.vertices.iter_mut().enumerate() {
+        let free = 1.0 - c_a.weights[i].rim;
+        v.y += 0.025 * c_a.weights[i].mons * free;
+    }
+    for (i, v) in c_b.vertices.iter_mut().enumerate() {
+        let free = 1.0 - c_b.weights[i].rim;
+        v.y += 0.022 * c_b.weights[i].outer_fold * free;
+    }
+    for (i, v) in c_c.vertices.iter_mut().enumerate() {
+        let free = 1.0 - c_c.weights[i].rim;
+        v.y -= 0.018 * c_c.weights[i].vestibule * free;
+    }
+
+    let space = PelvisShapeSpace::from_cages(&[("vicky", &c_a), ("mandy", &c_b), ("nicole", &c_c)], 2)
+        .expect("shape space");
+    assert_eq!(space.modes.len(), 2);
+    for (name, orig) in [("vicky", &c_a), ("mandy", &c_b), ("nicole", &c_c)] {
+        let coords = space.preset_coords(name);
+        let err = space.reconstruction_rmse_mm(orig, &coords, 0.115);
+        assert!(err < 1e-3, "exact 3-sample PCA recon error for {name}: {err} mm");
+    }
+
+    let asset = generate_anatomy(&AnatomyDna::default()).unwrap();
+    let anchors = PelvicAnchorFrame::from_asset(&asset).unwrap();
+    for preset in [
+        PelvisPreset::Mean,
+        PelvisPreset::VickyCalibrated,
+        PelvisPreset::MandyCalibrated,
+        PelvisPreset::NicoleCalibrated,
+    ] {
+        let prov = PelvisMorphableProvider::from_preset(space.clone(), preset, 2);
+        let surf = prov.build_with_anatomy_bus(
+            &anchors,
+            &PelvicParameters {
+                aperture_width: 0.25,
+                ..PelvicParameters::default()
+            },
+            &PelvicTissueDrive {
+                engorgement: 0.4,
+                ..PelvicTissueDrive::default()
+            },
+            None,
+        );
+        let verdict = evaluate_full_qa(&surf, &anchors, 160, &QaThresholds::default());
+        assert!(
+            verdict.passed,
+            "preset {preset:?} failed full QA: {:?}",
+            verdict.failures
+        );
+    }
+}
+
+#[cfg(feature = "people")]
+#[test]
+fn whole_body_inverse_solver_reduces_chamfer_and_preserves_crotch_stiffness() {
+    use foreplay_anatomy::pose::{PoseSpec, skinning_matrices};
+    use foreplay_people::{BodyArea, Person, PersonRecipe};
+    use genny_pelvis::{OrientedPoint, WholeBodyFitConfig, fit_whole_body_inverse};
+
+    // Synthetic target body with noticeably wider hips/waist and subtle torso bulge.
+    let mut recipe = PersonRecipe::woman(99, 1.72, 68.0);
+    recipe.body.set(BodyArea::Hips, 1.8);
+    recipe.body.set(BodyArea::Waist, 1.2);
+    let target_person = Person::new(&recipe).unwrap();
+    let mats = skinning_matrices(&target_person.anatomy, &PoseSpec::rest()).unwrap();
+    let pos = target_person.skin(&mats);
+    let mut nrm = vec![Vec3::ZERO; pos.len()];
+    for &[i0, i1, i2] in &target_person.body.triangles {
+        let a = Vec3::from_array(pos[i0 as usize]);
+        let b = Vec3::from_array(pos[i1 as usize]);
+        let c = Vec3::from_array(pos[i2 as usize]);
+        let f = (b - a).cross(c - a);
+        nrm[i0 as usize] += f;
+        nrm[i1 as usize] += f;
+        nrm[i2 as usize] += f;
+    }
+    let cloud: Vec<OrientedPoint> = pos
+        .iter()
+        .zip(&nrm)
+        .step_by(2)
+        .map(|(&p, &n)| OrientedPoint::new(Vec3::from_array(p), n))
+        .collect();
+
+    let cfg = WholeBodyFitConfig {
+        sex: 0.0,
+        seed: 7,
+        ..WholeBodyFitConfig::default()
+    };
+    let res = fit_whole_body_inverse(&cloud, &cfg).expect("whole-body fit");
+    let r = &res.report;
+    assert!(
+        r.stage2_rmse_mm < r.stage1_rmse_mm,
+        "Stage 2 RMSE ({:.2} mm) must improve on Stage 1 ({:.2} mm)",
+        r.stage2_rmse_mm,
+        r.stage1_rmse_mm
+    );
+    assert!(r.crotch_vert_count > 0);
+    assert!(
+        r.crotch_max_disp_mm < 15.0,
+        "crotch residual max {:.2} mm too large under 40x stiffness",
+        r.crotch_max_disp_mm
+    );
+}

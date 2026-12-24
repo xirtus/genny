@@ -34,6 +34,12 @@
 //!   `/rig/biped/anatomy` bus predictions prior to subdivision.
 //! * [`skin_frame`] — Reusable sacrum-isolated Horn quaternion `SO(3)`
 //!   [`PelvicSkinBinder`] eliminating cross-bone seam jumps.
+//! * [`inverse_fit`] — Pure-Rust exact linear Catmull-Clark operator,
+//!   Laplacian-preconditioned Nicolet inverse fitter, and multiresolution LSPIA.
+//! * [`shape_space`] — Low-dimensional PCA/SVD morphable pelvic cage space and
+//!   opt-in [`PelvisMorphableProvider`].
+//! * [`body_inverse`] — Optional `#[cfg(feature = "people")]` two-stage
+//!   whole-body inverse fitter with `40x` crotch stiffness.
 //! * [`qa`] — Automated 3D topology, anti-fin/anti-cliff, self-intersection,
 //!   and 6-angle clay-render QA suite.
 //! * [`adapters`] — Pure-math adapters converting [`PelvicTissueDrive`] into
@@ -44,17 +50,26 @@
 
 pub mod adapters;
 pub mod anchors;
+#[cfg(feature = "people")]
+pub mod body_inverse;
 pub mod bus;
 pub mod cage_provider;
+pub mod inverse_fit;
 pub mod physiology;
 pub mod procedural;
 pub mod qa;
+pub mod shape_space;
 pub mod skin_frame;
 pub mod subd;
 pub mod surface;
 
 #[cfg(feature = "people")]
 pub use adapters::apply_to_jiggle_controls;
+#[cfg(feature = "people")]
+pub use body_inverse::{
+    CROTCH_STIFFNESS, WholeBodyFitConfig, WholeBodyFitReport, WholeBodyFitResult,
+    fit_whole_body_inverse,
+};
 pub use adapters::{
     SkinSurfaceAdapter, TissueMechanicsAdapter, skin_surface_tuple, tissue_mechanics_tuple,
     to_skin_surface, to_tissue_mechanics,
@@ -70,6 +85,11 @@ pub use cage_provider::SubdCageSurfaceProvider;
 pub use foreplay_physiology::plugin::{
     OrganCoupling, PelvicTissueDrive, PhysiologySnapshot, RegionalPlugin,
 };
+pub use inverse_fit::{
+    FitErrorMetrics, InverseFitConfig, InverseFitResult, LaplacianPreconditioner, OrientedPoint,
+    SubdivisionOperator, UniformSpatialHash, build_folded_overhang_cage, build_regular_grid_cage,
+    evaluate_fit_metrics, fit_multires_lspia, fit_nicolet, load_oriented_csv, refine_cage_linear,
+};
 pub use physiology::{
     MAX_PELVIS_POOLED_BLOOD_L, PelvisPhysiologyConfig, PelvisPhysiologyPlugin, PelvisStimulus,
 };
@@ -80,6 +100,7 @@ pub use qa::{
     GeometryQaReport, MultiAngleQaReport, QaThresholds, QaVerdict, RenderedView, ViewQaMetrics,
     evaluate_full_qa, evaluate_geometry_qa, render_multi_angle_qa,
 };
+pub use shape_space::{PelvisMorphableProvider, PelvisPreset, PelvisShapeSpace};
 pub use skin_frame::{PelvicSkinBinder, horn_so3_cloud, horn_so3_from_cov, horn_so3_ring};
 pub use subd::{CageParseError, ControlCage, RegionWeights, SubdividedMesh};
 pub use surface::{

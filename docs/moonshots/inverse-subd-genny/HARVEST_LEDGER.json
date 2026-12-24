@@ -1,0 +1,62 @@
+{
+  "run_slug": "inverse-subd-genny",
+  "license_boundary": "GPL-3.0-only (crates/genny-pelvis); MPL-2.0 foreplay-* crates untouched",
+  "components": [
+    {
+      "name": "genny-pelvis::subd",
+      "decision": "ADOPT",
+      "license": "GPL-3.0-only",
+      "transitive_crates_added": 0,
+      "rationale": "Exact Catmull-Clark topology, creases, RegionWeights, and OBJ I/O already merged in PR #12."
+    },
+    {
+      "name": "genny-pelvis::qa",
+      "decision": "ADOPT",
+      "license": "GPL-3.0-only",
+      "transitive_crates_added": 0,
+      "rationale": "Automated 3D anti-fin, self-intersection, symmetry, rim, and 6-angle grazing clay QA gate."
+    },
+    {
+      "name": "genny-pelvis::cage_provider",
+      "decision": "ADOPT",
+      "license": "GPL-3.0-only",
+      "transitive_crates_added": 0,
+      "rationale": "Deforms cage pre-subdivision from PelvicParameters, PelvicTissueDrive, and optional /rig/biped/anatomy bus."
+    },
+    {
+      "name": "genny-pelvis::inverse_fit",
+      "decision": "REIMPLEMENT",
+      "license": "GPL-3.0-only",
+      "transitive_crates_added": 0,
+      "rationale": "Sparse exact linear Catmull-Clark operator + transpose, spatial hash with normal gating, f64 CG (I + lambda L)^-1 preconditioner, LSPIA, and folded-overhang cage builder."
+    },
+    {
+      "name": "genny-pelvis::shape_space",
+      "decision": "REIMPLEMENT",
+      "license": "GPL-3.0-only",
+      "transitive_crates_added": 0,
+      "rationale": "Low-dimensional 3-subject PCA/SVD morphable cage space (runtime API) plus compact scalar-only pca_summary.json (mode stds + preset coords, zero raw vertices/modes/textures committed)."
+    },
+    {
+      "name": "genny-pelvis::body_inverse",
+      "decision": "REIMPLEMENT",
+      "license": "GPL-3.0-only",
+      "transitive_crates_added": 0,
+      "rationale": "Optional #[cfg(feature = \"people\")] Stage 1 PersonRecipe fit + Stage 2 Laplacian-preconditioned point-to-plane residual with 40x crotch stiffness."
+    },
+    {
+      "name": "Blender embedded Python + numpy",
+      "decision": "STRIP_AND_PORT",
+      "license": "GPL-3.0 (external scratch tool only)",
+      "transitive_crates_added": 0,
+      "rationale": "Used read-only to sample temporary oriented point clouds into /tmp/moonshot-inverse-subd/targets/ (deleted before PR)."
+    },
+    {
+      "name": "nalgebra / faer / kiddo / torch / scipy",
+      "decision": "REJECT_BLOAT",
+      "license": "N/A",
+      "transitive_crates_added": 0,
+      "rationale": "Unnecessary for N_cage <= 300 and N_body ~ 18k sparse Laplacian CG; pure safe Rust keeps compile time and binary bloat minimal."
+    }
+  ]
+}
