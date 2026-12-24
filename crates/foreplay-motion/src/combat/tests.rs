@@ -4,7 +4,7 @@ const DT: f32 = 1.0 / 120.0;
 
 fn every() -> Vec<(Blow, Arms, Target, bool)> {
     let mut v = Vec::new();
-    for arms in [Arms::Fists, Arms::Blade, Arms::Great] {
+    for arms in Arms::ALL {
         for (blow, h) in repertoire(arms) {
             for left in [true, false] {
                 for height in [h[0], 0.5 * (h[0] + h[1]), h[1]] {
@@ -41,9 +41,9 @@ fn play(m: &Move) -> Seen {
         let t = i as f32 * DT;
         m.at(t, 0.0, &sk, &rig, &mut f);
         assert!(f.rot.iter().all(|q| q.is_finite()), "{:?} at {t}", m.blow);
-        if m.arms == Arms::Great {
+        if m.arms.is_two_handed() {
             let at = |n: &str| f.globals.pos[sk.find(&[n]).unwrap()];
-            s.off = s.off.max((at("RightHand").distance(at("LeftHand")) - 0.15).abs());
+            s.off = s.off.max((at("RightHand").distance(at("LeftHand")) - m.arms.grip_spacing()).abs());
         }
         for side in ["Left", "Right"] {
             let [a, e, h] = ["Arm", "ForeArm", "Hand"].map(|j| sk.find(&[&format!("{side}{j}")]).unwrap());
@@ -85,13 +85,19 @@ fn nearest(m: &Move, to: Target) -> f32 {
     let (sk, rig) = body();
     let mut f = Frame::default();
     let p = Vec3::new(to.left, to.height, to.ahead);
+    let len = m.arms.blade_length().max(0.30).min(1.0);
     (0..=20)
         .map(|i| {
             m.at(m.hit * 0.8 + (m.through - m.hit * 0.8) * i as f32 / 20.0, 0.0, &sk, &rig, &mut f);
-            f.blade.map_or(f.striker.distance(p), |(a, q)| {
-                let d = q * Vec3::Z;
-                (a + d * (p - a).dot(d).clamp(0.1, 1.0)).distance(p)
-            })
+            let dist = |b: (Vec3, Quat)| {
+                let d = b.1 * Vec3::Z;
+                (b.0 + d * (p - b.0).dot(d).clamp(0.1, len)).distance(p)
+            };
+            match (f.blade, f.off_blade) {
+                (Some(a), Some(b)) => dist(a).min(dist(b)),
+                (Some(a), None) => dist(a),
+                _ => f.striker.distance(p),
+            }
         })
         .fold(f32::INFINITY, f32::min)
 }
@@ -154,7 +160,7 @@ fn every_blow_lands_with_planted_feet_and_whole_joints() {
 fn a_cut_flows_into_the_next_one() {
     let (sk, rig) = body();
     let mut wrong = vec![];
-    for arms in [Arms::Blade, Arms::Great] {
+    for arms in [Arms::Blade, Arms::Great, Arms::Dual, Arms::Staff, Arms::Spear, Arms::Dagger, Arms::Hatchet] {
         for left in [true, false] {
             for k in 0..12 {
                 let angle = -180.0 + 30.0 * k as f32;
@@ -170,6 +176,10 @@ fn a_cut_flows_into_the_next_one() {
                     let place = first.place(first.through);
                     let (j, off) = a.globals.pos.iter().zip(&b.globals.pos).map(|(p, q)| (*p - place).distance(*q)).enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
                     let turn = a.blade.unwrap().1.angle_between(b.blade.unwrap().1).to_degrees();
+                    let off_turn = match (a.off_blade, b.off_blade) {
+                        (Some(x), Some(y)) => x.1.angle_between(y.1).to_degrees(),
+                        _ => 0.0,
+                    };
                     let (s, h, miss) = (play(&m), human(&m), nearest(&m, to(next)));
                     let mut check = |ok: bool, what: String| {
                         if !ok {
@@ -178,6 +188,7 @@ fn a_cut_flows_into_the_next_one() {
                     };
                     check(off < 0.05, format!("{} jumps {off} m", sk.names[j]));
                     check(turn < 12.0, format!("the blade jumps {turn} degrees"));
+                    check(off_turn < 12.0, format!("the off-hand blade jumps {off_turn} degrees"));
                     check(miss < 0.15, format!("misses by {miss}"));
                     check(s.slide < 0.03, format!("a standing foot slides {} m/s", s.slide));
                     check(s.pop < 3600.0, format!("a joint jumps, {} m/s2 at {:?}", s.pop, s.at));
@@ -204,6 +215,11 @@ fn blows_are_as_fast_as_in_good_fights() {
         (Blow::RoundKick, Arms::Fists, 1.4, 12.0),
         (Blow::Cut { angle: -45.0 }, Arms::Blade, 1.3, 15.0),
         (Blow::Cut { angle: -90.0 }, Arms::Great, 1.3, 15.0),
+        (Blow::Cut { angle: -45.0 }, Arms::Dual, 1.3, 14.0),
+        (Blow::Cut { angle: -45.0 }, Arms::Staff, 1.3, 14.0),
+        (Blow::Cut { angle: -45.0 }, Arms::Spear, 1.3, 14.0),
+        (Blow::Cut { angle: -45.0 }, Arms::Dagger, 1.3, 10.0),
+        (Blow::Cut { angle: -90.0 }, Arms::Hatchet, 1.3, 12.0),
     ] {
         let m = Move::new(blow, arms, Target::at(reach(blow, arms) + 0.1, h), true, None);
         let v = play(&m).speed;
@@ -241,7 +257,7 @@ fn power_comes_from_the_ground_up() {
 fn moves_start_and_end_in_the_guard() {
     let (sk, rig) = body();
     let (mut a, mut b) = (Frame::default(), Frame::default());
-    let all = every().into_iter().step_by(7).chain([Arms::Fists, Arms::Blade, Arms::Great].into_iter().flat_map(|arms| {
+    let all = every().into_iter().step_by(7).chain(Arms::ALL.into_iter().flat_map(|arms| {
         [Blow::Block, Blow::Slip { left: true }, Blow::Slip { left: false }, Blow::Duck, Blow::Dodge { left: 0.6, ahead: -0.6 }, Blow::Hurt { left: 0.4, ahead: -0.9, power: 1.0 }]
             .into_iter()
             .flat_map(move |blow| [true, false].map(|left| (blow, arms, Target::at(0.0, 1.5), left)))
@@ -261,18 +277,61 @@ fn moves_start_and_end_in_the_guard() {
 
 #[test]
 fn getting_hit_and_getting_away_keep_the_feet_honest() {
-    for arms in [Arms::Fists, Arms::Blade, Arms::Great] {
+    for arms in Arms::ALL {
         for k in 0..8 {
             let (left, ahead) = (k as f32 / 8.0 * std::f32::consts::TAU).sin_cos();
             for left_leads in [true, false] {
                 for blow in [Blow::Dodge { left: left * 0.9, ahead: ahead * 0.9 }, Blow::Hurt { left, ahead, power: 0.3 }, Blow::Hurt { left, ahead, power: 1.0 }] {
-                    for height in [1.1, 1.6] {
+                    for height in [0.75, 1.1, 1.6] {
                         let m = Move::new(blow, arms, Target::at(0.0, height), left_leads, None);
                         let s = play(&m);
-                        assert!(s.slide < 0.03 && s.under < 0.005 && s.pop < 2600.0, "{blow:?} {arms:?}: slide {} under {} pop {} {:?}", s.slide, s.under, s.pop, s.at);
+                        assert!(s.slide < 0.03 && s.under < 0.005 && s.pop < 2600.0, "{blow:?} {arms:?} h={height}: slide {} under {} pop {} {:?}", s.slide, s.under, s.pop, s.at);
+                        if matches!(blow, Blow::Hurt { .. }) {
+                            let h = human(&m);
+                            for ((over, at, side), joint) in h.over.iter().zip(["shoulder", "elbow", "wrist", "hip", "knee"]) {
+                                assert!(*over < 15.0, "{blow:?} {arms:?} h={height}: {side} {joint} {over} deg over at {at}");
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn strong_hurt_visibly_outweighs_light_hurt() {
+    let (sk, rig) = body();
+    let chest = sk.find(&["Chest"]).unwrap();
+    let head = sk.find(&["Head"]).unwrap();
+    for arms in Arms::ALL {
+        for height in [0.75, 1.12, 1.60] {
+            let light = Move::new(Blow::Hurt { left: 0.25, ahead: -0.97, power: 0.2 }, arms, Target::at(0.0, height), true, None);
+            let heavy = Move::new(Blow::Hurt { left: 0.25, ahead: -0.97, power: 1.0 }, arms, Target::at(0.0, height), true, None);
+            let measure = |m: &Move| {
+                let mut f0 = Frame::default();
+                let mut f = Frame::default();
+                m.at(0.0, 0.0, &sk, &rig, &mut f0);
+                let mut chest_d = 0.0f32;
+                let mut head_d = 0.0f32;
+                let mut step_d = 0.0f32;
+                let mut drop_d = 0.0f32;
+                for i in 1..=(m.end / DT) as usize {
+                    let t = i as f32 * DT;
+                    m.at(t, 0.0, &sk, &rig, &mut f);
+                    chest_d = chest_d.max(f.globals.rot[chest].angle_between(f0.globals.rot[chest]));
+                    head_d = head_d.max(f.globals.rot[head].angle_between(f0.globals.rot[head]));
+                    step_d = step_d.max(f.place.length());
+                    drop_d = drop_d.max(f0.root.y - f.root.y);
+                }
+                (chest_d, head_d, step_d, drop_d)
+            };
+            let (lc, lh, ls, ld) = measure(&light);
+            let (hc, hh, hs, hd) = measure(&heavy);
+            assert!(hc > lc + 0.20, "{arms:?} h={height}: heavy chest {hc:.2} vs light {lc:.2}");
+            assert!(hh > lh + 0.15, "{arms:?} h={height}: heavy head {hh:.2} vs light {lh:.2}");
+            assert!(hs > ls + 0.30, "{arms:?} h={height}: heavy step {hs:.2} vs light {ls:.2}");
+            assert!(hd > ld + 0.04, "{arms:?} h={height}: heavy drop {hd:.2} vs light {ld:.2}");
         }
     }
 }
@@ -352,8 +411,18 @@ fn human(m: &Move) -> Human {
             }
         }
         if let Some((p, q)) = f.blade {
+            let len = m.arms.blade_length();
             for k in 1..10 {
-                let d = depth(p + q * Vec3::Z * 0.1 * k as f32);
+                let d = depth(p + q * Vec3::Z * (len * 0.1 * k as f32));
+                if d > h.inside[1].0 {
+                    h.inside[1] = (d, t / m.hit);
+                }
+            }
+        }
+        if let Some((p, q)) = f.off_blade {
+            let len = m.arms.blade_length();
+            for k in 1..10 {
+                let d = depth(p + q * Vec3::Z * (len * 0.1 * k as f32));
                 if d > h.inside[1].0 {
                     h.inside[1] = (d, t / m.hit);
                 }
@@ -400,7 +469,7 @@ fn human_table() {
 #[ignore = "prints how long planning takes"]
 fn time() {
     let all: Vec<_> = every().into_iter().step_by(9).collect();
-    for arms in [Arms::Fists, Arms::Blade, Arms::Great] {
+    for arms in Arms::ALL {
         let v: Vec<_> = all.iter().filter(|e| e.1 == arms).collect();
         let t = std::time::Instant::now();
         for (blow, arms, to, left) in &v {

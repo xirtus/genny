@@ -455,6 +455,22 @@ impl Hands {
         get(k as i32).toward(&get(k as i32 + 1), at - k)
     }
 
+    /// Takes hold of a separate thing carried in one hand (`0` left, `1`
+    /// right), oriented by `turn` in that hand's axes.
+    pub fn take_in_hand(&mut self, driver: &BodyDriver, pose: &mut BodyPose, side: usize, handle: Handle, turn: Quat) -> Grasp {
+        let mut out = Grasp { at: Vec3::ZERO, turn: Quat::IDENTITY, holds: [None, None] };
+        let hand_bone = driver.hand(side);
+        let (wrist, q) = (pose.pos[hand_bone], pose.world[hand_bone]);
+        let asked = (turn * handle.along).normalize();
+        let hold = self.hold(side, handle.radius, self.hands[side].lean(asked));
+        let hand = (q * Quat::from_rotation_arc(hold.along, asked)).normalize();
+        driver.reach(side, wrist, hand, pose);
+        out.turn = (q * turn).normalize();
+        out.at = wrist + hand * hold.at - out.turn * handle.at;
+        out.holds[side] = Some(hold);
+        out
+    }
+
     /// Takes hold of a thing: moves the arms in `pose` so that both palms lie
     /// on their handles, and says where the thing is then. `pose` must come
     /// from `driver`; close the fingers with [`Grasp::close`].

@@ -49,6 +49,73 @@ pub enum Arms {
     Blade,
     /// Both hands on one long grip.
     Great,
+    /// Two blades, one in each hand (0.75 m each).
+    Dual,
+    /// Quarterstaff with spaced two-hand grip along the shaft (0.80 m front reach).
+    Staff,
+    /// Spear or halberd with wide two-hand grip along the shaft (1.00 m tip reach).
+    Spear,
+    /// Short close-quarters blade in the right hand (0.30 m).
+    Dagger,
+    /// Head-heavy one-handed axe, hatchet, or hammer (0.50 m).
+    Hatchet,
+}
+
+impl Arms {
+    /// All supported weapon styles.
+    pub const ALL: [Arms; 8] = [
+        Arms::Fists,
+        Arms::Blade,
+        Arms::Great,
+        Arms::Dual,
+        Arms::Staff,
+        Arms::Spear,
+        Arms::Dagger,
+        Arms::Hatchet,
+    ];
+
+    /// Whether both hands grip one shared hilt or shaft.
+    pub const fn is_two_handed(self) -> bool {
+        matches!(self, Arms::Great | Arms::Staff | Arms::Spear)
+    }
+
+    /// Distance (metres) from the right hand back along the shaft to the left hand.
+    pub const fn grip_spacing(self) -> f32 {
+        match self {
+            Arms::Great => 0.15,
+            Arms::Staff => 0.22,
+            Arms::Spear => 0.22,
+            _ => 0.0,
+        }
+    }
+
+    /// Typical strike point offset from the right hand grip along +Z (metres).
+    pub const fn tip_reach(self) -> f32 {
+        match self {
+            Arms::Fists => 0.0,
+            Arms::Blade => 0.58,
+            Arms::Great => 0.84,
+            Arms::Dual => 0.55,
+            Arms::Staff => 0.62,
+            Arms::Spear => 0.78,
+            Arms::Dagger => 0.24,
+            Arms::Hatchet => 0.40,
+        }
+    }
+
+    /// Total front blade/shaft length from the grip along +Z (metres).
+    pub const fn blade_length(self) -> f32 {
+        match self {
+            Arms::Fists => 0.0,
+            Arms::Blade => 0.85,
+            Arms::Great => 1.15,
+            Arms::Dual => 0.75,
+            Arms::Staff => 0.80,
+            Arms::Spear => 1.00,
+            Arms::Dagger => 0.30,
+            Arms::Hatchet => 0.50,
+        }
+    }
 }
 
 /// Something to do in a fight. `lead` is the hand or leg on the side of the
@@ -213,6 +280,8 @@ struct Begin {
     off: Vec3,
     /// The right hand, the blade and its back, in the chest's own axes.
     blade: Option<(Vec3, Vec3, Vec3)>,
+    /// The left hand, off-hand blade and its back (dual blades), in chest axes.
+    off_blade: Option<(Vec3, Vec3, Vec3)>,
 }
 
 /// How the move before left the body: what the hips still have of it, the
@@ -224,6 +293,7 @@ struct Carry {
     /// Collarbone, upper arm, forearm and hand, per side.
     arms: [[Quat; 4]; 2],
     blade: Quat,
+    off_blade: Option<Quat>,
 }
 
 /// Being on a path: leaves at `from`, is there from `on` to `hold`, back at
@@ -318,6 +388,8 @@ pub struct Move {
     cover: [Track<3>; 2],
     kick: Option<(usize, Reach, Track<1>)>,
     swing: Option<Swing>,
+    /// Off-hand blade swing for [`Arms::Dual`].
+    off_swing: Option<Swing>,
     begin: Option<Begin>,
     /// What the arms and the blade in the hand still have from the move
     /// before this one; it dies away with the wind-up.
@@ -351,6 +423,8 @@ pub struct Frame {
     pub place: Vec3,
     /// Grip and direction (+Z along the blade, +Y its back) of a blade.
     pub blade: Option<(Vec3, Quat)>,
+    /// Grip and direction of the left-hand blade when wielding [`Arms::Dual`].
+    pub off_blade: Option<(Vec3, Quat)>,
     /// The point that hits: knuckles, foot, knee or blade.
     pub striker: Vec3,
     /// What the limbs were asked for.
@@ -385,6 +459,11 @@ pub fn stance(arms: Arms, left_leads: bool) -> [Stand; 2] {
         Arms::Fists => (0.27, -0.25, 0.12),
         Arms::Blade => (0.26, -0.25, 0.10),
         Arms::Great => (0.27, -0.27, 0.13),
+        Arms::Dual => (0.26, -0.25, 0.12),
+        Arms::Staff => (0.28, -0.28, 0.14),
+        Arms::Spear => (0.30, -0.30, 0.14),
+        Arms::Dagger => (0.24, -0.22, 0.11),
+        Arms::Hatchet => (0.26, -0.24, 0.12),
     };
     let front = |s: f32| Stand { ball: Vec3::new(wide * s, 0.025, ahead + 0.05), yaw: -8.0 * s };
     let rear = |s: f32| Stand { ball: Vec3::new((wide + 0.02) * s, 0.025, back + 0.05), yaw: 42.0 * s };
@@ -401,6 +480,11 @@ fn guard_turn(arms: Arms) -> (f32, f32) {
         Arms::Fists => (-38.0, -28.0),
         Arms::Blade => (-20.0, -10.0),
         Arms::Great => (-26.0, -14.0),
+        Arms::Dual => (-22.0, -12.0),
+        Arms::Staff => (-32.0, -18.0),
+        Arms::Spear => (-36.0, -22.0),
+        Arms::Dagger => (-30.0, -20.0),
+        Arms::Hatchet => (-24.0, -14.0),
     }
 }
 
@@ -410,25 +494,54 @@ fn guard_hands(arms: Arms) -> [Vec3; 2] {
         Arms::Fists => [Vec3::new(0.10, 0.25, 0.36), Vec3::new(-0.10, 0.22, 0.24)],
         Arms::Blade => [Vec3::new(0.21, -0.02, 0.20), Vec3::new(-0.19, -0.03, 0.35)],
         Arms::Great => [Vec3::new(0.00, -0.14, 0.27), Vec3::new(-0.03, -0.06, 0.34)],
+        Arms::Dual => [Vec3::new(0.22, 0.00, 0.30), Vec3::new(-0.20, -0.02, 0.34)],
+        Arms::Staff => [Vec3::new(-0.02, -0.14, 0.23), Vec3::new(-0.11, -0.02, 0.44)],
+        Arms::Spear => [Vec3::new(0.00, -0.14, 0.21), Vec3::new(-0.11, -0.04, 0.45)],
+        Arms::Dagger => [Vec3::new(0.18, 0.06, 0.26), Vec3::new(-0.16, 0.02, 0.34)],
+        Arms::Hatchet => [Vec3::new(0.21, 0.02, 0.22), Vec3::new(-0.19, 0.00, 0.33)],
     }
 }
 
 /// How far ahead of the feet's middle a blow lands without a step.
 pub fn reach(blow: Blow, arms: Arms) -> f32 {
-    match blow {
-        Blow::Straight { lead: true } => 0.84,
-        Blow::Straight { lead: false } => 0.86,
-        Blow::Hook { .. } => 0.58,
-        Blow::Uppercut { .. } => 0.52,
-        Blow::Overhand => 0.74,
-        Blow::Knee => 0.55,
-        Blow::FrontKick => 1.05,
-        Blow::RoundKick => 0.98,
-        Blow::SideKick => 1.02,
-        Blow::Cut { .. } => if arms == Arms::Great { 1.55 } else { 1.30 },
-        Blow::Thrust => if arms == Arms::Great { 1.45 } else { 1.30 },
-        Blow::Spin { .. } => if arms == Arms::Great { 1.50 } else { 1.25 },
-        Blow::Leap => if arms == Arms::Great { 1.95 } else { 1.70 },
+    match (blow, arms) {
+        (Blow::Straight { lead: true }, _) => 0.84,
+        (Blow::Straight { lead: false }, _) => 0.86,
+        (Blow::Hook { .. }, _) => 0.58,
+        (Blow::Uppercut { .. }, _) => 0.52,
+        (Blow::Overhand, _) => 0.74,
+        (Blow::Knee, _) => 0.55,
+        (Blow::FrontKick, _) => 1.05,
+        (Blow::RoundKick, _) => 0.98,
+        (Blow::SideKick, _) => 1.02,
+        (Blow::Cut { .. }, Arms::Great) => 1.55,
+        (Blow::Cut { .. }, Arms::Dual) => 1.22,
+        (Blow::Cut { .. }, Arms::Staff) => 1.40,
+        (Blow::Cut { .. }, Arms::Spear) => 1.52,
+        (Blow::Cut { .. }, Arms::Dagger) => 0.92,
+        (Blow::Cut { .. }, Arms::Hatchet) => 1.08,
+        (Blow::Cut { .. }, _) => 1.30,
+        (Blow::Thrust, Arms::Great) => 1.45,
+        (Blow::Thrust, Arms::Dual) => 1.22,
+        (Blow::Thrust, Arms::Staff) => 1.42,
+        (Blow::Thrust, Arms::Spear) => 1.65,
+        (Blow::Thrust, Arms::Dagger) => 0.96,
+        (Blow::Thrust, Arms::Hatchet) => 1.04,
+        (Blow::Thrust, _) => 1.30,
+        (Blow::Spin { .. }, Arms::Great) => 1.50,
+        (Blow::Spin { .. }, Arms::Dual) => 1.20,
+        (Blow::Spin { .. }, Arms::Staff) => 1.40,
+        (Blow::Spin { .. }, Arms::Spear) => 1.48,
+        (Blow::Spin { .. }, Arms::Dagger) => 0.92,
+        (Blow::Spin { .. }, Arms::Hatchet) => 1.08,
+        (Blow::Spin { .. }, _) => 1.25,
+        (Blow::Leap, Arms::Great) => 1.95,
+        (Blow::Leap, Arms::Dual) => 1.62,
+        (Blow::Leap, Arms::Staff) => 1.80,
+        (Blow::Leap, Arms::Spear) => 1.90,
+        (Blow::Leap, Arms::Dagger) => 1.32,
+        (Blow::Leap, Arms::Hatchet) => 1.48,
+        (Blow::Leap, _) => 1.70,
         _ => 0.0,
     }
 }
@@ -472,13 +585,15 @@ impl Move {
             crouch: was.crouch.at(t)[0],
             off: face * (was.lunge * was.aiming(t) + third(&was.give.at(t), G_ROOT)),
             blade: f.blade.map(|(_, q)| (cq.inverse() * (f.globals.pos[j("RightHand")] - cp), cq.inverse() * q * Vec3::Z, cq.inverse() * q * Vec3::Y)),
+            off_blade: f.off_blade.map(|(_, q)| (cq.inverse() * (f.globals.pos[j("LeftHand")] - cp), cq.inverse() * q * Vec3::Z, cq.inverse() * q * Vec3::Y)),
         };
         let mut m = Self::written(blow, was.arms, target, was.ends_left, Some(feet), Some(begin));
         let mut g = Frame::default();
         m.at(0.0, 0.0, &sk, &rig, &mut g);
         let arms = ["Left", "Right"].map(|side| ARM_JOINTS.map(|n| f.rot[j(&format!("{side}{n}"))]));
         let blade = f.globals.rot[j("RightHand")].inverse() * f.blade.map_or(Quat::IDENTITY, |b| b.1);
-        m.carry = Some(Carry { root: face * (f.root - place) - g.root, hips: short_way(face * f.rot[0] * g.rot[0].inverse()), arms, blade });
+        let off_blade = f.off_blade.map(|b| f.globals.rot[j("LeftHand")].inverse() * b.1);
+        m.carry = Some(Carry { root: face * (f.root - place) - g.root, hips: short_way(face * f.rot[0] * g.rot[0].inverse()), arms, blade, off_blade });
         m
     }
 
@@ -540,6 +655,7 @@ impl Move {
             cover: Default::default(),
             kick: None,
             swing: None,
+            off_swing: None,
             begin: None,
             carry: None,
             head: Track::new(&[(0.0, [0.0; 3])]),
@@ -719,12 +835,32 @@ impl Move {
             (Blow::RoundKick, _) => (0.42, 0.50, 1.02),
             (Blow::SideKick, _) => (0.42, 0.47, 0.98),
             (Blow::Cut { .. }, Arms::Great) => (0.46, 0.62, 1.12),
+            (Blow::Cut { .. }, Arms::Dual) => (0.27, 0.38, 0.70),
+            (Blow::Cut { .. }, Arms::Staff) => (0.35, 0.48, 0.88),
+            (Blow::Cut { .. }, Arms::Spear) => (0.38, 0.52, 0.94),
+            (Blow::Cut { .. }, Arms::Dagger) => (0.20, 0.28, 0.54),
+            (Blow::Cut { .. }, Arms::Hatchet) => (0.33, 0.45, 0.82),
             (Blow::Cut { .. }, _) => (0.31, 0.43, 0.80),
             (Blow::Thrust, Arms::Great) => (0.40, 0.46, 0.92),
+            (Blow::Thrust, Arms::Dual) => (0.24, 0.29, 0.60),
+            (Blow::Thrust, Arms::Staff) => (0.30, 0.36, 0.74),
+            (Blow::Thrust, Arms::Spear) => (0.30, 0.37, 0.78),
+            (Blow::Thrust, Arms::Dagger) => (0.18, 0.23, 0.48),
+            (Blow::Thrust, Arms::Hatchet) => (0.26, 0.32, 0.66),
             (Blow::Thrust, _) => (0.28, 0.33, 0.70),
             (Blow::Spin { .. }, Arms::Great) => (0.78, 0.94, 1.46),
+            (Blow::Spin { .. }, Arms::Dual) => (0.56, 0.68, 1.04),
+            (Blow::Spin { .. }, Arms::Staff) => (0.64, 0.78, 1.20),
+            (Blow::Spin { .. }, Arms::Spear) => (0.68, 0.82, 1.28),
+            (Blow::Spin { .. }, Arms::Dagger) => (0.46, 0.56, 0.88),
+            (Blow::Spin { .. }, Arms::Hatchet) => (0.60, 0.73, 1.12),
             (Blow::Spin { .. }, _) => (0.62, 0.75, 1.16),
             (Blow::Leap, Arms::Great) => (0.80, 0.94, 1.56),
+            (Blow::Leap, Arms::Dual) => (0.64, 0.76, 1.24),
+            (Blow::Leap, Arms::Staff) => (0.72, 0.85, 1.38),
+            (Blow::Leap, Arms::Spear) => (0.76, 0.89, 1.46),
+            (Blow::Leap, Arms::Dagger) => (0.52, 0.62, 1.02),
+            (Blow::Leap, Arms::Hatchet) => (0.66, 0.78, 1.28),
             (Blow::Leap, _) => (0.72, 0.84, 1.38),
             (Blow::Block, _) => (0.10, 0.30, 0.52),
             (Blow::Slip { .. }, _) => (0.15, 0.25, 0.50),
@@ -733,7 +869,10 @@ impl Move {
                 let far = (left.hypot(ahead) - 0.8).max(0.0);
                 (0.18 + 0.07 * far, 0.26 + 0.10 * far, 0.46 + 0.14 * far)
             }
-            (Blow::Hurt { power, .. }, _) => (0.07, 0.13, 0.42 + 0.45 * power),
+            (Blow::Hurt { power, .. }, _) => {
+                let p = power.clamp(0.0, 1.0);
+                (0.065, 0.14, 0.44 + 0.50 * p)
+            }
         };
         (self.hit, self.through, self.end) = (hit, through, end);
         let step = (to.ahead - reach(blow, self.arms)).clamp(-0.25, if blow == Blow::Leap { 1.2 } else { 0.75 });
@@ -1037,6 +1176,7 @@ impl Move {
         let (t, th) = (self.hit, self.through);
         let (up, left) = angle.to_radians().sin_cos();
         let great = self.arms == Arms::Great;
+        let two_hand = self.arms.is_two_handed();
         let edge = if up > 0.8 {
             -Vec3::new(left, up, 0.0)
         } else {
@@ -1044,9 +1184,9 @@ impl Move {
         };
         // The leg on the side the blade comes from steps through.
         let from_right = left > -0.35;
-        let wants_left = if great || !from_right { !from_right && great } else { false };
+        let wants_left = if two_hand || !from_right { !from_right && two_hand } else { false };
         let by = Vec3::Z * step.max(-0.05);
-        let flips = if great { self.left_leads == from_right } else { from_right && self.left_leads != wants_left };
+        let flips = if two_hand { self.left_leads == from_right } else { from_right && self.left_leads != wants_left };
         if flips {
             self.pass(by, 0.30 * t, t - 0.01, 0.06);
         } else {
@@ -1059,33 +1199,75 @@ impl Move {
         let first = if flips { 0.5 + (starts - 0.5) * 0.92 } else { 0.5 - (starts - 0.5) * 0.5 };
         self.weight = track1(&[(0.0, 0.5), (0.38 * t, first), (t, on(0.55)), (th, on(0.62)), (self.end, 0.5)]);
         // Sideways part turns the body, the downward part bends it.
-        let big = if great { 1.15 } else { 1.0 };
+        let big = match self.arms {
+            Arms::Great => 1.15,
+            Arms::Staff => 1.12,
+            Arms::Spear => 1.10,
+            Arms::Hatchet => 1.22,
+            Arms::Dagger => 0.88,
+            Arms::Dual => 1.02,
+            _ => 1.0,
+        };
         // One hand reaches further round than two on a grip.
-        let (h, c) = (left * big, left * if great { big } else { 1.30 });
+        let (h, c) = (left * big, left * if two_hand { big } else { 1.30 * big });
         let down = -up;
+        let chop_extra = if self.arms == Arms::Hatchet { 6.0 * down.max(0.0) } else { 0.0 };
         self.body(
             &[(0.45 * t, [-42.0 * h, -3.0 * down, 0.0]), (0.92 * t, [8.0 * h, 6.0 * down.max(0.0), 0.0]), (th, [30.0 * h, 9.0 * down.max(0.0), 0.0])],
-            &[(0.52 * t, [-62.0 * c, -9.0 * down + 2.0, -5.0 * left]), (t, [14.0 * c, 13.0 * down.max(0.0) + 6.0, 2.0 * left]), (th, [50.0 * c, 24.0 * down.max(0.0) + 6.0, 5.0 * left])],
+            &[(0.52 * t, [-62.0 * c, -9.0 * down + 2.0 - chop_extra * 0.6, -5.0 * left]), (t, [14.0 * c, 13.0 * down.max(0.0) + 6.0 + chop_extra, 2.0 * left]), (th, [50.0 * c, 24.0 * down.max(0.0) + 6.0 + chop_extra, 5.0 * left])],
         );
         self.crouch = track1(&[(0.0, 0.0), (0.45 * t, 0.02 + 0.06 * up.max(0.0)), (t, 0.04 + 0.05 * down.max(0.0)), (th, 0.05 + 0.08 * down.max(0.0)), (self.end, 0.0)]);
         // The hands lead, the blade lags and overtakes them after the target.
-        let (load, wind) = if great { (-96.0, -142.0) } else { (-96.0, -148.0 + 16.0 * up.max(0.0)) };
-        // Shortly before the target, and past it.
-        let (near, late, on_by, past) = if great { (-44.0, -78.0, 50.0, 92.0) } else { (-45.0, -92.0, 60.0 - 14.0 * up.max(0.0), 112.0) };
-        let far = if great { 0.47 } else { 0.56 - 0.04 * up.max(0.0) };
+        let (load, wind, near, late, on_by, past, far) = match self.arms {
+            Arms::Great => (-96.0, -142.0, -44.0, -78.0, 50.0, 92.0, 0.47),
+            Arms::Staff => (-88.0, -118.0 + 18.0 * up.abs(), -40.0, -68.0, 48.0, 84.0, 0.54),
+            Arms::Spear => (-88.0, -118.0 + 18.0 * up.abs(), -40.0, -68.0, 48.0, 84.0, 0.54),
+            Arms::Dagger => (-76.0, -118.0 + 12.0 * up.max(0.0), -36.0, -68.0, 46.0 - 10.0 * up.max(0.0), 86.0, 0.44 - 0.03 * up.max(0.0)),
+            Arms::Hatchet => (-94.0 + 14.0 * up.max(0.0), -136.0 + 18.0 * up.max(0.0), -46.0, -90.0, 58.0 - 12.0 * up.max(0.0), 104.0, 0.61 - 0.03 * up.max(0.0)),
+            Arms::Dual => (-92.0, -140.0 + 14.0 * up.max(0.0), -42.0, -84.0, 56.0 - 12.0 * up.max(0.0), 102.0, 0.56 - 0.04 * up.max(0.0)),
+            _ => (-96.0, -148.0 + 16.0 * up.max(0.0), -45.0, -92.0, 60.0 - 14.0 * up.max(0.0), 112.0, 0.56 - 0.04 * up.max(0.0)),
+        };
+        let _ = great;
+        let r0 = match self.arms {
+            Arms::Staff | Arms::Spear => 0.43,
+            Arms::Hatchet => 0.42,
+            Arms::Dual => 0.35,
+            _ => 0.30,
+        };
         self.swing = Some(Swing {
             across: Vec3::new(left, up, 0.0),
             edge,
             hands: track1(&[(0.52 * t, load), (0.80 * t, near), (t, 2.0), (th, on_by)]),
             blade: track1(&[(0.52 * t, wind), (0.80 * t, late), (t, 0.0), (th, past)]),
-            radius: track1(&[(0.52 * t, 0.30), (0.80 * t, far * 0.92), (t, far), (th, 0.40)]),
+            radius: track1(&[(0.52 * t, r0), (0.80 * t, far * 0.92), (t, far), (th, 0.40)]),
             on: Window::new(0.0, 0.52 * t, th, self.end - 0.04),
             line: None,
             point: Vec3::ZERO,
         });
+        if self.arms == Arms::Dual {
+            // Twin cross-slash: the off-hand blade mirrors or trails tightly
+            // inside the opposite quadrant so both blades work in rhythm.
+            let off_across = Vec3::new(-left * 0.40, up * 0.60 - 0.14 * (1.0 - up.abs()), 0.0).normalize_or(Vec3::NEG_X);
+            let off_edge = if off_across.y > 0.8 { -off_across } else { Vec3::new(off_across.x, off_across.y.min(0.1), 0.0).normalize() };
+            self.off_swing = Some(Swing {
+                across: off_across,
+                edge: off_edge,
+                hands: track1(&[(0.48 * t, -38.0), (0.78 * t, -16.0), (t, 10.0), (th, 36.0)]),
+                blade: track1(&[(0.48 * t, -68.0), (0.78 * t, -40.0), (t, 14.0), (th, 58.0)]),
+                radius: track1(&[(0.48 * t, 0.42), (0.78 * t, 0.46), (t, 0.48), (th, 0.42)]),
+                on: Window::new(0.0, 0.48 * t, th, self.end - 0.04),
+                line: None,
+                point: Vec3::ZERO,
+            });
+        }
         // Aim the height of the pivot at the target.
-        self.head = Track::new(&[(0.0, [0.0, p.y - 1.25, p.x])]);
-        if !great {
+        let dy = match self.arms {
+            Arms::Staff | Arms::Spear => (p.y - 1.25).clamp(-0.14, 0.14),
+            Arms::Dual | Arms::Hatchet => (p.y - 1.25).max(-0.14),
+            _ => p.y - 1.25,
+        };
+        self.head = Track::new(&[(0.0, [0.0, dy, p.x])]);
+        if !two_hand && self.arms != Arms::Dual {
             // The free hand counterbalances.
             self.cover[L] = Track::new(&[(0.1 * t, [0.0; 3]), (0.5 * t, [-0.06, 0.06, 0.10]), (th, [0.14, -0.02, -0.14]), (self.end - 0.05, [0.0; 3])]);
         }
@@ -1095,7 +1277,7 @@ impl Move {
     /// goes round it in the air.
     fn spin(&mut self, s: f32, p: Vec3, step: f32) {
         let (t, th, end) = (self.hit, self.through, self.end);
-        let great = self.arms == Arms::Great;
+        let two_hand = self.arms.is_two_handed();
         let (front, rear) = (self.lead(), 1 - self.lead());
         // A step ahead to turn on, then round.
         let by = Vec3::Z * (step + 0.10).max(0.0);
@@ -1117,24 +1299,48 @@ impl Move {
         }
         self.crouch = track1(&[(0.0, 0.0), (0.22 * t, 0.07), (0.6 * t, 0.05), (t, 0.09), (th, 0.10), (end, 0.0)]);
         // The blade stays behind the turning body and catches up at the end.
-        let far = if great { 0.46 } else { 0.52 };
+        let far = match self.arms {
+            Arms::Great => 0.46,
+            Arms::Staff | Arms::Spear => 0.49,
+            Arms::Dagger => 0.42,
+            _ if two_hand => 0.47,
+            _ => 0.52,
+        };
+        let (r0, r1, h0) = match self.arms {
+            Arms::Staff | Arms::Spear => (0.41, 0.43, -82.0),
+            Arms::Hatchet => (0.40, 0.42, -78.0),
+            _ => (0.36, 0.40, -88.0),
+        };
         self.swing = Some(Swing {
             across: Vec3::X * s,
             edge: Vec3::X * s,
-            hands: track1(&[(0.22 * t, -88.0), (0.45 * t, 48.0), (0.70 * t, 200.0), (0.88 * t, 312.0), (t, 362.0), (th, 408.0)]),
+            hands: track1(&[(0.22 * t, h0), (0.45 * t, 48.0), (0.70 * t, 200.0), (0.88 * t, 312.0), (t, 362.0), (th, 408.0)]),
             blade: track1(&[(0.22 * t, -135.0), (0.45 * t, 0.0), (0.70 * t, 155.0), (0.88 * t, 280.0), (t, 360.0), (th, 442.0)]),
-            radius: track1(&[(0.22 * t, 0.32), (0.45 * t, 0.38), (0.88 * t, far * 0.92), (t, far), (th, 0.40)]),
+            radius: track1(&[(0.22 * t, r0), (0.45 * t, r1), (0.88 * t, far * 0.92), (t, far), (th, 0.40)]),
             on: Window::new(0.0, 0.22 * t, th, end - 0.04),
             line: None,
             point: Vec3::ZERO,
         });
+        if self.arms == Arms::Dual {
+            // Dual whirlwind: off-hand blade whips smoothly on the opposite beat.
+            self.off_swing = Some(Swing {
+                across: Vec3::X * s,
+                edge: Vec3::X * s,
+                hands: track1(&[(0.22 * t, -70.0), (0.45 * t, 68.0), (0.70 * t, 218.0), (0.88 * t, 330.0), (t, 378.0), (th, 420.0)]),
+                blade: track1(&[(0.22 * t, -110.0), (0.45 * t, 25.0), (0.70 * t, 178.0), (0.88 * t, 300.0), (t, 382.0), (th, 456.0)]),
+                radius: track1(&[(0.22 * t, 0.30), (0.45 * t, 0.36), (0.88 * t, 0.44), (t, 0.46), (th, 0.36)]),
+                on: Window::new(0.0, 0.22 * t, th, end - 0.04),
+                line: None,
+                point: Vec3::ZERO,
+            });
+        }
         self.head = Track::new(&[(0.0, [0.0, p.y - 1.25, p.x])]);
     }
 
     /// Off both feet, the blade behind the head, and down with the landing.
     fn leap(&mut self, p: Vec3, step: f32) {
         let (t, th, end) = (self.hit, self.through, self.end);
-        let great = self.arms == Arms::Great;
+        let two_hand = self.arms.is_two_handed();
         // `reach` counts 0.40 m of the jump.
         let by = Vec3::Z * (step + 0.40);
         let (front, rear) = (self.lead(), 1 - self.lead());
@@ -1149,35 +1355,69 @@ impl Move {
             &[(0.32 * t, [-20.0, 26.0, 0.0]), (0.72 * t, [-16.0, -14.0, 0.0]), (t, [8.0, 26.0, 0.0]), (th, [10.0, 40.0, 0.0])],
         );
         self.crouch = track1(&[(0.0, 0.0), (0.30 * t, 0.17), (0.46 * t, -0.03), (0.70 * t, -0.36), (t - 0.05, 0.0), (th, 0.17), (th + 0.12, 0.17), (end, 0.0)]);
-        let far = if great { 0.47 } else { 0.54 };
-        self.swing = Some(Swing {
+        let far = match self.arms {
+            Arms::Great => 0.47,
+            Arms::Staff | Arms::Spear => 0.45,
+            Arms::Dagger => 0.44,
+            _ if two_hand => 0.47,
+            _ => 0.54,
+        };
+        let (h_wind, b_wind, r_wind) = if matches!(self.arms, Arms::Hatchet | Arms::Dual) { (-76.0, -106.0, 0.37) } else { (-84.0, -120.0, 0.32) };
+        let swing_leap = Swing {
             across: Vec3::NEG_Y,
             edge: Vec3::Y,
-            hands: track1(&[(0.62 * t, -84.0), (0.85 * t, -52.0), (t, 2.0), (th, 44.0)]),
-            blade: track1(&[(0.62 * t, -120.0), (0.85 * t, -92.0), (t, 0.0), (th, 62.0)]),
-            radius: track1(&[(0.62 * t, 0.32), (0.85 * t, far * 0.92), (t, far), (th, 0.42)]),
+            hands: track1(&[(0.62 * t, h_wind), (0.85 * t, -50.0), (t, 2.0), (th, 44.0)]),
+            blade: track1(&[(0.62 * t, b_wind), (0.85 * t, -86.0), (t, 0.0), (th, 62.0)]),
+            radius: track1(&[(0.62 * t, r_wind), (0.85 * t, far * 0.92), (t, far), (th, 0.42)]),
             on: Window::new(0.08 * t, 0.60 * t, th + 0.08, end - 0.04),
             line: None,
             point: Vec3::ZERO,
-        });
+        };
+        if self.arms == Arms::Dual {
+            // Double downward X-slash: both blades come down together from overhead.
+            let off_leap = Swing {
+                across: Vec3::new(-0.32, -0.947, 0.0).normalize(),
+                edge: Vec3::new(0.32, 0.947, 0.0).normalize(),
+                hands: track1(&[(0.62 * t, -66.0), (0.85 * t, -42.0), (t, 2.0), (th, 42.0)]),
+                blade: track1(&[(0.62 * t, -94.0), (0.85 * t, -76.0), (t, 0.0), (th, 58.0)]),
+                radius: track1(&[(0.62 * t, 0.42), (0.85 * t, far * 0.92), (t, far), (th, 0.42)]),
+                on: swing_leap.on,
+                line: None,
+                point: Vec3::ZERO,
+            };
+            self.off_swing = Some(off_leap);
+        }
+        self.swing = Some(swing_leap);
         self.head = Track::new(&[(0.0, [0.0, p.y - 1.25, p.x])]);
     }
 
     fn thrust(&mut self, p: Vec3, step: f32) {
         let (t, th) = (self.hit, self.through);
         self.shuffle(Vec3::Z * step);
-        let great = self.arms == Arms::Great;
-        // With both hands on the grip the chest stays nearly square.
-        let c = if great { [-16.0, 2.0, 2.0] } else { [-44.0, 34.0, 36.0] };
+        let two_hand = self.arms.is_two_handed();
+        let spear = self.arms == Arms::Spear;
+        // With both hands on the grip the chest stays nearly square; a spear drives deeper.
+        let c = if spear { [-22.0, 12.0, 14.0] } else if two_hand { [-16.0, 2.0, 2.0] } else if self.arms == Arms::Dual { [-28.0, 10.0, 12.0] } else { [-44.0, 34.0, 36.0] };
         let ends = if self.ends_left { 1.0 } else { 0.0 };
-        self.weight = track1(&[(0.0, 0.5), (0.4 * t, 0.5 - (ends - 0.5) * 0.4), (t, 0.5 + (ends - 0.5) * 0.8), (th, 0.5 + (ends - 0.5) * 0.8), (self.end, 0.5)]);
-        self.body(&[(0.42 * t, [-34.0, 2.0, 0.0]), (0.9 * t, [22.0, 6.0, 0.0]), (th, [24.0, 6.0, 0.0])],
-            &[(0.48 * t, [c[0], 3.0, 0.0]), (t, [c[1], 14.0, 0.0]), (th, [c[2], 14.0, 0.0])]);
-        self.crouch = track1(&[(0.0, 0.0), (0.45 * t, 0.03), (t, 0.09), (th, 0.09), (self.end, 0.0)]);
-        let blade = if great { 0.84 } else { 0.58 };
+        let drive = if spear { 0.92 } else { 0.8 };
+        self.weight = track1(&[(0.0, 0.5), (0.4 * t, 0.5 - (ends - 0.5) * 0.4), (t, 0.5 + (ends - 0.5) * drive), (th, 0.5 + (ends - 0.5) * drive), (self.end, 0.5)]);
+        let lean = if spear { 18.0 } else { 14.0 };
+        self.body(&[(0.42 * t, [-34.0, 2.0, 0.0]), (0.9 * t, [22.0, 6.0 + if spear { 2.0 } else { 0.0 }, 0.0]), (th, [24.0, 6.0 + if spear { 2.0 } else { 0.0 }, 0.0])],
+            &[(0.48 * t, [c[0], 3.0, 0.0]), (t, [c[1], lean, 0.0]), (th, [c[2], lean, 0.0])]);
+        self.crouch = track1(&[(0.0, 0.0), (0.45 * t, 0.03), (t, if spear { 0.12 } else { 0.09 }), (th, if spear { 0.12 } else { 0.09 }), (self.end, 0.0)]);
+        let blade = self.arms.tip_reach();
         let z = step * 0.5;
+        let start = if matches!(self.arms, Arms::Staff | Arms::Spear) {
+            [-0.08, 1.12, z + 0.30]
+        } else if two_hand {
+            [-0.10, 1.12, z + 0.20]
+        } else if self.arms == Arms::Dagger {
+            [-0.18, 1.16, z + 0.12]
+        } else {
+            [-0.20, 1.12, z + 0.02]
+        };
         let line = Track::new(&[
-            (0.48 * t, if great { [-0.10, 1.12, z + 0.20] } else { [-0.20, 1.12, z + 0.02] }),
+            (0.48 * t, start),
             (t, (p - Vec3::Z * (blade - 0.08)).to_array()),
             (th, (p - Vec3::Z * (blade - 0.08)).to_array()),
         ]);
@@ -1191,6 +1431,24 @@ impl Move {
             line: Some(line),
             point: Vec3::Z,
         });
+        if self.arms == Arms::Dual {
+            // Twin forward stab: off-hand blade drives alongside the right blade.
+            let off_line = Track::new(&[
+                (0.46 * t, [0.20, 1.12, z + 0.08]),
+                (t, (p + Vec3::new(0.11, -0.02, -(blade - 0.08))).to_array()),
+                (th, (p + Vec3::new(0.11, -0.02, -(blade - 0.08))).to_array()),
+            ]);
+            self.off_swing = Some(Swing {
+                across: Vec3::NEG_X,
+                edge: Vec3::NEG_Y,
+                hands: Track::default(),
+                blade: Track::default(),
+                radius: Track::default(),
+                on: Window::new(0.0, 0.46 * t, th, self.end - 0.04),
+                line: Some(off_line),
+                point: Vec3::new(-0.08, 0.0, 1.0),
+            });
+        }
     }
 
     fn block(&mut self, p: Vec3) {
@@ -1208,8 +1466,16 @@ impl Move {
             }
             return;
         }
-        // The blade across, hilt on the right; it gives a little.
-        let hold = Vec3::new(-0.24, p.y - 0.03, 0.42);
+        // The weapon across; dual blades cross in an X, staff braces horizontally,
+        // spear angles its shaft, dagger takes a tight parry, hatchet lifts its haft.
+        let (hold, point) = match self.arms {
+            Arms::Dual => (Vec3::new(-0.18, p.y - 0.06, 0.40), Vec3::new(0.72, 0.65, 0.24)),
+            Arms::Staff => (Vec3::new(-0.16, p.y - 0.04, 0.40), Vec3::new(0.96, 0.14, 0.22)),
+            Arms::Spear => (Vec3::new(-0.18, p.y - 0.04, 0.40), Vec3::new(0.86, 0.44, 0.26)),
+            Arms::Dagger => (Vec3::new(-0.16, p.y - 0.02, 0.36), Vec3::new(0.68, 0.70, 0.22)),
+            Arms::Hatchet => (Vec3::new(-0.20, p.y - 0.04, 0.38), Vec3::new(0.64, 0.74, 0.20)),
+            _ => (Vec3::new(-0.24, p.y - 0.03, 0.42), Vec3::new(0.90, 0.40, 0.16)),
+        };
         self.swing = Some(Swing {
             across: Vec3::X,
             edge: Vec3::NEG_Y,
@@ -1218,8 +1484,21 @@ impl Move {
             radius: Track::default(),
             on: Window::new(0.0, t, th, self.end - 0.02),
             line: Some(Track::new(&[(t, hold.to_array()), (0.5 * (t + th), (hold - Vec3::Z * 0.05).to_array()), (th, hold.to_array())])),
-            point: Vec3::new(0.90, 0.40, 0.16),
+            point,
         });
+        if self.arms == Arms::Dual {
+            let off_hold = Vec3::new(0.18, p.y - 0.06, 0.44);
+            self.off_swing = Some(Swing {
+                across: Vec3::NEG_X,
+                edge: Vec3::NEG_Y,
+                hands: Track::default(),
+                blade: Track::default(),
+                radius: Track::default(),
+                on: Window::new(0.0, t, th, self.end - 0.02),
+                line: Some(Track::new(&[(t, off_hold.to_array()), (0.5 * (t + th), (off_hold - Vec3::Z * 0.05).to_array()), (th, off_hold.to_array())])),
+                point: Vec3::new(-0.72, 0.65, 0.24),
+            });
+        }
     }
 
     // ------------------------------------------------------------ getting away
@@ -1260,32 +1539,86 @@ impl Move {
     fn hurt(&mut self, way: Vec3, height: f32, power: f32) {
         let (t, th, end) = (self.hit, self.through, self.end);
         let way = way.normalize_or(Vec3::NEG_Z);
+        let p = power.clamp(0.0, 1.0);
         let (h, c) = self.base();
-        // 0 at the belly, 1 at the head.
-        let high = ((height - 1.05) / 0.5).clamp(0.0, 1.0);
-        let a = 12.0 + 26.0 * power;
-        // The body folds round a low blow and is thrown back by a high one.
-        let fold = way.z * a * high - (1.0 - high) * a * way.z.abs() * -1.0;
-        let twist = way.x * a * 0.8;
-        self.body(&[(t * 1.4, [h[0] + twist * 0.4, fold * 0.25, way.x * a * 0.2]), (th * 1.3, [h[0] + twist * 0.3, fold * 0.2, way.x * a * 0.15])],
-            &[(t, [c[0] + twist, fold, way.x * a * 0.8]), (th, [c[0] + twist * 0.9, fold * 0.95, way.x * a * 0.75]), (th + 0.4 * (end - th), [c[0], fold.abs() * 0.3 + 4.0, 0.0])]);
-        self.head = Track::new(&[(0.0, [0.0; 3]), (t * 0.8, [way.x * a * 0.9 * high, way.z * a * 1.3 * high, 1.0]), (th, [way.x * a * 0.5 * high, way.z * a * 0.4, 1.0]), (end - 0.05, [0.0; 3])]);
-        self.crouch = track1(&[(0.0, 0.0), (t, 0.02 + 0.05 * power), (th + 0.05, 0.05 + 0.09 * power), (end, 0.0)]);
+        // Continuous height bands:
+        //   high -> head/jaw snapback & wide guard break
+        //   mid  -> gut/ribs jackknife fold & inward arm clutch
+        //   low  -> leg/knee buckle with deep hip drop & defensive hunch
+        let high = ((height - 1.20) / 0.38).clamp(0.0, 1.0);
+        let low = ((1.10 - height) / 0.45).clamp(0.0, 1.0);
+        let mid = (1.0 - high - low).max(0.0);
+        let a = 14.0 + 36.0 * p;
+        // High blows whip the chest back along `way.z`; gut and low blows fold
+        // the torso forward regardless of side.
+        let fold = way.z * a * (1.08 * high) + a * (0.95 * mid + 0.58 * low) * way.z.abs().max(0.35);
+        let twist = way.x * a * (0.95 - 0.25 * low);
+        let side_lean = way.x * a * (0.90 * high + 0.65 * mid + 0.45 * low);
+        // Stronger hip recoil, drop and twist (especially on low/heavy hits).
+        let hip_twist = twist * (0.45 + 0.20 * low);
+        let hip_pitch = fold * 0.32 + 8.0 * p * low;
+        let hip_side = way.x * a * (0.28 + 0.15 * low);
+        let rebound_t = th + 0.42 * (end - th);
+        self.body(
+            &[
+                (t * 1.35, [h[0] + hip_twist, hip_pitch, hip_side]),
+                (th * 1.30, [h[0] + hip_twist * 0.80, hip_pitch * 0.85, hip_side * 0.78]),
+                (rebound_t, [h[0] + hip_twist * 0.15, hip_pitch.abs() * 0.18, 0.0]),
+            ],
+            &[
+                (t, [c[0] + twist, fold, side_lean]),
+                (th, [c[0] + twist * 0.92, fold * 0.96, side_lean * 0.92]),
+                (rebound_t, [c[0] + twist * 0.12, fold.abs() * 0.28 + 4.0 * p, 0.0]),
+            ],
+        );
+        // Head whips sharply ahead of the chest on high hits and snaps with
+        // impact direction on body hits too.
+        let head_amp = 0.45 + 1.15 * high;
+        self.head = Track::new(&[
+            (0.0, [0.0; 3]),
+            (t * 0.74, [way.x * a * 1.05 * head_amp, way.z * a * 1.45 * head_amp, 1.0]),
+            (th * 1.05, [way.x * a * 0.62 * head_amp, way.z * a * 0.52 * head_amp, 1.0]),
+            (rebound_t, [way.x * a * 0.12, way.z * a * -0.10, 0.5]),
+            (end - 0.05, [0.0; 3]),
+        ]);
+        // Deep hip drop on heavy blows and low leg hits.
+        let drop_peak = 0.03 + 0.07 * p + 0.06 * p * low;
+        let drop_hold = 0.06 + 0.11 * p + 0.09 * p * low;
+        self.crouch = track1(&[(0.0, 0.0), (t, drop_peak), (th + 0.05, drop_hold), (rebound_t, drop_hold * 0.42), (end, 0.0)]);
+        // Guard break / arm flail: high hits blow the hands wide and back,
+        // gut/low hits draw them down & inward while keeping weapons clear of
+        // the body.
+        let armed = self.arms != Arms::Fists;
+        let two_hand = self.arms.is_two_handed();
+        let flail = if two_hand { 0.72 } else if armed { 0.85 } else { 1.15 };
         for (k, s) in [(L, 1.0), (R, -1.0)] {
-            // Hands fly out, or clutch at the belly.
-            let out = [0.08 * s * power * high, -0.10 * power, 0.10 * power * high - 0.10 * (1.0 - high)];
-            self.cover[k] = Track::new(&[(0.0, [0.0; 3]), (t + 0.03, out), (th + 0.06, [out[0] * 1.3, out[1] * 1.6, out[2]]), (end - 0.04, [0.0; 3])]);
+            let spread = (0.14 * high + 0.09 * low - 0.04 * mid) * s * p * flail;
+            let vert = (0.09 * high - 0.14 * mid - 0.16 * low) * p * flail;
+            let depth = if two_hand {
+                (0.10 * high + 0.02 * (mid + low)) * p * flail
+            } else {
+                (0.11 * high - 0.12 * mid - 0.06 * low) * p * flail
+            };
+            let out = [spread, vert, depth];
+            self.cover[k] = Track::new(&[
+                (0.0, [0.0; 3]),
+                (t + 0.025, out),
+                (th + 0.06, [out[0] * 1.32, out[1] * 1.45, out[2] * 1.15]),
+                (rebound_t, [out[0] * 0.35, out[1] * 0.40, out[2] * 0.25]),
+                (end - 0.04, [0.0; 3]),
+            ]);
         }
-        // Hard blows cost ground: the feet catch the body.
-        let by = way * 0.48 * ((power - 0.25) / 0.75).max(0.0);
+        // Hard blows cost substantial ground: feet catch the staggered body.
+        let by = way * (0.68 * ((p - 0.15) / 0.85).max(0.0));
         if by.length() > 0.05 {
             let first = (0..2).max_by(|a, b| self.stands[*a].ball.dot(by).total_cmp(&self.stands[*b].ball.dot(by))).unwrap_or(L);
-            let mid = 0.06 + 0.5 * (end - 0.06) * 0.62;
-            self.steps[first].push(Step { up: 0.05, down: mid, to: moved(self.stands[first], by), lift: 0.05, round: None });
-            self.steps[1 - first].push(Step { up: mid - 0.01, down: end - 0.05, to: moved(self.stands[1 - first], by), lift: 0.05, round: None });
-            self.travel = Track::new(&[(0.0, [0.0; 3]), (mid, (by * 0.7).to_array()), (end, by.to_array())]);
-            let to = if first == L { 0.70 } else { 0.30 };
-            self.weight = track1(&[(0.0, 0.5), (0.05, 0.5), (0.10, 1.0 - to), (mid, to), (end, 0.5)]);
+            let mid_t = 0.055 + 0.5 * (end - 0.055) * 0.60;
+            let lift = 0.04 + 0.04 * p;
+            self.steps[first].push(Step { up: 0.045, down: mid_t, to: moved(self.stands[first], by), lift, round: None });
+            self.steps[1 - first].push(Step { up: mid_t - 0.01, down: end - 0.05, to: moved(self.stands[1 - first], by), lift, round: None });
+            self.travel = Track::new(&[(0.0, [0.0; 3]), (mid_t, (by * 0.72).to_array()), (end, by.to_array())]);
+            let to = if first == L { 0.74 } else { 0.26 };
+            self.weight = track1(&[(0.0, 0.5), (0.045, 0.5), (0.095, 1.0 - to), (mid_t, to), (end, 0.5)]);
         }
     }
 
@@ -1465,7 +1798,7 @@ impl Move {
             cq * if self.arms == Arms::Fists { Vec3::new(0.25 * s, -1.0, -0.25) } else { Vec3::new(0.6 * s, -1.0, -0.35) }
         });
         let mut palm = [cq * Vec3::new(-1.0, 0.1, -0.35), cq * Vec3::new(1.0, 0.1, -0.35)];
-        if self.arms == Arms::Blade {
+        if matches!(self.arms, Arms::Blade | Arms::Dagger | Arms::Hatchet) {
             // The free hand hangs easy, palm in and down.
             palm[L] = cq * Vec3::new(-0.7, -0.7, -0.1);
         }
@@ -1478,15 +1811,63 @@ impl Move {
                 palm[k] = palm[k].normalize().lerp(r.palm.normalize(), on);
             }
         }
-        // ---- blade
+        // ---- blade(s)
+        let eval_swing = |s: &Swing, h: &mut Vec3, dir: &mut Vec3, back: &mut Vec3, side: f32| {
+            let on = s.on.at(t, smooth);
+            if on <= 0.0 {
+                return;
+            }
+            let (to, d, b) = if let Some(line) = &s.line {
+                (line.vec(t), s.point.normalize(), Vec3::Y)
+            } else {
+                let [_, dy, dx] = self.head.at(t);
+                let dy = if side > 0.0 { dy.max(-0.08) } else { dy };
+                let around = |deg: f32| {
+                    let (s_, c_) = deg.to_radians().sin_cos();
+                    Vec3::Z * c_ + s.across * s_
+                };
+                let pivot = cp + Vec3::new(side + dx * 0.5, 0.13 + dy * 0.6, 0.02);
+                let a = s.blade.at(t)[0];
+                let turn = Quat::from_axis_angle(Vec3::Z.cross(s.across).normalize(), a.to_radians());
+                (pivot + around(s.hands.at(t)[0]) * s.radius.at(t)[0], around(a), turn * -s.edge)
+            };
+            *h = h.lerp(to + aim, on);
+            // The whole blade turns the short way, judged from the
+            // guard, so that it never changes its mind half way.
+            let turn = |d: Vec3, b: Vec3| basis(b.cross(d).normalize_or(d.any_orthonormal_vector()), d);
+            let near = |q: Quat, r: Quat| if q.dot(r) < 0.0 { -q } else { q };
+            let (from, to) = (turn(*dir, *back), turn(d, b));
+            let key = if t < s.on.on { 0 } else { self.chest.0.len() - 1 };
+            let [ty, ta, tl] = self.chest.0[key].1;
+            let guard = posture(ty, ta, tl) * cq.inverse() * from;
+            let from = near(from, guard);
+            let (a, b) = (from, near(to, guard));
+            // `slerp` itself would take the other way round.
+            let q = if a.dot(b) >= 0.0 { a.slerp(b, on) } else { a.slerp((a + b).normalize(), (2.0 * on).min(1.0)).slerp(b, (2.0 * on - 1.0).max(0.0)) };
+            (*dir, *back) = (q * Vec3::Z, q * Vec3::Y);
+        };
         let mut blade = None;
+        let mut off_blade = None;
+        let two_hand = self.arms.is_two_handed();
         // Out of another move the blade comes from where that one left it.
         let begun = self.begin.and_then(|b| b.blade).filter(|_| self.swing.as_ref().is_some_and(|s| t < s.on.on));
         if let Some((h, ..)) = begun {
             hand[R] = cp + cq * h;
         }
+        let begun_off = self.begin.and_then(|b| b.off_blade).filter(|_| self.off_swing.as_ref().is_some_and(|s| t < s.on.on));
+        if let Some((h, ..)) = begun_off {
+            hand[L] = cp + cq * h;
+        }
         if self.arms != Arms::Fists {
-            let ready = cq * if self.arms == Arms::Great { Vec3::new(0.10, 0.62, 0.78) } else { Vec3::new(0.22, 0.66, 0.72) }.normalize();
+            let ready = cq * match self.arms {
+                Arms::Great => Vec3::new(0.10, 0.62, 0.78),
+                Arms::Staff => Vec3::new(-0.36, 0.48, 0.80),
+                Arms::Spear => Vec3::new(-0.38, 0.34, 0.86),
+                Arms::Dual => Vec3::new(0.22, 0.64, 0.74),
+                Arms::Dagger => Vec3::new(0.16, 0.50, 0.85),
+                Arms::Hatchet => Vec3::new(0.18, 0.76, 0.62),
+                _ => Vec3::new(0.22, 0.66, 0.72),
+            }.normalize();
             let mut dir = ready;
             // The back of the blade: away from where it goes.
             let mut back = cq * Vec3::new(0.0, 0.75, -0.66);
@@ -1494,60 +1875,49 @@ impl Move {
                 (dir, back) = (cq * d, cq * b);
             }
             if let Some(s) = &self.swing {
-                let on = s.on.at(t, smooth);
-                if on > 0.0 {
-                    let (to, d, b) = if let Some(line) = &s.line {
-                        (line.vec(t), s.point.normalize(), Vec3::Y)
-                    } else {
-                        let [_, dy, dx] = self.head.at(t);
-                        let around = |deg: f32| {
-                            let (s_, c_) = deg.to_radians().sin_cos();
-                            Vec3::Z * c_ + s.across * s_
-                        };
-                        let side = if self.arms == Arms::Great { -0.02 } else { -0.10 };
-                        let pivot = cp + Vec3::new(side + dx * 0.5, 0.13 + dy * 0.6, 0.02);
-                        let a = s.blade.at(t)[0];
-                        let turn = Quat::from_axis_angle(Vec3::Z.cross(s.across).normalize(), a.to_radians());
-                        (pivot + around(s.hands.at(t)[0]) * s.radius.at(t)[0], around(a), turn * -s.edge)
-                    };
-                    hand[R] = hand[R].lerp(to + aim, on);
-                    // The whole blade turns the short way, judged from the
-                    // guard, so that it never changes its mind half way.
-                    let turn = |d: Vec3, b: Vec3| basis(b.cross(d).normalize_or(d.any_orthonormal_vector()), d);
-                    let near = |q: Quat, r: Quat| if q.dot(r) < 0.0 { -q } else { q };
-                    let (from, to) = (turn(dir, back), turn(d, b));
-                    let key = if t < s.on.on { 0 } else { self.chest.0.len() - 1 };
-                    let [ty, ta, tl] = self.chest.0[key].1;
-                    let guard = posture(ty, ta, tl) * cq.inverse() * from;
-                    let from = near(from, guard);
-                    let (a, b) = (from, near(to, guard));
-                    // `slerp` itself would take the other way round.
-                    let q = if a.dot(b) >= 0.0 { a.slerp(b, on) } else { a.slerp((a + b).normalize(), (2.0 * on).min(1.0)).slerp(b, (2.0 * on - 1.0).max(0.0)) };
-                    (dir, back) = (q * Vec3::Z, q * Vec3::Y);
-                }
+                let side = if two_hand { -0.02 } else { -0.10 };
+                eval_swing(s, &mut hand[R], &mut dir, &mut back, side);
             }
             let back = (back - dir * back.dot(dir)).normalize_or(dir.any_orthonormal_vector());
             blade = Some((dir, back));
+            if self.arms == Arms::Dual {
+                let mut odir = cq * Vec3::new(-0.22, 0.60, 0.77).normalize();
+                let mut oback = cq * Vec3::new(0.0, 0.75, -0.66);
+                if let Some((_, d, b)) = begun_off {
+                    (odir, oback) = (cq * d, cq * b);
+                }
+                if let Some(s) = &self.off_swing {
+                    eval_swing(s, &mut hand[L], &mut odir, &mut oback, 0.10);
+                }
+                let oback = (oback - odir * oback.dot(odir)).normalize_or(odir.any_orthonormal_vector());
+                off_blade = Some((odir, oback));
+            }
         }
         // ---- arms
+        let spacing = self.arms.grip_spacing();
         for k in [R, L] {
             let s = if k == L { 1.0 } else { -1.0 };
             let side = if k == L { "Left" } else { "Right" };
             let [sh, ar, fo, ha, _] = ["Shoulder", "Arm", "ForeArm", "Hand", "HandEnd"].map(|j| n(&format!("{side}{j}")));
-            if k == L && self.arms == Arms::Great {
+            if k == L && two_hand {
                 if let Some((dir, _)) = blade {
-                    hand[L] = g.pos[n("RightHand")] - dir * 0.15;
+                    hand[L] = g.pos[n("RightHand")] - dir * spacing;
                 }
             }
-            let grips = blade.filter(|_| k == R || self.arms == Arms::Great);
-            let second = k == L && self.arms == Arms::Great;
+            let own_blade = if k == R { blade } else if self.arms == Arms::Dual { off_blade } else { None };
+            let grips = if k == L && two_hand { blade } else { own_blade };
+            let second = k == L && two_hand;
             if grips.is_some() && !second {
                 // Hands stay in front of the shoulders, over the head too, and
                 // two hands not far to either side.
                 let (at, turn) = (g.pos[ar], cq.inverse());
                 let mut to = turn * (hand[k] - at);
                 let over = smooth((to.y - 0.12) / 0.2);
-                let low = if self.arms == Arms::Great { 0.28 } else { 0.20 };
+                let low = match self.arms {
+                    Arms::Staff | Arms::Spear => 0.34,
+                    Arms::Great => 0.28,
+                    _ => 0.20,
+                };
                 let least = low * (1.0 - over) + 0.12 * over;
                 // Eased, so that the path has no corner in it.
                 let e = 0.08;
@@ -1567,7 +1937,11 @@ impl Move {
             sk.fk(root, &out.rot, &mut g);
             let (upper, fore) = (sk.offsets[fo].length(), sk.offsets[ha].length());
             let lands = smooth((t - 0.70 * self.hit) / (0.2 * self.hit).max(0.01)) * (1.0 - smooth((t - self.through) / 0.10));
-            let strikes = if grips.is_some() { self.swing.is_some() } else { self.hands[k].path.0.len() > 0 };
+            let strikes = if grips.is_some() {
+                if k == L && self.arms == Arms::Dual { self.off_swing.is_some() } else { self.swing.is_some() }
+            } else {
+                self.hands[k].path.0.len() > 0
+            };
             let ask = Ask {
                 from: g.pos[ar],
                 base: g.rot[sh],
@@ -1576,7 +1950,8 @@ impl Move {
                 ease: bend[k].normalize(),
                 trunk,
                 true_: if strikes { lands } else { 0.15 },
-                other: (k == R && self.arms == Arms::Great).then(|| g.pos[n("LeftArm")]),
+                other: (k == R && two_hand).then(|| (g.pos[n("LeftArm")], spacing)),
+                check_blade: grips.is_some() && !second,
             };
             out.asks[k] = Some(ask);
             let [way, roll] = self.ways[k].as_ref().map_or([0.0; 2], |w| w.at(t));
@@ -1599,11 +1974,25 @@ impl Move {
                     let q = g.rot[ha] * (hand.inverse() * q).slerp(c.blade, share);
                     blade = Some((q * Vec3::Z, q * Vec3::Y));
                 }
+            } else if k == L && off_blade.is_some() {
+                off_blade = Some((arm.dir, arm.back));
+                if let Some((c, share)) = left_over
+                    && let Some(ob) = c.off_blade
+                {
+                    let q = basis(arm.back.cross(arm.dir), arm.dir);
+                    let hand = ask.base * arm.turns.into_iter().fold(Quat::IDENTITY, |a, b| a * b);
+                    let q = g.rot[ha] * (hand.inverse() * q).slerp(ob, share);
+                    off_blade = Some((q * Vec3::Z, q * Vec3::Y));
+                }
             }
         }
         out.blade = blade.map(|(dir, back)| {
             let q = Quat::from_mat3(&Mat3::from_cols(back.cross(dir), back, dir));
             (g.pos[n("RightHand")] + g.rot[n("RightHand")] * GRIP, q)
+        });
+        out.off_blade = off_blade.map(|(dir, back)| {
+            let q = Quat::from_mat3(&Mat3::from_cols(back.cross(dir), back, dir));
+            (g.pos[n("LeftHand")] + g.rot[n("LeftHand")] * LEFT_GRIP, q)
         });
         // ---- legs
         out.leg_ask = None;
@@ -1680,7 +2069,7 @@ impl Move {
             Blow::Knee => g.pos[rig.legs[R].knee],
             Blow::FrontKick | Blow::RoundKick => g.pos[rig.legs[R].toe],
             Blow::SideKick => g.pos[rig.legs[L].ankle],
-            _ => blade.map_or(g.pos[0], |(p, q)| p + q * Vec3::Z * if self.arms == Arms::Great { 0.84 } else { 0.58 }),
+            _ => blade.map_or(g.pos[0], |(p, q)| p + q * Vec3::Z * self.arms.tip_reach()),
         }
     }
 
@@ -1805,6 +2194,13 @@ pub fn carried() -> Quat {
     Quat::from_mat3(&Mat3::from_cols(back.cross(dir), back, dir))
 }
 
+/// Blade in the left hand's own axes (+Z along it, +Y its back) when it is
+/// just carried (for [`Arms::Dual`]).
+pub fn carried_left() -> Quat {
+    let (dir, back) = held(Quat::IDENTITY, 0.6, 1.0);
+    Quat::from_mat3(&Mat3::from_cols(back.cross(dir), back, dir))
+}
+
 /// Where the ball of a foot is whose ankle is at `ankle`, turned `turn` from
 /// standing straight ahead, on a body `scale` times this one.
 pub fn ball_of(ankle: Vec3, turn: Quat, scale: f32) -> Vec3 {
@@ -1813,6 +2209,8 @@ pub fn ball_of(ankle: Vec3, turn: Quat, scale: f32) -> Vec3 {
 
 /// The grip from the wrist, in the right hand's own axes.
 pub const GRIP: Vec3 = Vec3::new(-0.075, -0.025, 0.0);
+/// The grip from the wrist, in the left hand's own axes.
+pub const LEFT_GRIP: Vec3 = Vec3::new(0.075, -0.025, 0.0);
 
 #[cfg(test)]
 mod tests;
