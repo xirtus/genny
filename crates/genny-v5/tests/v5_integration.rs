@@ -2,7 +2,8 @@
 
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, GennyV5Basis, MotionKind, pose_for_motion,
+    Archetype, BaseCage, BuildOptions, GennyV5Basis, MotionKind, PelvicAnatomyParams,
+    pose_for_motion,
 };
 
 #[test]
@@ -13,6 +14,7 @@ fn base_cage_is_cc0_watertight_and_symmetric() {
     let opts = BuildOptions {
         subd_levels: 0,
         pelvis_refine_levels: 0,
+        ..BuildOptions::default()
     };
     let grown = cage.build_human(
         &cage.rest_positions,
@@ -119,4 +121,78 @@ fn blending_and_physiology_drive_and_animation_are_watertight() {
         assert!(pp.iter().all(|p| p.is_finite()));
         assert!(pn.iter().all(|n| n.is_finite()));
     }
+}
+
+#[test]
+fn both_male_archetypes_extrude_shaft_and_scrotum_and_respect_anatomy_params() {
+    let cage = BaseCage::builtin();
+    let basis = GennyV5Basis::builtin();
+    let drive = PelvicTissueDrive::default();
+    let no_refine_opts = BuildOptions {
+        subd_levels: 0,
+        pelvis_refine_levels: 0,
+        ..BuildOptions::default()
+    };
+
+    // Without Red-Green refinement, shaft (9 rings) + scrotum (4 rings) add the exact same
+    // deterministic vertex/triangle delta on BOTH MuscularMale and LeanMale.
+    let base_stats = basis
+        .build_archetype(&cage, Archetype::MuscularMale, false, &drive, &no_refine_opts)
+        .topology_stats();
+    let musc_stats = basis
+        .build_archetype(&cage, Archetype::MuscularMale, true, &drive, &no_refine_opts)
+        .topology_stats();
+    let lean_stats = basis
+        .build_archetype(&cage, Archetype::LeanMale, true, &drive, &no_refine_opts)
+        .topology_stats();
+
+    assert!(musc_stats.is_watertight(), "MuscularMale not watertight: {musc_stats:?}");
+    assert!(lean_stats.is_watertight(), "LeanMale not watertight: {lean_stats:?}");
+    assert_eq!(
+        musc_stats.vertices, lean_stats.vertices,
+        "MuscularMale and LeanMale must extrude identical canonical shaft + scrotum topology"
+    );
+    assert_eq!(musc_stats.triangles, lean_stats.triangles);
+    assert!(
+        musc_stats.vertices > base_stats.vertices + 70,
+        "expected both shaft (9 rings + cap) and scrotum (4 rings + cap) extrusion, got {} vs {}",
+        musc_stats.vertices,
+        base_stats.vertices
+    );
+
+    // Custom PelvicAnatomyParams scales produce measurable, watertight deltas over default 1.0.
+    let scaled_no_refine_opts = BuildOptions {
+        subd_levels: 0,
+        pelvis_refine_levels: 0,
+        anatomy_params: PelvicAnatomyParams {
+            length_scale: 1.25,
+            girth_scale: 1.20,
+            scrotum_scale: 1.20,
+            hang_drop: 1.0,
+        },
+    };
+    let m_def = basis.build_archetype(&cage, Archetype::LeanMale, true, &drive, &no_refine_opts);
+    let m_big =
+        basis.build_archetype(&cage, Archetype::LeanMale, true, &drive, &scaled_no_refine_opts);
+    assert!(m_big.topology_stats().is_watertight());
+    assert_eq!(m_def.positions.len(), m_big.positions.len());
+    let max_delta = m_def
+        .positions
+        .iter()
+        .zip(&m_big.positions)
+        .map(|(a, b)| a.distance(*b))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_delta > 0.015,
+        "expected PelvicAnatomyParams scaling to shift anatomy by >15 mm, got {max_delta:.4} m"
+    );
+
+    // Default subdivision + local refine with scaled params must remain watertight.
+    let scaled_default_opts = BuildOptions {
+        anatomy_params: scaled_no_refine_opts.anatomy_params,
+        ..BuildOptions::default()
+    };
+    let m_big_subd =
+        basis.build_archetype(&cage, Archetype::LeanMale, true, &drive, &scaled_default_opts);
+    assert!(m_big_subd.topology_stats().is_watertight());
 }

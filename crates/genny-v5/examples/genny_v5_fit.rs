@@ -47,6 +47,7 @@ fn main() -> Result<(), String> {
     let opts = BuildOptions {
         subd_levels: 1,
         pelvis_refine_levels: 1,
+        ..BuildOptions::default()
     };
     let drive = PelvicTissueDrive::default();
 
@@ -120,6 +121,7 @@ fn main() -> Result<(), String> {
     render_gallery(&gallery_meshes, &out_dir.join("gallery_all_5.png"))?;
     render_animated_sheet(&gallery_meshes[0].1, &out_dir.join("animated_female_sheet.png"))?;
     render_animated_sheet(&gallery_meshes[3].1, &out_dir.join("animated_male_sheet.png"))?;
+    render_animated_sheet(&gallery_meshes[4].1, &out_dir.join("animated_male_lean_sheet.png"))?;
     println!("WROTE all comparison & animation sheets to {}", out_dir.display());
     Ok(())
 }
