@@ -13,7 +13,7 @@ use bevy_math::{Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
     Archetype, ArchetypeBasisEntry, BaseCage, BuildOptions, FpmMesh, GennyV5Basis, GrownHuman,
-    MotionKind, evaluate_benchmark, fit_cage_to_mesh, pose_for_motion,
+    MotionKind, PelvicAnatomyParams, evaluate_benchmark, fit_cage_to_mesh, pose_for_motion,
 };
 use image::{Rgb, RgbImage};
 
@@ -109,16 +109,18 @@ fn main() -> Result<(), String> {
         gallery_meshes.push((spec.local_name.to_string(), grown));
     }
 
+    let basis_built = GennyV5Basis {
+        nv: cage.rest_positions.len(),
+        entries,
+    };
     if let Some(bp) = emit_basis {
-        let basis = GennyV5Basis {
-            nv: cage.rest_positions.len(),
-            entries,
-        };
-        basis.write_fpb5(&bp)?;
+        basis_built.write_fpb5(&bp)?;
         println!("EMITTED FPB5 morph basis to {}", bp.display());
     }
 
     render_gallery(&gallery_meshes, &out_dir.join("gallery_all_5.png"))?;
+    render_gallery(&gallery_meshes, &out_dir.join("gallery_all_5_v2.png"))?;
+    render_male_options_sheet(&cage, &basis_built, &out_dir.join("male_anatomy_options.png"))?;
     render_animated_sheet(&gallery_meshes[0].1, &out_dir.join("animated_female_sheet.png"))?;
     render_animated_sheet(&gallery_meshes[3].1, &out_dir.join("animated_male_sheet.png"))?;
     render_animated_sheet(&gallery_meshes[4].1, &out_dir.join("animated_male_lean_sheet.png"))?;
@@ -302,6 +304,55 @@ fn render_gallery(meshes: &[(String, GrownHuman)], path: &PathBuf) -> Result<(),
             16.0,
             4.0,
         );
+    }
+    img.save(path).map_err(|e| e.to_string())
+}
+
+fn render_male_options_sheet(
+    cage: &BaseCage,
+    basis: &GennyV5Basis,
+    path: &PathBuf,
+) -> Result<(), String> {
+    let presets = [
+        PelvicAnatomyParams::default(),
+        PelvicAnatomyParams {
+            foreskin: 1.0,
+            ..PelvicAnatomyParams::default()
+        },
+        PelvicAnatomyParams {
+            girth_scale: 1.25,
+            length_scale: 1.15,
+            ..PelvicAnatomyParams::default()
+        },
+    ];
+    let tw = 260usize;
+    let th = 300usize;
+    let pad = 6usize;
+    let mut img = RgbImage::from_pixel(
+        (presets.len() * tw + (presets.len() + 1) * pad) as u32,
+        (2 * th + 3 * pad) as u32,
+        Rgb([20, 22, 28]),
+    );
+    let drive = PelvicTissueDrive::default();
+    for (i, params) in presets.iter().copied().enumerate() {
+        let opts = BuildOptions {
+            subd_levels: 1,
+            pelvis_refine_levels: 1,
+            anatomy_params: params,
+        };
+        let g = basis.build_archetype(cage, Archetype::MuscularMale, true, &drive, &opts);
+        let tris = as_tris(&g.indices);
+        let h = g.positions.iter().map(|p| p.y).fold(1.85f32, f32::max);
+        let crotch_y = g
+            .positions
+            .iter()
+            .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h && p.y < 0.56 * h)
+            .map(|p| p.y)
+            .fold(0.47 * h, f32::min);
+        let pel_c = vec3(0.0, crotch_y + 0.015, 0.04);
+        let ox = pad + i * (tw + pad);
+        render_mesh(&mut img, ox, pad, tw, th, &g.positions, &g.normals, Some(&g.colors), [0.62, 0.43, 0.33], &tris, pel_c, 0.30, 18.0, -18.0);
+        render_mesh(&mut img, ox, pad + th + pad, tw, th, &g.positions, &g.normals, Some(&g.colors), [0.62, 0.43, 0.33], &tris, pel_c, 0.30, 82.0, -6.0);
     }
     img.save(path).map_err(|e| e.to_string())
 }
