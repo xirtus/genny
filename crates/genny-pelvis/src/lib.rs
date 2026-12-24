@@ -40,6 +40,8 @@
 //!   opt-in [`PelvisMorphableProvider`].
 //! * [`body_inverse`] — Optional `#[cfg(feature = "people")]` two-stage
 //!   whole-body inverse fitter with `40x` crotch stiffness.
+//! * [`body_compose`] — Optional `#[cfg(feature = "people")]` animated body +
+//!   pelvis composer using sacrum-isolated Horn `SO(3)` [`PelvicSkinBinder`].
 //! * [`live_conformer`] — Live interactive transparent-overlay conformer for
 //!   both curved-host pelvis and 19-slider whole-body fitting.
 //! * [`qa`] — Automated 3D topology, anti-fin/anti-cliff, self-intersection,
@@ -52,6 +54,8 @@
 
 pub mod adapters;
 pub mod anchors;
+#[cfg(feature = "people")]
+pub mod body_compose;
 #[cfg(feature = "people")]
 pub mod body_inverse;
 pub mod bus;
@@ -68,6 +72,8 @@ pub mod surface;
 
 #[cfg(feature = "people")]
 pub use adapters::apply_to_jiggle_controls;
+#[cfg(feature = "people")]
+pub use body_compose::{ComposedBodyMesh, PelvicBodyComposer};
 #[cfg(feature = "people")]
 pub use body_inverse::{
     CROTCH_STIFFNESS, WholeBodyFitConfig, WholeBodyFitReport, WholeBodyFitResult,

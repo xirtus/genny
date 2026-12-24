@@ -1467,3 +1467,62 @@ fn whole_body_live_conformer_discovers_sliders_and_reduces_error() {
     assert_eq!(frame.rgb.len(), frame.width * frame.height);
     assert!(conf.export_recipe_text().contains("[body_shape]"));
 }
+
+#[cfg(feature = "people")]
+#[test]
+fn animated_body_composer_binds_pelvis_cleanly_across_walk_and_run() {
+    use foreplay_people::{Motion, Person, PersonRecipe};
+    use genny_pelvis::{
+        EmptySurfaceProvider, PelvicBodyComposer, PelvicParameters, PelvicTissueDrive,
+        SubdCageSurfaceProvider, build_folded_overhang_cage,
+    };
+
+    let person = Person::new(&PersonRecipe::woman(42, 1.72, 62.0)).unwrap();
+    let composer = PelvicBodyComposer::from_person(&person).expect("composer");
+    let provider = SubdCageSurfaceProvider::new(
+        build_folded_overhang_cage(13, 15, 0.36, 0.50, 0.12),
+        2,
+    );
+    let drive = PelvicTissueDrive {
+        engorgement: 0.6,
+        color_shift: 0.5,
+        ..PelvicTissueDrive::default()
+    };
+
+    // Default EmptySurfaceProvider returns exact unmodified host mesh (0 genital verts).
+    let idle_skin = person.animate(Motion::Idle, 0.0).unwrap();
+    let empty_mesh = composer.compose_with_provider(
+        &person,
+        &idle_skin,
+        &EmptySurfaceProvider,
+        &PelvicParameters::default(),
+        &drive,
+    );
+    assert!(empty_mesh.is_valid());
+    assert_eq!(empty_mesh.pelvis_vertex_count, 0);
+    assert_eq!(empty_mesh.masked_host_triangles, 0);
+
+    // Opt-in Catmull-Clark cage stitches flush across Idle, Walk, and Run.
+    for (motion, t) in [
+        (Motion::Idle, 0.0f32),
+        (Motion::Walk, 0.25 * Motion::Walk.period()),
+        (Motion::Run, 0.35 * Motion::Run.period()),
+    ] {
+        let skin = person.animate(motion, t).unwrap();
+        let mesh = composer.compose_with_provider(
+            &person,
+            &skin,
+            &provider,
+            &PelvicParameters::default(),
+            &drive,
+        );
+        assert!(mesh.is_valid(), "invalid composed mesh for {motion:?}");
+        assert!(mesh.pelvis_vertex_count > 1000);
+        assert!(mesh.masked_host_triangles > 0);
+        assert!(
+            mesh.rim_seam_max_mm < 1.0,
+            "rim seam torn at {motion:?}: {:.4} mm",
+            mesh.rim_seam_max_mm
+        );
+    }
+}
