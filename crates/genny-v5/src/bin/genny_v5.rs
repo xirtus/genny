@@ -11,12 +11,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use foreplay_motion::face_instinct::default_starter_curriculum;
-use foreplay_motion::{FaceContext, FaceInstinct, FaceMuscleState, InstinctPack, PackMetadata};
+use foreplay_motion::{
+    FACE_CHANNEL_NAMES, FaceContext, FaceInstinct, FaceMicroLife, FaceMuscleState, InstinctPack,
+    MicroExpressionKind, PackMetadata, SpeechVisemeDriver,
+};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, DEFAULT_IRIS_RGB, FacialMuscleRig, FastSubdStencil,
-    GennyV5Basis, MatsynthSkinSpec, MatsynthSkinTextures, PelvicAnatomyParams, PosedFace,
-    SkinChartRegion, SkinSwatch,
+    Archetype, BaseCage, BuildOptions, DEFAULT_IRIS_RGB, ExtraSubmesh, FacialMuscleRig,
+    FastSubdStencil, GennyV5Basis, GlbExportOptions, MatsynthSkinSpec, MatsynthSkinTextures,
+    OralCavity, PelvicAnatomyParams, PosedFace, SkinChartRegion, SkinSwatch, export_rigged_glb,
+    validate_glb_bytes,
 };
 
 fn parse_archetype(s: &str) -> Result<Archetype, String> {
@@ -125,6 +129,31 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_mocap_sequence(path: &Path) -> Result<(Vec<FaceMuscleState>, &'static str), String> {
+    let txt = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "json" {
+        return Ok((FaceMuscleState::from_beat2_json(&txt)?, "beat2_json"));
+    }
+    if ext == "csv" {
+        let header_upper = txt.lines().next().unwrap_or("").to_ascii_uppercase();
+        if header_upper.contains("AU01")
+            || header_upper.contains("AU04")
+            || header_upper.contains("AU12")
+            || header_upper.contains("AU26")
+            || header_upper.contains("AU45")
+        {
+            return Ok((FaceMuscleState::from_facs_au_csv(&txt)?, "facs_au_csv"));
+        }
+        return Ok((FaceMuscleState::from_arkit_csv(&txt)?, "arkit_csv"));
+    }
+    Err(format!("unsupported mocap file extension: {}", path.display()))
+}
+
 fn cmd_train_face_pack(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(
         flag_val(args, "--out")?.unwrap_or_else(|| "/tmp/genny-v5-face.fipack".into()),
@@ -135,68 +164,102 @@ fn cmd_train_face_pack(args: &[String]) -> Result<(), String> {
         }
     }
     let t0 = Instant::now();
-    let mut arkit_samples: Vec<(FaceContext, FaceMuscleState)> = Vec::new();
-    let mut arkit_frames = 0usize;
-    if let Some(csv_arg) = flag_val(args, "--arkit-csv")? {
-        let p = Path::new(&csv_arg);
+    let fps = flag_f32(args, "--fps", 30.0)?;
+    if fps <= 0.0 {
+        return Err(format!("--fps must be > 0, got {fps}"));
+    }
+    let dataset_arg = match flag_val(args, "--dataset")? {
+        Some(v) => Some(v),
+        None => flag_val(args, "--arkit-csv")?,
+    };
+    let mut seqs: Vec<Vec<(FaceContext, FaceMuscleState)>> = Vec::new();
+    let mut dataset_frames = 0usize;
+    let mut dataset_files = 0usize;
+    if let Some(arg) = dataset_arg {
+        let p = Path::new(&arg);
         if !p.exists() {
-            return Err(format!("--arkit-csv path does not exist: {}", p.display()));
+            return Err(format!("dataset path does not exist: {}", p.display()));
         }
-        let mut parsed_frames = Vec::new();
+        let mut paths = Vec::new();
         if p.is_file() {
-            let txt = std::fs::read_to_string(p)
-                .map_err(|e| format!("read {}: {e}", p.display()))?;
-            parsed_frames.extend(FaceMuscleState::from_arkit_csv(&txt)?);
+            paths.push(p.to_path_buf());
         } else if p.is_dir() {
             for ent in std::fs::read_dir(p).map_err(|e| format!("read_dir {}: {e}", p.display()))? {
                 let path = ent.map_err(|e| format!("dir entry {}: {e}", p.display()))?.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("csv") {
-                    let txt = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
-                    parsed_frames.extend(FaceMuscleState::from_arkit_csv(&txt)?);
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("csv" | "json")) {
+                    paths.push(path);
                 }
             }
+            paths.sort();
         } else {
-            return Err(format!("--arkit-csv path is neither file nor directory: {}", p.display()));
+            return Err(format!("dataset path is neither file nor directory: {}", p.display()));
         }
-        arkit_frames = parsed_frames.len();
-        for f in parsed_frames {
-            arkit_samples.push((FaceContext::infer_from_muscles(&f), f));
+        for path in paths {
+            let (frames, kind) = load_mocap_sequence(&path)?;
+            dataset_frames += frames.len();
+            dataset_files += 1;
+            println!("LOADED {} frames ({kind}) from {}", frames.len(), path.display());
+            let pairs: Vec<_> = frames
+                .into_iter()
+                .map(|f| (FaceContext::infer_from_muscles(&f), f))
+                .collect();
+            if !pairs.is_empty() {
+                seqs.push(pairs);
+            }
         }
     }
 
-    let face = if arkit_samples.is_empty() {
+    let face = if seqs.is_empty() {
         FaceInstinct::train_default_starter()
     } else {
-        let mut curriculum = default_starter_curriculum();
-        curriculum.extend_from_slice(&arkit_samples);
-        let trained = FaceInstinct::train_from_samples(
-            &curriculum,
+        let mut all_samples = default_starter_curriculum();
+        let flat_custom: Vec<_> = seqs.iter().flat_map(|s| s.iter().copied()).collect();
+        all_samples.extend_from_slice(&flat_custom);
+        // Train MLP weights across starter + mocap dataset, then calibrate
+        // temporal inertia `channel_tau_s` ONLY from real temporal sequences
+        // (never poisoning tau with shuffled static starter pairs).
+        let mut trained = FaceInstinct::train_from_samples(
+            &all_samples,
             320,
             0xFACE_2026,
-            "starter+arkit_csv",
+            "starter+mocap_dataset",
         );
-        let base_rms = FaceInstinct::neutral("neutral").rms_error(&arkit_samples);
-        let arkit_rms = trained.rms_error(&arkit_samples);
+        let seq_refs: Vec<&[(FaceContext, FaceMuscleState)]> =
+            seqs.iter().map(Vec::as_slice).collect();
+        if seqs.iter().any(|s| s.len() >= 2) {
+            let tau_cal = FaceInstinct::train_from_sequences(
+                &seq_refs,
+                fps,
+                1,
+                0xFACE_2026,
+                "tau_calib",
+            );
+            trained.channel_tau_s = tau_cal.channel_tau_s;
+        }
+        let base_rms = FaceInstinct::neutral("neutral").rms_error(&flat_custom);
+        let trained_rms = trained.rms_error(&flat_custom);
         println!(
-            "TRAINED on {arkit_frames} ARKit CSV frames | arkit_rms: {base_rms:.4} -> {arkit_rms:.4}"
+            "TRAINED on {dataset_files} file(s) / {dataset_frames} frames @ {fps:.1} fps | custom_rms: {base_rms:.4} -> {trained_rms:.4}"
         );
         trained
     };
     let meta = PackMetadata {
-        name: if arkit_samples.is_empty() {
+        name: if seqs.is_empty() {
             "genny-v5-face-starter".into()
         } else {
-            "genny-v5-face-arkit-adapted".into()
+            "genny-v5-face-adapted".into()
         },
-        description: "Isolated /rig/biped/face FACS + physiology + speech Instinct controller (FPFACE01)".into(),
+        description: "Isolated /rig/biped/face FACS + physiology + speech Instinct controller (FPFACE01 v2)".into(),
         ..PackMetadata::default()
     };
     let pack = InstinctPack::new_multi_bus(meta, None, Vec::new()).with_face(face.clone());
     pack.save(&out_path)
         .map_err(|e| format!("save {}: {e}", out_path.display()))?;
 
-    // Verify round-trip load and report latency.
     let reloaded = InstinctPack::load(&out_path)
         .map_err(|e| format!("reload {}: {e}", out_path.display()))?;
     let rf = reloaded
@@ -215,13 +278,119 @@ fn cmd_train_face_pack(args: &[String]) -> Result<(), String> {
     }
     let infer_us = tb.elapsed().as_secs_f64() * 1e6 / n as f64;
     println!(
-        "SAVED FPACK02 face pack -> {} ({} bytes, trained in {}ms, infer={:.3} us/call, namespace={}, arkit_frames={})",
+        "SAVED FPACK02 face pack -> {} ({} bytes, trained in {}ms, infer={:.3} us/call, namespace={}, dataset_frames={})",
         out_path.display(),
         std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0),
         t0.elapsed().as_millis(),
         infer_us,
         rf.namespace,
-        arkit_frames,
+        dataset_frames,
+    );
+    Ok(())
+}
+
+fn cmd_export_glb(args: &[String]) -> Result<(), String> {
+    let arch = parse_archetype(
+        &flag_val(args, "--archetype")?.unwrap_or_else(|| "slim_athletic_female".into()),
+    )?;
+    let out_path = PathBuf::from(
+        flag_val(args, "--out")?.unwrap_or_else(|| format!("/tmp/genny-v5-out/{}.glb", arch.label()).into()),
+    );
+    let include_pelvis = !args.iter().any(|a| a == "--neutral-pelvis");
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let t0 = Instant::now();
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let human = basis.build_archetype(
+        cage,
+        arch,
+        include_pelvis,
+        &PelvicTissueDrive::default(),
+        &BuildOptions::default(),
+    );
+    let rig = FacialMuscleRig::build(&human);
+    let oral = OralCavity::build(&rig.landmarks);
+    let oral_mesh = oral.pose(&FaceMuscleState::neutral().values);
+    let extras = [ExtraSubmesh {
+        name: "OralCavity",
+        positions: &oral_mesh.positions,
+        normals: &oral_mesh.normals,
+        colors: &oral_mesh.colors,
+        indices: &oral_mesh.indices,
+        metallic: 0.0,
+        roughness: 0.25,
+    }];
+    let glb = export_rigged_glb(&human, Some(&rig), &extras, &GlbExportOptions::default())?;
+    let summary = validate_glb_bytes(&glb)?;
+    std::fs::write(&out_path, &glb).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    println!(
+        "EXPORTED GLB {} in {}ms | {} bytes | joints={} morphs={} imgs={} v={} t={} -> {}",
+        arch.label(),
+        t0.elapsed().as_millis(),
+        summary.total_bytes,
+        summary.joint_count,
+        summary.morph_target_count,
+        summary.embedded_image_count,
+        summary.body_vertex_count,
+        summary.body_triangle_count,
+        out_path.display(),
+    );
+    Ok(())
+}
+
+fn cmd_speak(args: &[String]) -> Result<(), String> {
+    let text = flag_val(args, "--text")?.unwrap_or_else(|| "Hello world! Amazing to meet you.".into());
+    let duration = flag_f32(args, "--duration", 2.2)?;
+    let fps = flag_f32(args, "--fps", 30.0)?;
+    if duration <= 0.0 {
+        return Err(format!("--duration must be > 0, got {duration}"));
+    }
+    if fps <= 0.0 {
+        return Err(format!("--fps must be > 0, got {fps}"));
+    }
+    let out_path = PathBuf::from(
+        flag_val(args, "--out")?.unwrap_or_else(|| "/tmp/genny-v5-out/speech_65ch.csv".into()),
+    );
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let mut frames = SpeechVisemeDriver::from_text(&text, duration, fps);
+    let mut micro = FaceMicroLife::new(0x5F1E_2036);
+    micro.trigger_micro(MicroExpressionKind::FlashSmile, 0.55, 0.28);
+    let dt = 1.0 / fps.max(1.0);
+    for (i, st) in frames.iter_mut().enumerate() {
+        let breath = (i as f32 * dt * 0.25).rem_euclid(1.0);
+        let gaze = [0.15 * (i as f32 * 0.08).sin(), 0.06 * (i as f32 * 0.05).cos()];
+        micro.apply(dt, breath, 0.35, gaze, st);
+    }
+    let mut csv = String::with_capacity(frames.len() * 480);
+    csv.push_str("Frame");
+    for name in FACE_CHANNEL_NAMES {
+        csv.push(',');
+        csv.push_str(name);
+    }
+    csv.push('\n');
+    for (i, st) in frames.iter().enumerate() {
+        csv.push_str(&i.to_string());
+        for v in st.values {
+            csv.push(',');
+            csv.push_str(&format!("{v:.5}"));
+        }
+        csv.push('\n');
+    }
+    std::fs::write(&out_path, &csv).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    println!(
+        "SPOKE {} frames ({:.2}s @ {:.1} fps) -> {}",
+        frames.len(),
+        duration,
+        fps,
+        out_path.display()
     );
     Ok(())
 }
@@ -302,6 +471,33 @@ fn cmd_bench() -> Result<(), String> {
     }
     build_ms.sort_by(f64::total_cmp);
 
+    let oral = OralCavity::build(&rig.landmarks);
+    let mut oral_buf = oral.for_cavity();
+    for _ in 0..warmup {
+        oral.pose_into(black_box(&smile.values), &mut oral_buf);
+    }
+    let to = Instant::now();
+    let n_oral = 200usize;
+    for _ in 0..n_oral {
+        oral.pose_into(black_box(&smile.values), &mut oral_buf);
+        black_box(&oral_buf.positions[0]);
+    }
+    let oral_us = to.elapsed().as_secs_f64() * 1e6 / n_oral as f64;
+
+    let extras = [ExtraSubmesh {
+        name: "OralCavity",
+        positions: &oral_buf.positions,
+        normals: &oral_buf.normals,
+        colors: &oral_buf.colors,
+        indices: &oral_buf.indices,
+        metallic: 0.0,
+        roughness: 0.25,
+    }];
+    let tg = Instant::now();
+    let glb = export_rigged_glb(&human, Some(&rig), &extras, &GlbExportOptions::default())?;
+    let glb_ms = tg.elapsed().as_secs_f64() * 1e3;
+    black_box(glb.len());
+
     let fi = FaceInstinct::train_default_starter();
     let ctx = foreplay_motion::FaceContext {
         valence: 0.8,
@@ -319,7 +515,7 @@ fn cmd_bench() -> Result<(), String> {
     let fi_us = ti.elapsed().as_secs_f64() * 1e6 / n_inf as f64;
 
     println!(
-        "{{\n  \"warmup\": {},\n  \"iters\": {},\n  \"m1_face_instinct_us\": {:.3},\n  \"m2_fast_subd_min_ms\": {:.3},\n  \"m2_fast_subd_p50_ms\": {:.3},\n  \"m2_fast_subd_p99_ms\": {:.3},\n  \"m3_facial_rig_min_ms\": {:.3},\n  \"m3_facial_rig_p50_ms\": {:.3},\n  \"m3_facial_rig_p99_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_min_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p50_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p99_ms\": {:.3},\n  \"build_human_female_p50_ms\": {:.3},\n  \"build_human_female_p99_ms\": {:.3}\n}}",
+        "{{\n  \"warmup\": {},\n  \"iters\": {},\n  \"m1_face_instinct_us\": {:.3},\n  \"m2_fast_subd_min_ms\": {:.3},\n  \"m2_fast_subd_p50_ms\": {:.3},\n  \"m2_fast_subd_p99_ms\": {:.3},\n  \"m3_facial_rig_min_ms\": {:.3},\n  \"m3_facial_rig_p50_ms\": {:.3},\n  \"m3_facial_rig_p99_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_min_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p50_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p99_ms\": {:.3},\n  \"oral_pose_us\": {:.3},\n  \"glb_export_ms\": {:.3},\n  \"glb_bytes\": {},\n  \"build_human_female_p50_ms\": {:.3},\n  \"build_human_female_p99_ms\": {:.3}\n}}",
         warmup,
         iters,
         fi_us,
@@ -332,6 +528,9 @@ fn cmd_bench() -> Result<(), String> {
         face_zero_ms[0],
         face_zero_ms[iters / 2],
         face_zero_ms[p99_idx],
+        oral_us,
+        glb_ms,
+        glb.len(),
         build_ms[build_ms.len() / 2],
         build_ms[build_ms.len() - 1],
     );
@@ -342,14 +541,18 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("build") => cmd_build(&args[1..]),
+        Some("export-glb") => cmd_export_glb(&args[1..]),
         Some("train-face-pack") => cmd_train_face_pack(&args[1..]),
+        Some("speak") => cmd_speak(&args[1..]),
         Some("bench") => cmd_bench(),
         _ => {
             println!(
                 "genny-v5 factory CLI\n\
                  USAGE:\n  \
                    genny-v5 build --archetype <name> [--girth F] [--length F] [--foreskin F] [--expression <name>] [--out <dir>]\n  \
-                   genny-v5 train-face-pack --out <path.fipack> [--arkit-csv <dir>]\n  \
+                   genny-v5 export-glb --archetype <name> [--neutral-pelvis] --out <path.glb>\n  \
+                   genny-v5 train-face-pack --out <path.fipack> [--fps F] [--dataset <file-or-dir> | --arkit-csv <file-or-dir>]\n  \
+                   genny-v5 speak --text \"<phrase>\" [--duration F] [--fps F] --out <path.csv>\n  \
                    genny-v5 bench"
             );
             Ok(())

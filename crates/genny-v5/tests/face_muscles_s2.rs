@@ -9,7 +9,7 @@ use std::time::Instant;
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
     Archetype, BaseCage, BuildOptions, FacialLandmarks, FacialMuscleRig, GennyV5Basis, GrownHuman,
-    MUSCLE_COUNT, MUSCLE_NAMES, compute_smooth_normals, face_ch as ch,
+    MUSCLE_COUNT, MUSCLE_NAMES, compute_smooth_normals, face_ch as ch, oral::OralCavity,
 };
 
 fn build_human(arch: Archetype) -> GrownHuman {
@@ -407,4 +407,297 @@ fn apply_into_matches_apply_exact_and_is_faster_zero_alloc() {
         assert!(out.normals[i].distance(ref_neutral.normals[i]) < 1e-5);
         assert_eq!(out.wrinkle_strain[i], 0.0);
     }
+
+    // Measure steady-state zero-alloc apply_into() p50 latency in release.
+    for _ in 0..20 {
+        rig.apply_into(
+            black_box(&human),
+            black_box(&smile),
+            black_box(genny_v5::DEFAULT_IRIS_RGB),
+            black_box(&mut out),
+        );
+    }
+    let iters = 200u32;
+    let mut samples = Vec::with_capacity(iters as usize);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        rig.apply_into(
+            black_box(&human),
+            black_box(&smile),
+            black_box(genny_v5::DEFAULT_IRIS_RGB),
+            black_box(&mut out),
+        );
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    let p50_ms = samples[samples.len() / 2];
+    let min_ms = samples[0];
+    println!(
+        "FacialMuscleRig::apply_into() zero-alloc ({iters} iters): min={min_ms:.4} ms p50={p50_ms:.4} ms"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        p50_ms < 0.25,
+        "release apply_into() p50 latency {p50_ms:.4} ms exceeded 0.25 ms target"
+    );
+}
+
+fn signed_mesh_volume(positions: &[bevy_math::Vec3], indices: &[u32]) -> f32 {
+    let mut vol6 = 0.0f64;
+    for tri in indices.chunks_exact(3) {
+        let a = positions[tri[0] as usize].as_dvec3();
+        let b = positions[tri[1] as usize].as_dvec3();
+        let c = positions[tri[2] as usize].as_dvec3();
+        vol6 += a.dot(b.cross(c));
+    }
+    (vol6 / 6.0) as f32
+}
+
+#[test]
+fn oral_cavity_is_watertight_and_follows_jaw_and_tongue() {
+    for arch in Archetype::ALL {
+        let human = build_human(arch);
+        let lm = FacialLandmarks::detect(&human);
+        let cavity = OralCavity::build(&lm);
+        let (boundary, non_manifold) = cavity.manifold_stats();
+        assert_eq!(
+            (boundary, non_manifold),
+            (0, 0),
+            "{arch:?} oral cavity must be watertight manifold, got ({boundary}, {non_manifold})"
+        );
+
+        let neutral = cavity.pose(&[0.0; MUSCLE_COUNT]);
+        assert!(neutral.positions.iter().all(|p| p.is_finite()));
+        assert!(neutral.normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-3));
+        assert!(
+            neutral
+                .colors
+                .iter()
+                .flatten()
+                .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+        );
+
+        // Positive signed volume proves outward CCW winding across all 4 sub-meshes.
+        let vol = signed_mesh_volume(&neutral.positions, &neutral.indices);
+        assert!(vol > 1e-7, "{arch:?} oral cavity signed volume should be positive, got {vol}");
+
+        // Upper & lower teeth must sit safely tucked behind the closed lips at neutral.
+        let max_upper_z = neutral.positions[cavity.upper_arch_range()]
+            .iter()
+            .map(|p| p.z)
+            .reduce(f32::max)
+            .unwrap();
+        let max_lower_z = neutral.positions[cavity.lower_arch_range()]
+            .iter()
+            .map(|p| p.z)
+            .reduce(f32::max)
+            .unwrap();
+        assert!(
+            max_upper_z < lm.mouth_center.z - 0.0015,
+            "{arch:?} upper teeth too close to closed lip: max_z={max_upper_z:.5} vs lip={:.5}",
+            lm.mouth_center.z
+        );
+        assert!(
+            max_lower_z < max_upper_z - 0.0010,
+            "{arch:?} lower teeth should recess behind upper teeth (overjet): lower={max_lower_z:.5} upper={max_upper_z:.5}"
+        );
+    }
+
+    // Articulation checks on SlimAthleticFemale.
+    let human = build_human(Archetype::SlimAthleticFemale);
+    let lm = FacialLandmarks::detect(&human);
+    let cavity = OralCavity::build(&lm);
+    let neutral = cavity.pose(&[0.0; MUSCLE_COUNT]);
+
+    // Jaw open lowers lower dental arch while upper dental arch stays rigidly fixed.
+    let mut jaw = [0.0f32; MUSCLE_COUNT];
+    jaw[ch::JAW_OPEN] = 1.0;
+    let jp = cavity.pose(&jaw);
+    let upper_move = neutral.positions[cavity.upper_arch_range()]
+        .iter()
+        .zip(&jp.positions[cavity.upper_arch_range()])
+        .map(|(a, b)| a.distance(*b))
+        .fold(0.0f32, f32::max);
+    assert!(upper_move < 1e-6, "upper arch must stay fixed to maxilla, moved {upper_move}");
+    let lower_drop = neutral.positions[cavity.lower_arch_range()]
+        .iter()
+        .zip(&jp.positions[cavity.lower_arch_range()])
+        .map(|(a, b)| a.y - b.y)
+        .fold(0.0f32, f32::max);
+    assert!(lower_drop > 0.015, "lower arch must rotate downward >15 mm, got {lower_drop:.5}");
+
+    // Tongue extends (+Z), turns left (+X for TONGUE_SIDE > 0), and lifts (+Y for TONGUE_UP > 0).
+    let mut t_ext = [0.0f32; MUSCLE_COUNT];
+    t_ext[ch::TONGUE_OUT] = 1.0;
+    let tep = cavity.pose(&t_ext);
+    let t_range = cavity.tongue_range();
+    let max_n_z = neutral.positions[t_range.clone()]
+        .iter()
+        .map(|p| p.z)
+        .reduce(f32::max)
+        .unwrap();
+    let max_ext_z = tep.positions[t_range.clone()]
+        .iter()
+        .map(|p| p.z)
+        .reduce(f32::max)
+        .unwrap();
+    assert!(max_ext_z - max_n_z > 0.018, "tongue should extend >18 mm, got {}", max_ext_z - max_n_z);
+
+    let mut t_left = t_ext;
+    t_left[ch::TONGUE_SIDE] = 1.0;
+    let tlp = cavity.pose(&t_left);
+    let max_left_x = tlp.positions[t_range.clone()]
+        .iter()
+        .map(|p| p.x)
+        .reduce(f32::max)
+        .unwrap();
+    let neutral_max_x = tep.positions[t_range.clone()]
+        .iter()
+        .map(|p| p.x)
+        .reduce(f32::max)
+        .unwrap();
+    assert!(max_left_x > neutral_max_x + 0.005, "TONGUE_SIDE=+1 should steer tongue +X left");
+
+    let mut t_up = t_ext;
+    t_up[ch::TONGUE_UP] = 1.0;
+    let tup = cavity.pose(&t_up);
+    let max_up_y = tup.positions[t_range.clone()]
+        .iter()
+        .map(|p| p.y)
+        .reduce(f32::max)
+        .unwrap();
+    let ext_max_y = tep.positions[t_range.clone()]
+        .iter()
+        .map(|p| p.y)
+        .reduce(f32::max)
+        .unwrap();
+    assert!(max_up_y > ext_max_y + 0.006, "TONGUE_UP=+1 should lift tongue tip +Y");
+
+    // NaN safety & zero-alloc pose_into exact parity.
+    let mut nan_m = [f32::NAN; MUSCLE_COUNT];
+    nan_m[ch::JAW_OPEN] = f32::INFINITY;
+    nan_m[ch::TONGUE_OUT] = f32::NEG_INFINITY;
+    let mut buf = cavity.for_cavity();
+    cavity.pose_into(&nan_m, &mut buf);
+    assert!(buf.positions.iter().all(|p| p.is_finite()));
+    assert!(buf.normals.iter().all(|n| n.is_finite()));
+
+    let mut combo = jaw;
+    combo[ch::TONGUE_OUT] = 0.7;
+    combo[ch::TONGUE_SIDE] = -0.5;
+    combo[ch::TONGUE_UP] = 0.6;
+    cavity.pose_into(&combo, &mut buf);
+    let fresh = cavity.pose(&combo);
+    for i in 0..buf.positions.len() {
+        assert!(buf.positions[i].distance(fresh.positions[i]) < 1e-6);
+        assert!(buf.normals[i].distance(fresh.normals[i]) < 1e-5);
+    }
+    println!(
+        "OralCavity: verts={} tris={} manifold={:?} upper_recess={:.2}mm lower_drop={:.2}mm",
+        neutral.positions.len(),
+        neutral.indices.len() / 3,
+        cavity.manifold_stats(),
+        (lm.mouth_center.z
+            - neutral.positions[cavity.upper_arch_range()]
+                .iter()
+                .map(|p| p.z)
+                .reduce(f32::max)
+                .unwrap())
+            * 1000.0,
+        lower_drop * 1000.0
+    );
+}
+
+#[test]
+fn psd_correctives_and_gaze_lid_coupling_activate_nonlinearly() {
+    let human = build_human(Archetype::SlimAthleticFemale);
+    let rig = FacialMuscleRig::build(&human);
+    let lm = rig.landmarks;
+    let base = rig.apply(&human, &[0.0; MUSCLE_COUNT]);
+
+    // Verify nonlinear PSD corrective on blink_l × cheek_raiser_l (no jaw rotation involved).
+    let mut m_a = [0.0f32; MUSCLE_COUNT];
+    m_a[ch::BLINK_L] = 1.0;
+    let mut m_b = [0.0f32; MUSCLE_COUNT];
+    m_b[ch::CHEEK_RAISER_L] = 1.0;
+    let mut m_ab = m_a;
+    m_ab[ch::CHEEK_RAISER_L] = 1.0;
+
+    let pa = rig.apply(&human, &m_a);
+    let pb = rig.apply(&human, &m_b);
+    let pab = rig.apply(&human, &m_ab);
+
+    let mut max_nonlin = 0.0f32;
+    for i in 0..base.positions.len() {
+        let lin = base.positions[i]
+            + (pa.positions[i] - base.positions[i])
+            + (pb.positions[i] - base.positions[i]);
+        let diff = pab.positions[i].distance(lin);
+        if diff > max_nonlin {
+            max_nonlin = diff;
+        }
+    }
+    assert!(
+        max_nonlin > 0.001,
+        "blink×cheek_raiser PSD corrective must be nonlinear (>1 mm), got {max_nonlin:.5}"
+    );
+
+    // Verify Duchenne zygomaticus_major_l × orbicularis_oculi_l PSD corrective.
+    let mut z_only = [0.0f32; MUSCLE_COUNT];
+    z_only[ch::ZYGOMATICUS_MAJOR_L] = 1.0;
+    let mut o_only = [0.0f32; MUSCLE_COUNT];
+    o_only[ch::ORBICULARIS_OCULI_L] = 1.0;
+    let mut zo = z_only;
+    zo[ch::ORBICULARIS_OCULI_L] = 1.0;
+    let pz = rig.apply(&human, &z_only);
+    let po = rig.apply(&human, &o_only);
+    let pzo = rig.apply(&human, &zo);
+    let mut max_duchenne_nonlin = 0.0f32;
+    for i in 0..base.positions.len() {
+        let lin = base.positions[i]
+            + (pz.positions[i] - base.positions[i])
+            + (po.positions[i] - base.positions[i]);
+        let diff = pzo.positions[i].distance(lin);
+        if diff > max_duchenne_nonlin {
+            max_duchenne_nonlin = diff;
+        }
+    }
+    assert!(
+        max_duchenne_nonlin > 0.0015,
+        "Duchenne zygomaticus×orbicularis PSD corrective must be nonlinear (>1.5 mm), got {max_duchenne_nonlin:.5}"
+    );
+
+    // Verify gaze-lid coupling: look_up > 0 lifts upper eyelid, look_up < 0 drapes it down.
+    let mut look_up = [0.0f32; MUSCLE_COUNT];
+    look_up[ch::LOOK_UP_L] = 1.0;
+    let mut look_dn = [0.0f32; MUSCLE_COUNT];
+    look_dn[ch::LOOK_UP_L] = -1.0;
+    let pup = rig.apply(&human, &look_up);
+    let pdn = rig.apply(&human, &look_dn);
+
+    let ec = lm.eye_center_l;
+    let mut max_lift = 0.0f32;
+    let mut max_drape = 0.0f32;
+    for (i, p) in human.rest_positions.iter().enumerate() {
+        if (p.x - ec.x).abs() < 0.012 * lm.scale
+            && p.y > ec.y
+            && p.y < ec.y + 0.010 * lm.scale
+            && p.z > ec.z + 0.002 * lm.scale
+        {
+            max_lift = max_lift.max(pup.positions[i].y - base.positions[i].y);
+            max_drape = max_drape.max(base.positions[i].y - pdn.positions[i].y);
+        }
+    }
+    assert!(max_lift > 0.001, "look_up=+1 should lift left upper lid (>1 mm), got {max_lift:.5}");
+    assert!(max_drape > 0.0015, "look_up=-1 should drape left upper lid (>1.5 mm), got {max_drape:.5}");
+
+    // Ensure normals remain exact vs full compute_smooth_normals when PSD + gaze coupling fire.
+    let full_n = compute_smooth_normals(&pzo.positions, &human.indices);
+    let mut max_n_err = 0.0f32;
+    for i in 0..pzo.positions.len() {
+        if pzo.positions[i].distance_squared(base.positions[i]) > 1e-10 {
+            max_n_err = max_n_err.max(pzo.normals[i].distance(full_n[i]));
+        }
+    }
+    assert!(max_n_err < 1e-4, "PSD normals diverged from full-mesh normals by {max_n_err}");
 }

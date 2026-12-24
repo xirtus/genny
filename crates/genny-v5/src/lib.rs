@@ -15,8 +15,11 @@ pub mod cage;
 pub mod face_muscles;
 pub mod fast_subd;
 pub mod fitter;
+pub mod glb_export;
 pub mod living;
+pub mod oral;
 pub mod presets;
+pub mod retarget;
 pub mod skin_synth;
 
 pub use cage::{
@@ -31,6 +34,14 @@ pub use face_muscles::{
 };
 pub use fast_subd::FastSubdStencil;
 pub use fitter::{BenchmarkMetrics, CageFitResult, FpmMesh, evaluate_benchmark, fit_cage_to_mesh};
+pub use glb_export::{
+    ExtraSubmesh, GlbExportOptions, GlbSummary, export_rigged_glb, validate_glb_bytes,
+};
 pub use living::{LivingFaceDrive, LivingHuman};
+pub use oral::{OralCavity, OralMesh};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
+pub use retarget::{
+    CoreJoint, CorePose, GennyInstinctRouter, mapped_bone_pairs, retarget_core_pose_to_human,
+    retarget_skeleton_pose_to_human,
+};
 pub use skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};

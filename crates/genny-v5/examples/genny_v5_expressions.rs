@@ -9,13 +9,13 @@
 use std::path::{Path, PathBuf};
 
 use bevy_math::{Vec3, vec3};
-use foreplay_motion::{FaceContext, FaceInstinct, FaceMuscleState, RigClass};
+use foreplay_motion::{FaceMicroLife, FaceMuscleState, MicroExpressionKind, SpeechVisemeDriver};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_skin::{Drive, Physique, Surroundings};
 use genny_v5::{
     Archetype, BaseCage, BuildOptions, DEFAULT_IRIS_RGB, FacialMuscleRig, GennyV5Basis, GrownHuman,
-    LivingHuman, MatsynthSkinSpec, MatsynthSkinTextures, PosedFace, SkinChartRegion, SkinSwatch,
-    measure_height,
+    LivingHuman, MatsynthSkinSpec, MatsynthSkinTextures, OralCavity, OralMesh, PosedFace,
+    SkinChartRegion, SkinSwatch, measure_height,
 };
 use image::{Rgb, RgbImage};
 
@@ -40,6 +40,7 @@ fn rasterize_face_and_eyes(
     h: usize,
     human: &GrownHuman,
     posed: &PosedFace,
+    oral: &OralMesh,
     base_rgb: [f32; 3],
     tile_face: &MatsynthSkinTextures,
     tile_body: &MatsynthSkinTextures,
@@ -271,6 +272,70 @@ fn rasterize_face_and_eyes(
             }
         }
     }
+
+    // Draw watertight procedural OralCavity (teeth arches + dark oral hood + tongue).
+    let proj_oral: Vec<[f32; 3]> = oral
+        .positions
+        .iter()
+        .map(|&p| {
+            let d = p - center;
+            [hw + d.dot(right) * scale, hh - d.dot(up) * scale, d.dot(fwd)]
+        })
+        .collect();
+    for tri in oral.indices.chunks_exact(3) {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (p0, p1, p2) = (proj_oral[ia], proj_oral[ib], proj_oral[ic]);
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let inv = 1.0 / area;
+        let x0 = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as isize;
+        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as isize).min(w as isize - 1);
+        let y0 = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as isize;
+        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as isize).min(h as isize - 1);
+        if x0 > x1 || y0 > y1 {
+            continue;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let w0 = ((p1[0] - px) * (p2[1] - py) - (p1[1] - py) * (p2[0] - px)) * inv;
+                let w1 = ((p2[0] - px) * (p0[1] - py) - (p2[1] - py) * (p0[0] - px)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let zv = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                let idx = y as usize * w + x as usize;
+                if zv >= zbuf[idx] {
+                    continue;
+                }
+                zbuf[idx] = zv;
+                let n = (oral.normals[ia] * w0 + oral.normals[ib] * w1 + oral.normals[ic] * w2).normalize_or(eye);
+                let c0 = oral.colors[ia];
+                let c1 = oral.colors[ib];
+                let c2 = oral.colors[ic];
+                let alb = [
+                    c0[0] * w0 + c1[0] * w1 + c2[0] * w2,
+                    c0[1] * w0 + c1[1] * w1 + c2[1] * w2,
+                    c0[2] * w0 + c1[2] * w1 + c2[2] * w2,
+                ];
+                let dif = ((n.dot(key) + 0.25) / 1.25).clamp(0.0, 1.0) * 0.78 + 0.16;
+                let hvec = (key + eye).normalize();
+                let spec = n.dot(hvec).max(0.0).powf(48.0) * if alb[0] > 0.7 { 0.45 } else { 0.18 };
+                img.put_pixel(
+                    (ox + x as usize) as u32,
+                    (oy + y as usize) as u32,
+                    Rgb([
+                        to_u8(alb[0] * dif + spec),
+                        to_u8(alb[1] * dif + spec),
+                        to_u8(alb[2] * dif + spec),
+                    ]),
+                );
+            }
+        }
+    }
 }
 
 fn save_to_both(img: &RgbImage, name: &str, out_a: &Path, out_b: &Path) -> Result<(), String> {
@@ -281,6 +346,7 @@ fn save_to_both(img: &RgbImage, name: &str, out_a: &Path, out_b: &Path) -> Resul
 fn render_expression_grid(
     human: &GrownHuman,
     rig: &FacialMuscleRig,
+    oral: &OralCavity,
     base_rgb: [f32; 3],
     iris_rgb: [f32; 3],
     tile_face: &MatsynthSkinTextures,
@@ -306,20 +372,23 @@ fn render_expression_grid(
     );
     let h = measure_height(&human.positions).unwrap_or(1.75);
     let face_c = vec3(0.0, h * 0.922, 0.055);
+    let mut posed_buf = PosedFace::for_rig(human, rig);
+    let mut oral_buf = oral.for_cavity();
     for (i, (_, state)) in presets.iter().enumerate() {
         let col = i % 4;
         let row = i / 4;
         let ox = pad + col * (tw + pad);
         let oy = pad + row * (th + pad);
-        let posed = rig.apply_into_mesh(human, &state.values, iris_rgb);
-        rasterize_face_and_eyes(&mut img, ox, oy, tw, th, human, &posed, base_rgb, tile_face, tile_body, face_c, 0.255, 14.0, 3.0);
+        rig.apply_into(human, &state.values, iris_rgb, &mut posed_buf);
+        oral.pose_into(&state.values, &mut oral_buf);
+        rasterize_face_and_eyes(&mut img, ox, oy, tw, th, human, &posed_buf, &oral_buf, base_rgb, tile_face, tile_body, face_c, 0.255, 14.0, 3.0);
     }
     img
 }
 
 fn main() -> Result<(), String> {
     let proof_dir = PathBuf::from("/tmp/genny-v5-proof");
-    let asset_dir = PathBuf::from("docs/amok/genny-v5-facial-instinct/assets");
+    let asset_dir = PathBuf::from("docs/maxvalue/living-face-2036/assets");
     std::fs::create_dir_all(&proof_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&asset_dir).map_err(|e| e.to_string())?;
 
@@ -327,7 +396,6 @@ fn main() -> Result<(), String> {
     let basis = GennyV5Basis::builtin_ref();
     let opts = BuildOptions::default();
     let drive = PelvicTissueDrive::default();
-    let face_instinct = FaceInstinct::train_default_starter();
 
     let swatch = SkinSwatch::from_linear_rgb([0.64, 0.45, 0.35]);
     let tile_body = MatsynthSkinTextures::synthesize(MatsynthSkinSpec {
@@ -345,19 +413,21 @@ fn main() -> Result<(), String> {
         swatch,
     });
 
-    // 1. Female 8-expression grid (SlimAthleticFemale)
+    // 1. Female 8-expression grid (SlimAthleticFemale + OralCavity + PSD correctives)
     let slim_f = basis.build_archetype(cage, Archetype::SlimAthleticFemale, true, &drive, &opts);
     let slim_f_rig = FacialMuscleRig::build(&slim_f);
-    let f_img = render_expression_grid(&slim_f, &slim_f_rig, BENCH_TONES[0].1, BENCH_TONES[0].2, &tile_face, &tile_body);
-    save_to_both(&f_img, "expressions_female_v1.png", &proof_dir, &asset_dir)?;
+    let slim_f_oral = OralCavity::build(&slim_f_rig.landmarks);
+    let f_img = render_expression_grid(&slim_f, &slim_f_rig, &slim_f_oral, BENCH_TONES[0].1, BENCH_TONES[0].2, &tile_face, &tile_body);
+    save_to_both(&f_img, "expressions_female_v2.png", &proof_dir, &asset_dir)?;
 
-    // 2. Male 8-expression grid (MuscularMale)
+    // 2. Male 8-expression grid (MuscularMale + OralCavity + PSD correctives)
     let musc_m = basis.build_archetype(cage, Archetype::MuscularMale, true, &drive, &opts);
     let musc_m_rig = FacialMuscleRig::build(&musc_m);
-    let m_img = render_expression_grid(&musc_m, &musc_m_rig, BENCH_TONES[3].1, BENCH_TONES[3].2, &tile_face, &tile_body);
-    save_to_both(&m_img, "expressions_male_v1.png", &proof_dir, &asset_dir)?;
+    let musc_m_oral = OralCavity::build(&musc_m_rig.landmarks);
+    let m_img = render_expression_grid(&musc_m, &musc_m_rig, &musc_m_oral, BENCH_TONES[3].1, BENCH_TONES[3].2, &tile_face, &tile_body);
+    save_to_both(&m_img, "expressions_male_v2.png", &proof_dir, &asset_dir)?;
 
-    // 3. All 5 smiling with procedural eyeballs + MatSynth PBR skin
+    // 3. All 5 smiling with procedural eyeballs + OralCavity + MatSynth PBR skin
     let tw = 260usize;
     let th = 280usize;
     let pad = 6usize;
@@ -366,40 +436,51 @@ fn main() -> Result<(), String> {
     for (i, &(arch, rgb, iris)) in BENCH_TONES.iter().enumerate() {
         let g = basis.build_archetype(cage, arch, true, &drive, &opts);
         let rig = FacialMuscleRig::build(&g);
+        let oral = OralCavity::build(&rig.landmarks);
         let posed = rig.apply_into_mesh(&g, &smile.values, iris);
+        let oral_m = oral.pose(&smile.values);
         let h = measure_height(&g.positions).unwrap_or(1.75);
-        rasterize_face_and_eyes(&mut s5, pad + i * (tw + pad), pad, tw, th, &g, &posed, rgb, &tile_face, &tile_body, vec3(0.0, h * 0.922, 0.055), 0.255, 14.0, 3.0);
+        rasterize_face_and_eyes(&mut s5, pad + i * (tw + pad), pad, tw, th, &g, &posed, &oral_m, rgb, &tile_face, &tile_body, vec3(0.0, h * 0.922, 0.055), 0.255, 14.0, 3.0);
     }
-    save_to_both(&s5, "all5_smiles_v1.png", &proof_dir, &asset_dir)?;
+    save_to_both(&s5, "all5_smiles_v2.png", &proof_dir, &asset_dir)?;
 
-    // 4. Live FaceInstinct + LivingHuman 6-frame timeline
-    let scenarios: [(Drive, [f32; 8], [f32; 2], [f32; 2], f32); 6] = [
-        (Drive::REST, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 0.5),
-        (Drive::REST, [0.75, 0.35, 0.2, 0.90, 0.0, 0.0, 0.0, 0.0], [0.15, 0.05], [0.0, 0.0], 0.5),
-        (Drive::REST, [0.95, 0.80, 0.3, 1.00, 0.0, 0.0, 0.2, 0.0], [-0.1, 0.1], [0.35, 0.40], 0.5),
-        (Drive::REST, [0.0, 0.85, 0.0, 0.0, 0.0, 0.0, 0.95, 0.0], [0.65, 0.35], [0.0, 0.25], 0.5),
-        (Drive::REST, [-0.85, 0.75, 0.75, 0.0, 0.3, 0.0, 0.0, 0.25], [-0.35, -0.1], [0.0, 0.0], 0.5),
-        (Drive::run(3.8), [-0.25, 0.85, 0.2, 0.0, 0.95, 0.15, 0.0, 0.0], [0.0, 0.0], [0.0, 0.55], 75.0),
-    ];
+    // 4. SpeechVisemeDriver + FaceMicroLife + LivingHuman 6-frame co-articulated timeline
+    let speech_frames = SpeechVisemeDriver::from_text("Hello world! Amazing!", 2.0, 30.0);
+    let mut micro = FaceMicroLife::new(0x5F1E_2036);
     let mut tl = RgbImage::from_pixel((6 * tw + 7 * pad) as u32, (th + 2 * pad) as u32, Rgb([18, 20, 26]));
     let mut living = LivingHuman::new(Physique::default(), Surroundings::at(27.0));
-    let mut state = FaceMuscleState::neutral();
-    for (i, &(ref drv, emo, gaze, speech, secs)) in scenarios.iter().enumerate() {
-        let mut live_slim_f = slim_f.clone();
-        let fd = living.step(secs, drv, emo, gaze, speech);
-        living.modulate_skin_masks(&mut live_slim_f);
-        let ctx = FaceContext::from_array(fd.to_array());
-        // Step checked through strict /rig/biped/face isolation!
-        for _ in 0..8 {
-            face_instinct
-                .step_checked(&RigClass::BipedFace, &ctx, &mut state, 0.04)
-                .map_err(|e| e.to_string())?;
+    let mut posed_buf = PosedFace::for_rig(&slim_f, &slim_f_rig);
+    let mut oral_buf = slim_f_oral.for_cavity();
+    let sample_idx = [0usize, 12, 24, 36, 48, 56];
+    let mut next_panel = 0usize;
+    let total_frames = speech_frames.len().min(60);
+    for fi in 0..total_frames {
+        let mut st = speech_frames[fi];
+        if fi == 22 {
+            micro.trigger_micro(MicroExpressionKind::FlashSmile, 0.75, 0.30);
         }
-        let posed = slim_f_rig.apply_into_mesh(&live_slim_f, &state.values, DEFAULT_IRIS_RGB);
-        let h = measure_height(&live_slim_f.positions).unwrap_or(1.75);
-        rasterize_face_and_eyes(&mut tl, pad + i * (tw + pad), pad, tw, th, &live_slim_f, &posed, BENCH_TONES[0].1, &tile_face, &tile_body, vec3(0.0, h * 0.922, 0.055), 0.255, 14.0, 3.0);
+        let gaze = match fi {
+            0..=14 => [0.25, 0.18],
+            15..=32 => [0.05, 0.0],
+            33..=46 => [-0.25, -0.18],
+            _ => [0.05, 0.04],
+        };
+        let breath = (fi as f32 / 30.0 * 0.28).rem_euclid(1.0);
+        micro.apply(1.0 / 30.0, breath, 0.45, gaze, &mut st);
+        if next_panel < sample_idx.len() && fi == sample_idx[next_panel] {
+            let col = next_panel;
+            next_panel += 1;
+            let mut live_slim_f = slim_f.clone();
+            let drv = if col == 5 { Drive::run(3.2) } else { Drive::REST };
+            let _ = living.step(if col == 5 { 45.0 } else { 0.35 }, &drv, [0.5, 0.4, 0.1, 0.5, 0.0, 0.0, 0.2, 0.0], [0.0, 0.0], [0.3, 0.4]);
+            living.modulate_skin_masks(&mut live_slim_f);
+            slim_f_rig.apply_into(&live_slim_f, &st.values, DEFAULT_IRIS_RGB, &mut posed_buf);
+            slim_f_oral.pose_into(&st.values, &mut oral_buf);
+            let h = measure_height(&live_slim_f.positions).unwrap_or(1.75);
+            rasterize_face_and_eyes(&mut tl, pad + col * (tw + pad), pad, tw, th, &live_slim_f, &posed_buf, &oral_buf, BENCH_TONES[0].1, &tile_face, &tile_body, vec3(0.0, h * 0.922, 0.055), 0.255, 14.0, 3.0);
+        }
     }
-    save_to_both(&tl, "instinct_face_timeline_v1.png", &proof_dir, &asset_dir)?;
-    println!("WROTE all 4 facial Instinct PBR proof sheets to {} and {}", proof_dir.display(), asset_dir.display());
+    save_to_both(&tl, "speech_micro_timeline_v2.png", &proof_dir, &asset_dir)?;
+    println!("WROTE all 4 v2 facial PBR proof sheets to {} and {}", proof_dir.display(), asset_dir.display());
     Ok(())
 }
