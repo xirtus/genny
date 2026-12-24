@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use bevy_math::{Quat, Vec3, vec3};
+use bevy_math::{Mat3, Quat, Vec3, Vec3A, vec3};
 
 use crate::{
     GrownHuman, compute_smooth_normals, measure_chin_y, measure_height, measure_mouth_seam_y,
@@ -531,16 +531,16 @@ impl EyePair {
         out_pos.resize(total, Vec3::ZERO);
         out_norm.resize(total, Vec3::Z);
 
-        let rot_l = eye_gaze_quat(look_side_l, look_up_l);
-        let rot_r = eye_gaze_quat(look_side_r, look_up_r);
+        let m_l = Mat3::from_quat(eye_gaze_quat(look_side_l, look_up_l));
+        let m_r = Mat3::from_quat(eye_gaze_quat(look_side_r, look_up_r));
 
         for (i, &d) in self.unit_dirs.iter().enumerate() {
-            let n = rot_l * d;
+            let n = m_l * d;
             out_norm[i] = n;
             out_pos[i] = self.center_l + n * self.radius;
         }
         for (i, &d) in self.unit_dirs.iter().enumerate() {
-            let n = rot_r * d;
+            let n = m_r * d;
             out_norm[nv_one + i] = n;
             out_pos[nv_one + i] = self.center_r + n * self.radius;
         }
@@ -668,6 +668,9 @@ pub struct PosedFace {
     pub eye_colors: Vec<[f32; 3]>,
     pub eye_indices: Vec<u32>,
     eye_iris_rgb: [f32; 3],
+    /// Private SIMD-aligned scratch buffers for L2-local zero-alloc normal recomputation.
+    local_pos: Vec<Vec3A>,
+    local_norm: Vec<Vec3A>,
 }
 
 impl PosedFace {
@@ -689,6 +692,7 @@ impl PosedFace {
         };
         let (eye_positions, eye_normals, eye_colors) =
             rig.eyes.pose(0.0, 0.0, 0.0, 0.0, rig.eyes.iris_rgb);
+        let dv = rig.dirty_verts.len();
         Self {
             positions: base_pos.to_vec(),
             normals,
@@ -698,6 +702,8 @@ impl PosedFace {
             eye_colors,
             eye_indices: rig.eyes.indices.clone(),
             eye_iris_rgb: rig.eyes.iris_rgb,
+            local_pos: vec![Vec3A::ZERO; dv],
+            local_norm: vec![Vec3A::ZERO; dv],
         }
     }
     /// Returns a convenient read-only view of the eyeball mesh buffers for rendering.
@@ -722,6 +728,23 @@ impl PosedFace {
     }
 }
 
+/// Precomputed sparse RigLogic-inspired PSD (Pose-Space Deformation) corrective
+/// driven by the nonlinear product `w_a * w_b` of two muscle activations.
+#[derive(Clone, Debug)]
+struct PsdCorrective {
+    ch_a: usize,
+    ch_b: usize,
+    deltas: Vec<(u32, Vec3)>,
+}
+
+/// Number of bilateral RigLogic-inspired PSD corrective combos (6 pairs × L/R).
+const PSD_COUNT: usize = 12;
+
+/// Eyelid-follows-gaze coupling gain lifting upper lid on `look_up > 0`.
+const GAZE_LEVATOR_GAIN: f32 = 0.38;
+/// Eyelid-follows-gaze coupling gain draping upper lid on `look_up < 0`.
+const GAZE_BLINK_GAIN: f32 = 0.32;
+
 /// Precomputed sparse facial muscle rig targeting `< 1.0 ms` per-frame `apply()`.
 #[derive(Clone, Debug)]
 pub struct FacialMuscleRig {
@@ -731,16 +754,19 @@ pub struct FacialMuscleRig {
     /// Sparse `(vertex_idx, displacement)` pull table for each of the 65 channels.
     /// Non-linear channels (gaze, jaw hinge) leave their slot empty and are handled directly.
     muscle_deltas: Vec<Vec<(u32, Vec3)>>,
+    /// 12 sparse nonlinear muscle-pair PSD corrective delta tables (`w_a * w_b`).
+    psd_correctives: Vec<PsdCorrective>,
     /// Sparse `(vertex_idx, jaw_weight)` for smooth jaw hinge rotation and shifts.
     jaw_weights: Vec<(u32, f32)>,
     /// Sparse wrinkle-zone weights: `[crows_feet, nasolabial, glabella, forehead]`.
     wrinkle_zones: [Vec<(u32, f32)>; 4],
     /// Sparse set of all face vertices whose positions can change.
     dirty_verts: Vec<u32>,
-    /// Sparse triangles touching any movable vertex, paired with a 3-bit corner
-    /// mask (`bit 0/1/2` = corner `a/b/c` is in `dirty_verts`) for branch-light
-    /// sequential normal accumulation without random mask lookups.
-    dirty_tris: Vec<([u32; 3], u8)>,
+    /// Interior face triangles mapped into compact `0..dirty_verts.len()` `u16` indices
+    /// (6 B/tri vs 12 B/tri, branch-free L2-local normal accumulation).
+    interior_local_tris: Vec<[u16; 3]>,
+    /// Rim face triangles touching 1 or 2 dirty corners (or overflow if `dv > 65535`).
+    border_dirty_tris: Vec<([u32; 3], u8)>,
 }
 
 impl FacialMuscleRig {
@@ -769,6 +795,27 @@ impl FacialMuscleRig {
 
         let nv = pos.len();
         let mut muscle_deltas: Vec<Vec<(u32, Vec3)>> = (0..MUSCLE_COUNT).map(|_| Vec::new()).collect();
+        let mut psd_correctives: Vec<PsdCorrective> = vec![
+            // 0, 1: jaw_open × zygomaticus_major_l/r (de-pinch lip corner & soften cheek fold)
+            PsdCorrective { ch_a: ch::JAW_OPEN, ch_b: ch::ZYGOMATICUS_MAJOR_L, deltas: Vec::new() },
+            PsdCorrective { ch_a: ch::JAW_OPEN, ch_b: ch::ZYGOMATICUS_MAJOR_R, deltas: Vec::new() },
+            // 2, 3: blink_l/r × cheek_raiser_l/r (eyelid-cheek volume clearance)
+            PsdCorrective { ch_a: ch::BLINK_L, ch_b: ch::CHEEK_RAISER_L, deltas: Vec::new() },
+            PsdCorrective { ch_a: ch::BLINK_R, ch_b: ch::CHEEK_RAISER_R, deltas: Vec::new() },
+            // 4, 5: corrugator_l/r × orbicularis_oculi_l/r (glabella/brow anti-overlap)
+            PsdCorrective { ch_a: ch::CORRUGATOR_L, ch_b: ch::ORBICULARIS_OCULI_L, deltas: Vec::new() },
+            PsdCorrective { ch_a: ch::CORRUGATOR_R, ch_b: ch::ORBICULARIS_OCULI_R, deltas: Vec::new() },
+            // 6, 7: jaw_open × orbicularis_oris_l/r (preserve lip arch thickness when open)
+            PsdCorrective { ch_a: ch::JAW_OPEN, ch_b: ch::ORBICULARIS_ORIS_L, deltas: Vec::new() },
+            PsdCorrective { ch_a: ch::JAW_OPEN, ch_b: ch::ORBICULARIS_ORIS_R, deltas: Vec::new() },
+            // 8, 9: zygomaticus_major_l/r × orbicularis_oculi_l/r (Duchenne malar lift)
+            PsdCorrective { ch_a: ch::ZYGOMATICUS_MAJOR_L, ch_b: ch::ORBICULARIS_OCULI_L, deltas: Vec::new() },
+            PsdCorrective { ch_a: ch::ZYGOMATICUS_MAJOR_R, ch_b: ch::ORBICULARIS_OCULI_R, deltas: Vec::new() },
+            // 10, 11: depressor_anguli_oris_l/r × mentalis (clean chin-dimple contour)
+            PsdCorrective { ch_a: ch::DEPRESSOR_ANGULI_ORIS_L, ch_b: ch::MENTALIS, deltas: Vec::new() },
+            PsdCorrective { ch_a: ch::DEPRESSOR_ANGULI_ORIS_R, ch_b: ch::MENTALIS, deltas: Vec::new() },
+        ];
+        debug_assert_eq!(psd_correctives.len(), PSD_COUNT);
         let mut jaw_weights: Vec<(u32, f32)> = Vec::new();
         let mut wrinkle_zones: [Vec<(u32, f32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut movable = vec![false; nv];
@@ -797,7 +844,8 @@ impl FacialMuscleRig {
             let n = normals[vi];
             let mut moved = false;
             let mut push_delta = |chan: usize, vi: usize, delta: Vec3| {
-                if delta.length_squared() > 1e-11 && delta.is_finite() {
+                // Filter sub-20 µm Gaussian tails to keep dirty_verts/dirty_tris compact.
+                if delta.length_squared() > 4e-10 && delta.is_finite() {
                     muscle_deltas[chan].push((vi as u32, delta));
                     moved = true;
                 }
@@ -1150,10 +1198,86 @@ impl FacialMuscleRig {
             let j_depth = smoothstep(lm.jaw_hinge.z - 0.008 * sc, lm.jaw_hinge.z + 0.045 * sc, p.z);
             let jw = j_below * j_neck * j_width * j_depth;
             drop(push_delta);
-            if jw > 0.004 {
+            if jw > 0.015 {
                 jaw_weights.push((vi as u32, jw));
                 moved = true;
             }
+
+            // ── 6b. 12 RigLogic-inspired nonlinear PSD corrective combos ─────
+            let mut push_psd = |slot: usize, delta: Vec3| {
+                // Skip sub-0.03 mm tail noise to keep dirty_verts/dirty_tris lean.
+                if delta.length_squared() > 1e-9 && delta.is_finite() {
+                    psd_correctives[slot].deltas.push((vi as u32, delta));
+                    moved = true;
+                }
+            };
+            for (side_idx, ((corner, ec), sign)) in [
+                ((lm.mouth_corner_l, lm.eye_center_l), 1.0f32),
+                ((lm.mouth_corner_r, lm.eye_center_r), -1.0f32),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let s_w = if side_idx == 0 { side_l } else { side_r };
+
+                // Pair 0/1: jaw_open × zygomaticus_major — de-pinch corner & soften fold.
+                let corner_psd = gauss(p.x - corner.x, 0.015 * sc)
+                    * gauss(p.y - corner.y, 0.013 * sc)
+                    * mouth_front;
+                push_psd(
+                    side_idx,
+                    vec3(-sign * 0.0014 * sc, -0.0018 * sc, 0.0018 * sc) * corner_psd,
+                );
+
+                // Pair 2/3: blink × cheek_raiser — eyelid-cheek volume clearance.
+                let infraorb = gauss(p.x - ec.x, 0.014 * sc)
+                    * gauss(p.y - (ec.y - 0.0065 * sc), 0.0075 * sc)
+                    * smoothstep(-0.003 * sc, 0.005 * sc, p.z - ec.z);
+                push_psd(
+                    2 + side_idx,
+                    vec3(0.0, -0.0019 * sc, 0.0018 * sc) * infraorb,
+                );
+
+                // Pair 4/5: corrugator × orbicularis_oculi — glabella/brow anti-overlap.
+                let brow_psd = gauss(p.x - sign * 0.015 * sc, 0.016 * sc)
+                    * gauss(p.y - (lm.brow_y - 0.002 * sc), 0.012 * sc)
+                    * front_mask;
+                push_psd(
+                    4 + side_idx,
+                    vec3(-sign * 0.0006 * sc, 0.0015 * sc, 0.0017 * sc) * brow_psd,
+                );
+
+                // Pair 6/7: jaw_open × orbicularis_oris — preserve lip arch fullness.
+                let lip_arch = gauss(p.x, mouth_hw * 1.12)
+                    * gauss(p.y - mc.y, 0.011 * sc)
+                    * mouth_front
+                    * s_w;
+                let part_y = if p.y >= mc.y { 0.0010 * sc } else { -0.0010 * sc };
+                push_psd(
+                    6 + side_idx,
+                    vec3(0.0, part_y, 0.0022 * sc) * lip_arch,
+                );
+
+                // Pair 8/9: zygomaticus_major × orbicularis_oculi — Duchenne malar lift.
+                let malar = gauss(p.x - (ec.x + sign * 0.009 * sc), 0.020 * sc)
+                    * gauss(p.y - (nose.y + 0.008 * sc), 0.016 * sc)
+                    * cheek_front;
+                push_psd(
+                    8 + side_idx,
+                    vec3(sign * 0.0009 * sc, 0.0025 * sc, 0.0024 * sc) * malar,
+                );
+
+                // Pair 10/11: depressor_anguli_oris × mentalis — clean chin-dimple contour.
+                let chin_psd = gauss(p.x - sign * 0.014 * sc, 0.016 * sc)
+                    * gauss(p.y - (lm.chin_y + 0.018 * sc), 0.012 * sc)
+                    * mouth_front;
+                push_psd(
+                    10 + side_idx,
+                    vec3(sign * 0.0006 * sc, -0.0013 * sc, 0.0016 * sc) * chin_psd,
+                );
+            }
+            drop(push_psd);
+
             if moved {
                 movable[vi] = true;
             }
@@ -1173,32 +1297,52 @@ impl FacialMuscleRig {
             }
         }
 
-        // Precompute sparse dirty triangles touching any movable vertex so runtime
-        // normal refresh skips static body triangles while staying exact on every
-        // moved vertex (never dropping incident static triangles).
-        let mut dirty_tris = Vec::with_capacity(6_000);
-        for tri in human.indices.chunks_exact(3) {
-            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let flags = (movable[a] as u8) | ((movable[b] as u8) << 1) | ((movable[c] as u8) << 2);
-            if flags != 0 {
-                dirty_tris.push(([tri[0], tri[1], tri[2]], flags));
-            }
-        }
         let movable_verts: Vec<u32> = movable
             .iter()
             .enumerate()
             .filter_map(|(vi, &m)| m.then_some(vi as u32))
             .collect();
+        let use_local_u16 = movable_verts.len() <= u16::MAX as usize;
+        let mut global_to_local = if use_local_u16 {
+            vec![u16::MAX; nv]
+        } else {
+            Vec::new()
+        };
+        if use_local_u16 {
+            for (li, &vi) in movable_verts.iter().enumerate() {
+                global_to_local[vi as usize] = li as u16;
+            }
+        }
+
+        // Split dirty triangles into compact L2-local interior tris (`flags == 7`)
+        // and thin border ring (`flags != 7`).
+        let mut interior_local_tris = Vec::with_capacity(6_000);
+        let mut border_dirty_tris = Vec::with_capacity(512);
+        for tri in human.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let flags = (movable[a] as u8) | ((movable[b] as u8) << 1) | ((movable[c] as u8) << 2);
+            if flags == 7 && use_local_u16 {
+                interior_local_tris.push([
+                    global_to_local[a],
+                    global_to_local[b],
+                    global_to_local[c],
+                ]);
+            } else if flags != 0 {
+                border_dirty_tris.push(([tri[0], tri[1], tri[2]], flags));
+            }
+        }
 
         Self {
             landmarks: lm,
             eyes,
             vertex_count: nv,
             muscle_deltas,
+            psd_correctives,
             jaw_weights,
             wrinkle_zones,
             dirty_verts: movable_verts,
-            dirty_tris,
+            interior_local_tris,
+            border_dirty_tris,
         }
     }
 
@@ -1246,6 +1390,8 @@ impl FacialMuscleRig {
                     sanitize_01(iris_rgb[1]),
                     sanitize_01(iris_rgb[2]),
                 ],
+                local_pos: Vec::new(),
+                local_norm: Vec::new(),
             };
         }
 
@@ -1278,10 +1424,13 @@ impl FacialMuscleRig {
             *out = self.apply_into_mesh(human, muscles, iris_rgb);
             return;
         }
+        let dv = self.dirty_verts.len();
         if out.positions.len() != self.vertex_count
             || out.normals.len() != self.vertex_count
             || out.wrinkle_strain.len() != self.vertex_count
             || out.eye_indices.len() != self.eyes.indices.len()
+            || out.local_pos.len() != dv
+            || out.local_norm.len() != dv
         {
             *out = PosedFace::for_rig(human, self);
         }
@@ -1296,19 +1445,28 @@ impl FacialMuscleRig {
             }
         }
 
-        // 1. Apply sparse linear FACS muscle pull tables.
+        // 1. Apply sparse linear FACS muscle pull tables (with eyelid-follows-gaze coupling).
+        let look_up_l = sanitize_sym(muscles[ch::LOOK_UP_L]);
+        let look_up_r = sanitize_sym(muscles[ch::LOOK_UP_R]);
         for (ci, table) in self.muscle_deltas.iter().enumerate() {
             if table.is_empty() {
                 continue;
             }
-            let raw = muscles[ci];
-            if !raw.is_finite() {
-                continue;
-            }
-            let w = if matches!(ci, ch::MOUTH_SIDE | ch::TONGUE_SIDE | ch::TONGUE_UP) {
-                raw.clamp(-1.0, 1.0)
-            } else {
-                raw.clamp(0.0, 1.0)
+            let w = match ci {
+                ch::LEVATOR_PALPEBRAE_L => {
+                    (sanitize_01(muscles[ci]) + GAZE_LEVATOR_GAIN * look_up_l.max(0.0)).clamp(0.0, 1.0)
+                }
+                ch::LEVATOR_PALPEBRAE_R => {
+                    (sanitize_01(muscles[ci]) + GAZE_LEVATOR_GAIN * look_up_r.max(0.0)).clamp(0.0, 1.0)
+                }
+                ch::BLINK_L => {
+                    (sanitize_01(muscles[ci]) + GAZE_BLINK_GAIN * (-look_up_l).max(0.0)).clamp(0.0, 1.0)
+                }
+                ch::BLINK_R => {
+                    (sanitize_01(muscles[ci]) + GAZE_BLINK_GAIN * (-look_up_r).max(0.0)).clamp(0.0, 1.0)
+                }
+                ch::MOUTH_SIDE | ch::TONGUE_SIDE | ch::TONGUE_UP => sanitize_sym(muscles[ci]),
+                _ => sanitize_01(muscles[ci]),
             };
             if w.abs() <= 1e-5 {
                 continue;
@@ -1318,31 +1476,68 @@ impl FacialMuscleRig {
             }
         }
 
+        // 1b. Apply 12 sparse nonlinear PSD corrective combos (a * b product weights).
+        for psd in &self.psd_correctives {
+            let wa = sanitize_01(muscles[psd.ch_a]);
+            let wb = sanitize_01(muscles[psd.ch_b]);
+            let wp = wa * wb;
+            if wp <= 1e-4 {
+                continue;
+            }
+            for &(vi, delta) in &psd.deltas {
+                out.positions[vi as usize] += delta * wp;
+            }
+        }
+
         // 2. Apply smooth jaw hinge rotation + lateral swing + protrusion.
         let jaw_open = sanitize_01(muscles[ch::JAW_OPEN]);
         let jaw_side = sanitize_sym(muscles[ch::JAW_SIDE]);
         let jaw_fwd = sanitize_01(muscles[ch::JAW_FORWARD]);
         if jaw_open > 1e-4 || jaw_side.abs() > 1e-4 || jaw_fwd > 1e-4 {
             let hinge = self.landmarks.jaw_hinge;
-            let q_jaw = Quat::from_rotation_y(jaw_side * MAX_JAW_SIDE_RAD)
-                * Quat::from_rotation_x(jaw_open * MAX_JAW_OPEN_RAD);
+            let m_jaw = Mat3::from_quat(
+                Quat::from_rotation_y(jaw_side * MAX_JAW_SIDE_RAD)
+                    * Quat::from_rotation_x(jaw_open * MAX_JAW_OPEN_RAD),
+            );
             let fwd_shift = vec3(0.0, 0.0, jaw_fwd * 0.0085 * self.landmarks.scale);
+            let offset = hinge - m_jaw * hinge + fwd_shift;
             for &(vi, jw) in &self.jaw_weights {
                 let idx = vi as usize;
                 let p = out.positions[idx];
-                let target = hinge + q_jaw * (p - hinge) + fwd_shift;
-                out.positions[idx] = p.lerp(target, jw);
+                out.positions[idx] = p + (m_jaw * p + offset - p) * jw;
             }
         }
 
         // 3. Recompute exact smooth normals on the movable face vertices only.
-        for &vi in &self.dirty_verts {
-            out.normals[vi as usize] = Vec3::ZERO;
+        // Gather into compact SIMD-aligned `Vec3A` L2-local buffers so
+        // `interior_local_tris` (`[u16; 3]`, 6 B/tri) runs branch-free with NEON.
+        if !self.interior_local_tris.is_empty() {
+            let lpos = &mut out.local_pos[..dv];
+            let lnorm = &mut out.local_norm[..dv];
+            for (li, &vi) in self.dirty_verts.iter().enumerate() {
+                lpos[li] = Vec3A::from(out.positions[vi as usize]);
+            }
+            lnorm.fill(Vec3A::ZERO);
+            for &[a, b, c] in &self.interior_local_tris {
+                let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                let pa = lpos[ia];
+                let fn_ = (lpos[ib] - pa).cross(lpos[ic] - pa);
+                lnorm[ia] += fn_;
+                lnorm[ib] += fn_;
+                lnorm[ic] += fn_;
+            }
+            for (li, &vi) in self.dirty_verts.iter().enumerate() {
+                out.normals[vi as usize] = Vec3::from(lnorm[li]);
+            }
+        } else {
+            for &vi in &self.dirty_verts {
+                out.normals[vi as usize] = Vec3::ZERO;
+            }
         }
-        for &([a, b, c], flags) in &self.dirty_tris {
+        for &([a, b, c], flags) in &self.border_dirty_tris {
             let (ia, ib, ic) = (a as usize, b as usize, c as usize);
-            let fn_ = (out.positions[ib] - out.positions[ia])
-                .cross(out.positions[ic] - out.positions[ia]);
+            let pa = out.positions[ia];
+            let fn_ = (out.positions[ib] - pa).cross(out.positions[ic] - pa);
             if (flags & 1) != 0 {
                 out.normals[ia] += fn_;
             }
