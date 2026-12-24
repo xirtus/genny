@@ -20,8 +20,8 @@ use crate::rig_instinct::{RigClass, RigError};
 
 /// Binary magic header for isolated facial-muscle instinct payloads.
 pub const FACE_INSTINCT_MAGIC: &[u8; 8] = b"FPFACE01";
-/// Current `FPFACE01` binary payload version.
-pub const FACE_INSTINCT_VERSION: u8 = 1;
+/// Current `FPFACE01` binary payload version (`v1` remains readable for compatibility).
+pub const FACE_INSTINCT_VERSION: u8 = 2;
 /// Input context dimensionality for [`FaceContext`].
 pub const FACE_CONTEXT_DIM: usize = 16;
 /// Hidden layer width of the facial synergy MLP.
@@ -34,6 +34,92 @@ pub const DEFAULT_FACE_TAU_S: f32 = 0.065;
 
 /// Maximum allowed UTF-8 byte length for embedded provenance strings.
 const MAX_SOURCES_BYTES: usize = 1024 * 1024;
+/// Maximum allowed nesting depth for the pure-Rust BEAT2/ARKit JSON parser.
+const MAX_JSON_DEPTH: usize = 32;
+/// Bounds for empirically calibrated per-channel temporal inertia constants.
+const MIN_CHANNEL_TAU_S: f32 = 0.02;
+const MAX_CHANNEL_TAU_S: f32 = 1.5;
+
+/// Canonical Apple ARKit 52 blendshape ordering for unnamed float-array JSON dumps.
+const ARKIT_52_NAMES: [&str; 52] = [
+    "eyeBlinkLeft",
+    "eyeLookDownLeft",
+    "eyeLookInLeft",
+    "eyeLookOutLeft",
+    "eyeLookUpLeft",
+    "eyeSquintLeft",
+    "eyeWideLeft",
+    "eyeBlinkRight",
+    "eyeLookDownRight",
+    "eyeLookInRight",
+    "eyeLookOutRight",
+    "eyeLookUpRight",
+    "eyeSquintRight",
+    "eyeWideRight",
+    "jawForward",
+    "jawLeft",
+    "jawRight",
+    "jawOpen",
+    "mouthClose",
+    "mouthFunnel",
+    "mouthPucker",
+    "mouthLeft",
+    "mouthRight",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+    "mouthDimpleLeft",
+    "mouthDimpleRight",
+    "mouthStretchLeft",
+    "mouthStretchRight",
+    "mouthRollLower",
+    "mouthRollUpper",
+    "mouthShrugLower",
+    "mouthShrugUpper",
+    "mouthPressLeft",
+    "mouthPressRight",
+    "mouthLowerDownLeft",
+    "mouthLowerDownRight",
+    "mouthUpperUpLeft",
+    "mouthUpperUpRight",
+    "browDownLeft",
+    "browDownRight",
+    "browInnerUp",
+    "browOuterUpLeft",
+    "browOuterUpRight",
+    "cheekPuff",
+    "cheekSquintLeft",
+    "cheekSquintRight",
+    "noseSneerLeft",
+    "noseSneerRight",
+    "tongueOut",
+];
+
+fn default_channel_tau_s(base_tau: f32) -> [f32; FACE_MUSCLE_CHANNELS] {
+    let base = if base_tau.is_finite() && base_tau > 1e-4 {
+        base_tau
+    } else {
+        DEFAULT_FACE_TAU_S
+    };
+    let mut taus = [base; FACE_MUSCLE_CHANNELS];
+    for (i, slot) in taus.iter_mut().enumerate() {
+        *slot = if i == 10 || i == 11 {
+            // Eyelid blinks react noticeably faster than cheek/brow muscles.
+            base * 0.45
+        } else if i < 56 && i % 2 == 0 {
+            base * 0.94
+        } else if i < 56 && i % 2 == 1 {
+            base * 1.12
+        } else if i == 57 {
+            // Jaw reacts crisply for speech/exertion.
+            base * 0.78
+        } else {
+            base
+        };
+    }
+    taus
+}
 
 /// Frozen 65-channel facial muscle layout for `/rig/biped/face`.
 pub const FACE_CHANNEL_NAMES: [&str; FACE_MUSCLE_CHANNELS] = [
@@ -680,6 +766,461 @@ impl FaceMuscleState {
         }
         Ok(frames)
     }
+
+    /// Maps named `(channel_or_arkit_name, weight)` pairs into a 65-channel
+    /// [`FaceMuscleState`], supporting both ARKit blendshape names and canonical
+    /// `FACE_CHANNEL_NAMES`.
+    fn from_named_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, f32)>) -> Self {
+        let mut arkit_pairs = Vec::new();
+        let mut direct_overrides = Vec::new();
+        for (name, val) in pairs {
+            if is_known_arkit_column(name) {
+                arkit_pairs.push((name, val));
+            } else if let Some(idx) = Self::channel_index(name.trim()) {
+                direct_overrides.push((idx, val));
+            }
+        }
+        let mut st = Self::from_arkit_pairs(arkit_pairs);
+        for (idx, val) in direct_overrides {
+            st.values[idx] = if is_bipolar_channel(idx) {
+                clean_bipolar(val)
+            } else {
+                clean_unit(val)
+            };
+        }
+        st.clamped()
+    }
+
+    /// Parses a BEAT2 / ARKit blendshape JSON export using a minimal pure-Rust
+    /// JSON parser (zero `serde`, strict nesting limit, panic-free on malformed,
+    /// truncated, deeply-nested, or non-finite input).
+    ///
+    /// Supported root shapes:
+    /// 1. Array of objects: `[{"mouthSmileLeft": 0.8, ...}, ...]`
+    /// 2. Object with `frames` only: `{"frames": [[...]]}` (52-float ARKit order
+    ///    or 65-float canonical muscle order)
+    /// 3. Object with `names` + `frames`: `{"names": [...], "frames": [[...]]}`
+    pub fn from_beat2_json(json: &str) -> Result<Vec<Self>, String> {
+        let val = parse_json(json)?;
+        match val {
+            JsonValue::Array(items) => {
+                let mut frames = Vec::with_capacity(items.len());
+                for item in items {
+                    let JsonValue::Object(entries) = item else {
+                        return Err("BEAT2 JSON array elements must be objects".to_string());
+                    };
+                    let pairs = entries.iter().filter_map(|(k, v)| match v {
+                        JsonValue::Number(n) => Some((k.as_str(), *n as f32)),
+                        _ => None,
+                    });
+                    frames.push(Self::from_named_pairs(pairs));
+                }
+                Ok(frames)
+            }
+            JsonValue::Object(entries) => {
+                let mut names: Option<Vec<String>> = None;
+                let mut raw_frames: Option<&Vec<JsonValue>> = None;
+                for (k, v) in &entries {
+                    match k.as_str() {
+                        "names" => {
+                            let JsonValue::Array(arr) = v else {
+                                return Err("BEAT2 JSON 'names' must be an array of strings".to_string());
+                            };
+                            let mut parsed = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let JsonValue::String(s) = item else {
+                                    return Err("BEAT2 JSON 'names' entries must be strings".to_string());
+                                };
+                                parsed.push(s.clone());
+                            }
+                            names = Some(parsed);
+                        }
+                        "frames" => {
+                            let JsonValue::Array(arr) = v else {
+                                return Err("BEAT2 JSON 'frames' must be an array of arrays".to_string());
+                            };
+                            raw_frames = Some(arr);
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(frame_rows) = raw_frames else {
+                    return Err("BEAT2 JSON object must contain a 'frames' field".to_string());
+                };
+                let mut out = Vec::with_capacity(frame_rows.len());
+                for row in frame_rows {
+                    let JsonValue::Array(cols) = row else {
+                        return Err("BEAT2 JSON frame rows must be arrays of numbers".to_string());
+                    };
+                    let mut nums = Vec::with_capacity(cols.len());
+                    for c in cols {
+                        let JsonValue::Number(n) = c else {
+                            return Err("BEAT2 JSON frame values must be numbers".to_string());
+                        };
+                        nums.push(*n as f32);
+                    }
+                    if let Some(ref name_list) = names {
+                        let pairs = name_list
+                            .iter()
+                            .zip(nums.iter().copied())
+                            .map(|(n, v)| (n.as_str(), v));
+                        out.push(Self::from_named_pairs(pairs));
+                    } else if nums.len() == FACE_MUSCLE_CHANNELS {
+                        let mut st = Self::neutral();
+                        st.values.copy_from_slice(&nums);
+                        out.push(st.clamped());
+                    } else {
+                        let pairs = ARKIT_52_NAMES
+                            .iter()
+                            .zip(nums.iter().copied())
+                            .map(|(&n, v)| (n, v));
+                        out.push(Self::from_arkit_pairs(pairs));
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err("BEAT2 JSON root must be an array of objects or an object with 'frames'".to_string()),
+        }
+    }
+
+    /// Parses an OpenFace / Py-Feat FACS Action Unit CSV export into a sequence
+    /// of [`FaceMuscleState`] frames.
+    ///
+    /// Recognizes regression intensity columns (`AU01_r`..`AU45_r`, normalized
+    /// from `0..5` to `0..1`) as well as bare `AU01`..`AU45` columns (also
+    /// normalized from `0..5` to `0..1`). Binary classification columns (`*_c`)
+    /// are ignored so they never overwrite regression intensities.
+    pub fn from_facs_au_csv(csv: &str) -> Result<Vec<Self>, String> {
+        let stripped = csv.strip_prefix('\u{feff}').unwrap_or(csv);
+        let mut lines = stripped
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty());
+
+        let header_line = lines
+            .next()
+            .ok_or_else(|| "FACS AU CSV is empty (missing header row)".to_string())?;
+        let headers: Vec<String> = split_csv_row(header_line)
+            .into_iter()
+            .map(|h| h.trim().trim_matches('"').to_string())
+            .collect();
+        if headers.is_empty() {
+            return Err("FACS AU CSV header contains no columns".to_string());
+        }
+
+        let mapped_cols: Vec<(usize, u8)> = headers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| parse_facs_au_number(h).map(|au| (i, au)))
+            .collect();
+        if mapped_cols.is_empty() {
+            return Err("FACS AU CSV header contains no recognized AU intensity columns".to_string());
+        }
+
+        let mut frames = Vec::new();
+        for line in lines {
+            let fields = split_csv_row(line);
+            let mut st = Self::neutral();
+            for &(col_idx, au) in &mapped_cols {
+                let raw = fields
+                    .get(col_idx)
+                    .map(|s| s.trim().trim_matches('"'))
+                    .unwrap_or("");
+                let parsed = raw.parse::<f32>().unwrap_or(0.0);
+                let v = if parsed.is_finite() {
+                    (parsed.clamp(0.0, 5.0)) / 5.0
+                } else {
+                    0.0
+                };
+                match au {
+                    1 => st.set_pair(0, 1, v),     // frontalis_inner
+                    2 => st.set_pair(2, 3, v),     // frontalis_outer
+                    4 => st.set_pair(4, 5, v),     // corrugator
+                    5 => st.set_pair(6, 7, v),     // levator_palpebrae
+                    6 => st.set_pair(28, 29, v),   // cheek_raiser
+                    7 => st.set_pair(8, 9, v),     // orbicularis_oculi
+                    9 => st.set_pair(12, 13, v),   // levator_labii_alaeque_nasi
+                    10 => st.set_pair(14, 15, v),  // levator_labii
+                    12 => st.set_pair(16, 17, v),  // zygomaticus_major
+                    14 => st.set_pair(18, 19, v),  // buccinator
+                    15 => st.set_pair(20, 21, v),  // depressor_anguli_oris
+                    17 => st.values[56] = v,       // mentalis
+                    20 => st.set_pair(24, 25, v),  // risorius
+                    23 => st.set_pair(42, 43, v),  // lip_tighten
+                    24 => st.set_pair(40, 41, v),  // lip_press
+                    25 => st.set_pair(44, 45, 1.0 - v), // lips_together (inverted AU25)
+                    26 => st.values[57] = v,       // jaw_open
+                    45 => st.set_pair(10, 11, v),  // blink
+                    _ => {}
+                }
+            }
+            frames.push(st.clamped());
+        }
+        Ok(frames)
+    }
+}
+
+fn parse_facs_au_number(col: &str) -> Option<u8> {
+    let lower = col.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("au")?;
+    // Skip OpenFace binary presence columns (`AU01_c`).
+    if rest.ends_with("_c") {
+        return None;
+    }
+    let digits = rest.strip_suffix("_r").unwrap_or(rest);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u8 = digits.parse().ok()?;
+    match num {
+        1 | 2 | 4 | 5 | 6 | 7 | 9 | 10 | 12 | 14 | 15 | 17 | 20 | 23 | 24 | 25 | 26 | 45 => {
+            Some(num)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting exceeds maximum allowed depth".to_string());
+        }
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err("unexpected end of JSON input".to_string());
+        };
+        match b {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.expect_literal(b"true", JsonValue::Bool),
+            b'f' => self.expect_literal(b"false", JsonValue::Bool),
+            b'n' => self.expect_literal(b"null", JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
+            _ => Err(format!("unexpected JSON byte 0x{b:02x} at offset {}", self.pos)),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        let end = self.pos.saturating_add(lit.len());
+        if self.bytes.get(self.pos..end) == Some(lit) {
+            self.pos = end;
+            Ok(val)
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut out = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(out));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected JSON object key string at offset {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' in JSON object at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            out.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(out));
+                }
+                _ => return Err(format!("expected ',' or '}}' in JSON object at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut out = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(out));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            out.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(out));
+                }
+                _ => return Err(format!("expected ',' or ']' in JSON array at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err("unterminated escape sequence in JSON string".to_string());
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let end = self.pos.saturating_add(4);
+                            let Some(hex_bytes) = self.bytes.get(self.pos..end) else {
+                                return Err("truncated \\u escape in JSON string".to_string());
+                            };
+                            let hex = std::str::from_utf8(hex_bytes)
+                                .map_err(|_| "invalid UTF-8 in \\u escape".to_string())?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "invalid hex in \\u escape".to_string())?;
+                            let ch = char::from_u32(code).unwrap_or('\u{fffd}');
+                            out.push(ch);
+                            self.pos = end;
+                        }
+                        _ => return Err(format!("invalid escape '\\{}' in JSON string", esc as char)),
+                    }
+                }
+                0x00..=0x1f => {
+                    return Err("unescaped control character in JSON string".to_string());
+                }
+                _ => {
+                    // Decode UTF-8 multi-byte character cleanly from remaining slice.
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while end < self.bytes.len() && (self.bytes[end] & 0b1100_0000) == 0b1000_0000 {
+                        end += 1;
+                    }
+                    let slice = self
+                        .bytes
+                        .get(start..end)
+                        .ok_or_else(|| "invalid UTF-8 sequence in JSON string".to_string())?;
+                    let s = std::str::from_utf8(slice)
+                        .map_err(|_| "invalid UTF-8 sequence in JSON string".to_string())?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<f64, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let int_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == int_start {
+            return Err(format!("invalid JSON number at offset {start}"));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("invalid fractional JSON number at offset {start}"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("invalid exponent in JSON number at offset {start}"));
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        let val = raw
+            .parse::<f64>()
+            .map_err(|_| format!("invalid JSON number '{raw}'"))?;
+        if val.is_finite() {
+            Ok(val)
+        } else {
+            Err(format!("non-finite JSON number '{raw}'"))
+        }
+    }
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut parser = JsonParser::new(trimmed);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("trailing JSON content at offset {}", parser.pos));
+    }
+    Ok(val)
 }
 
 fn is_known_arkit_column(name: &str) -> bool {
@@ -784,6 +1325,8 @@ pub struct FaceInstinct {
     pub b2: Vec<f32>,
     /// Base exponential temporal smoothing constant in seconds.
     pub tau_s: f32,
+    /// Per-channel exponential temporal smoothing constants in seconds.
+    pub channel_tau_s: [f32; FACE_MUSCLE_CHANNELS],
 }
 
 impl FaceInstinct {
@@ -801,6 +1344,7 @@ impl FaceInstinct {
             w2: vec![0.0; FACE_MUSCLE_CHANNELS * FACE_HIDDEN_DIM],
             b2: vec![0.0; FACE_MUSCLE_CHANNELS],
             tau_s: DEFAULT_FACE_TAU_S,
+            channel_tau_s: default_channel_tau_s(DEFAULT_FACE_TAU_S),
         }
     }
 
@@ -866,16 +1410,8 @@ impl FaceInstinct {
         };
 
         for i in 0..FACE_MUSCLE_CHANNELS {
-            let tau_i = if i == 10 || i == 11 {
-                // Eyelid blinks react noticeably faster than cheek/brow muscles.
-                base_tau * 0.45
-            } else if i < 56 && i % 2 == 0 {
-                base_tau * 0.94
-            } else if i < 56 && i % 2 == 1 {
-                base_tau * 1.12
-            } else if i == 57 {
-                // Jaw reacts crisply for speech/exertion.
-                base_tau * 0.78
+            let tau_i = if self.channel_tau_s[i].is_finite() && self.channel_tau_s[i] > 1e-4 {
+                self.channel_tau_s[i]
             } else {
                 base_tau
             };
@@ -918,6 +1454,7 @@ impl FaceInstinct {
             + FACE_HIDDEN_DIM * FACE_CONTEXT_DIM
             + FACE_HIDDEN_DIM
             + FACE_MUSCLE_CHANNELS * FACE_HIDDEN_DIM
+            + FACE_MUSCLE_CHANNELS
             + FACE_MUSCLE_CHANNELS;
         let mut out =
             Vec::with_capacity(FACE_INSTINCT_MAGIC.len() + 1 + 4 + src.len() + float_count * 4);
@@ -934,6 +1471,7 @@ impl FaceInstinct {
             .chain(&self.b1)
             .chain(&self.w2)
             .chain(&self.b2)
+            .chain(&self.channel_tau_s)
         {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -988,7 +1526,7 @@ impl FaceInstinct {
 
         let mut r = Reader(bytes.strip_prefix(FACE_INSTINCT_MAGIC)?);
         let version = r.read_u8()?;
-        if version != FACE_INSTINCT_VERSION {
+        if version != 1 && version != FACE_INSTINCT_VERSION {
             return None;
         }
         let src_len = r.read_u32()?;
@@ -1009,6 +1547,15 @@ impl FaceInstinct {
         let b1 = r.read_f32_vec(FACE_HIDDEN_DIM)?;
         let w2 = r.read_f32_vec(FACE_MUSCLE_CHANNELS * FACE_HIDDEN_DIM)?;
         let b2 = r.read_f32_vec(FACE_MUSCLE_CHANNELS)?;
+        let channel_tau_s = if version == 1 {
+            default_channel_tau_s(tau_s)
+        } else {
+            let arr = r.read_f32_array::<FACE_MUSCLE_CHANNELS>()?;
+            if arr.iter().any(|&t| t <= 0.0 || t > 60.0) {
+                return None;
+            }
+            arr
+        };
         r.0.is_empty().then_some(Self {
             rig_class: RigClass::BipedFace,
             namespace: RigClass::BipedFace.namespace(),
@@ -1020,6 +1567,7 @@ impl FaceInstinct {
             w2,
             b2,
             tau_s,
+            channel_tau_s,
         })
     }
 
@@ -1189,7 +1737,93 @@ impl FaceInstinct {
             w2,
             b2,
             tau_s: DEFAULT_FACE_TAU_S,
+            channel_tau_s: default_channel_tau_s(DEFAULT_FACE_TAU_S),
         }
+    }
+
+    /// Trains a `FaceInstinct` from temporal sequences and empirically calibrates
+    /// per-channel temporal inertia (`channel_tau_s`) from observed inter-frame
+    /// velocity statistics (clamped safely to `[0.02, 1.5]` s, finite).
+    #[must_use]
+    pub fn train_from_sequences(
+        sequences: &[&[(FaceContext, FaceMuscleState)]],
+        fps: f32,
+        epochs: usize,
+        seed: u32,
+        sources: &str,
+    ) -> Self {
+        let total_frames: usize = sequences.iter().map(|s| s.len()).sum();
+        if total_frames == 0 {
+            return Self::neutral(sources);
+        }
+        let mut flat = Vec::with_capacity(total_frames);
+        for seq in sequences {
+            flat.extend_from_slice(seq);
+        }
+        let mut model = Self::train_from_samples(&flat, epochs, seed, sources);
+
+        if !fps.is_finite() || fps <= 0.0 {
+            return model;
+        }
+        let dt = 1.0 / fps;
+        let mut min_v = [f32::INFINITY; FACE_MUSCLE_CHANNELS];
+        let mut max_v = [f32::NEG_INFINITY; FACE_MUSCLE_CHANNELS];
+        let mut vel_sq_sum = [0.0f64; FACE_MUSCLE_CHANNELS];
+        let mut active_steps = [0usize; FACE_MUSCLE_CHANNELS];
+
+        for seq in sequences {
+            for w in seq.windows(2) {
+                let prev = w[0].1.clamped();
+                let cur = w[1].1.clamped();
+                for c in 0..FACE_MUSCLE_CHANNELS {
+                    let a = prev.values[c];
+                    let b = cur.values[c];
+                    min_v[c] = min_v[c].min(a).min(b);
+                    max_v[c] = max_v[c].max(a).max(b);
+                    let dv = (b - a).abs();
+                    if dv > 1e-4 {
+                        let vel = f64::from(dv / dt);
+                        vel_sq_sum[c] += vel * vel;
+                        active_steps[c] += 1;
+                    }
+                }
+            }
+        }
+
+        let defaults = default_channel_tau_s(DEFAULT_FACE_TAU_S);
+        let mut calibrated = Vec::new();
+        for c in 0..FACE_MUSCLE_CHANNELS {
+            let span = if min_v[c].is_finite() && max_v[c].is_finite() {
+                (max_v[c] - min_v[c]).max(0.0)
+            } else {
+                0.0
+            };
+            let tau = if active_steps[c] > 0 && span >= 1e-3 {
+                let v_rms = (vel_sq_sum[c] / active_steps[c] as f64).sqrt() as f32;
+                let est = if v_rms.is_finite() && v_rms > 1e-4 {
+                    span / v_rms
+                } else {
+                    defaults[c]
+                };
+                est.clamp(MIN_CHANNEL_TAU_S, MAX_CHANNEL_TAU_S)
+            } else {
+                defaults[c].clamp(MIN_CHANNEL_TAU_S, MAX_CHANNEL_TAU_S)
+            };
+            model.channel_tau_s[c] = if tau.is_finite() {
+                tau
+            } else {
+                DEFAULT_FACE_TAU_S
+            };
+            if active_steps[c] > 0 && span >= 1e-3 {
+                calibrated.push(model.channel_tau_s[c]);
+            }
+        }
+
+        if !calibrated.is_empty() {
+            calibrated.sort_by(|a, b| a.total_cmp(b));
+            model.tau_s = calibrated[calibrated.len() / 2].clamp(MIN_CHANNEL_TAU_S, MAX_CHANNEL_TAU_S);
+        }
+        model
     }
 
     /// Trains the deterministic default starter facial instinct covering core
@@ -1787,5 +2421,155 @@ mod tests {
         println!(
             "FaceInstinct starter: base_rms={base_rms:.4} trained_rms={trained_rms:.4} infer={us_per_call:.3} us/call acc={acc:.1}"
         );
+    }
+
+    #[test]
+    fn beat2_json_all_shapes_and_corrupt_rejection() {
+        // Shape 1: Array of objects.
+        let s1 = r#"[{"mouthSmileLeft": 0.85, "jawOpen": 0.35, "meta": "ok"},
+                     {"eyeBlinkRight": 0.9, "zygomaticus_major_l": 0.5}]"#;
+        let f1 = FaceMuscleState::from_beat2_json(s1).expect("array of objects");
+        assert_eq!(f1.len(), 2);
+        assert!((f1[0].values[16] - 0.85).abs() < 1e-6);
+        assert!((f1[0].values[57] - 0.35).abs() < 1e-6);
+        assert!((f1[1].values[11] - 0.9).abs() < 1e-6);
+        assert!((f1[1].values[16] - 0.5).abs() < 1e-6);
+
+        // Shape 2: {"frames": [[...52 floats...]]} in canonical ARKit order.
+        let mut row52 = vec![0.0f32; 52];
+        row52[0] = 0.7; // eyeBlinkLeft
+        row52[17] = 0.6; // jawOpen
+        row52[23] = 0.8; // mouthSmileLeft
+        row52[51] = 0.4; // tongueOut
+        let row_str = row52
+            .iter()
+            .map(|v| format!("{v:.3}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let s2 = format!(r#"{{"frames": [[{row_str}]]}}"#);
+        let f2 = FaceMuscleState::from_beat2_json(&s2).expect("frames-only ARKit 52");
+        assert_eq!(f2.len(), 1);
+        assert!((f2[0].values[10] - 0.7).abs() < 1e-5);
+        assert!((f2[0].values[57] - 0.6).abs() < 1e-5);
+        assert!((f2[0].values[16] - 0.8).abs() < 1e-5);
+        assert!((f2[0].values[62] - 0.4).abs() < 1e-5);
+
+        // Shape 3: {"names": [...], "frames": [[...]]} (BEAT2-style named dump).
+        let s3 = r#"{"names": ["browInnerUp", "mouthSmileRight", "jaw_open"],
+                     "frames": [[0.4, 0.9, 0.5], [0.1, 0.2, 0.3]]}"#;
+        let f3 = FaceMuscleState::from_beat2_json(s3).expect("named BEAT2 frames");
+        assert_eq!(f3.len(), 2);
+        assert!((f3[0].values[0] - 0.4).abs() < 1e-6);
+        assert!((f3[0].values[1] - 0.4).abs() < 1e-6);
+        assert!((f3[0].values[17] - 0.9).abs() < 1e-6);
+        assert!((f3[0].values[57] - 0.5).abs() < 1e-6);
+
+        // Corrupt / truncated / non-finite / deeply-nested inputs must fail cleanly.
+        let deep = "[".repeat(64) + &"]".repeat(64);
+        for bad in [
+            "",
+            "{",
+            r#"[{"mouthSmileLeft": NaN}]"#,
+            r#"{"frames": [[1.0, "bad"]]}"#,
+            r#"{"names": [1, 2], "frames": [[0.1, 0.2]]}"#,
+            r#"{"no_frames": []}"#,
+            "[1, 2, 3]",
+            r#"{"frames": [[0.5]]} trailing"#,
+            deep.as_str(),
+        ] {
+            assert!(
+                FaceMuscleState::from_beat2_json(bad).is_err(),
+                "expected Err for malformed JSON: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn facs_au_csv_mapping_and_corrupt_rejection() {
+        let csv = "\u{feff}frame,AU01_r,AU04_r,AU06_r,AU12_r,AU12_c,AU25_r,AU26,AU45_r\r\n\
+                   1,2.5,0.0,3.0,4.5,0,5.0,2.5,5.0\r\n\
+                   2,bad,NaN,6.0,-1.0,1,0.0,1.0,2.5\r\n";
+        let frames = FaceMuscleState::from_facs_au_csv(csv).expect("parse FACS AU CSV");
+        assert_eq!(frames.len(), 2);
+        // Row 1: AU01_r=2.5->0.5, AU06_r=3.0->0.6, AU12_r=4.5->0.9 (AU12_c ignored),
+        // AU25_r=5.0->lips_together=0.0, AU26=2.5->0.5, AU45_r=5.0->1.0.
+        assert!((frames[0].values[0] - 0.5).abs() < 1e-6);
+        assert!((frames[0].values[28] - 0.6).abs() < 1e-6);
+        assert!((frames[0].values[16] - 0.9).abs() < 1e-6);
+        assert!((frames[0].values[44] - 0.0).abs() < 1e-6);
+        assert!((frames[0].values[57] - 0.5).abs() < 1e-6);
+        assert!((frames[0].values[10] - 1.0).abs() < 1e-6);
+
+        // Row 2: sanitized bad/NaN/out-of-range cells; AU25=0 -> lips_together=1.0.
+        assert_eq!(frames[1].values[0], 0.0);
+        assert_eq!(frames[1].values[4], 0.0);
+        assert!((frames[1].values[28] - 1.0).abs() < 1e-6);
+        assert_eq!(frames[1].values[16], 0.0);
+        assert!((frames[1].values[44] - 1.0).abs() < 1e-6);
+        assert!((frames[1].values[57] - 0.2).abs() < 1e-6);
+        assert!((frames[1].values[10] - 0.5).abs() < 1e-6);
+
+        assert!(FaceMuscleState::from_facs_au_csv("").is_err());
+        assert!(FaceMuscleState::from_facs_au_csv("frame,AU01_c,not_an_au\n1,1,0.5").is_err());
+    }
+
+    #[test]
+    fn train_from_sequences_drops_rms_and_calibrates_channel_tau() {
+        let fps = 60.0f32;
+        let mut seq = Vec::with_capacity(61);
+        for i in 0..=60 {
+            let t = i as f32 / 60.0;
+            // Fast blink spike over ~0.10 s vs slow linear brow raise over 1.0 s.
+            let blink = if (0.20..0.25).contains(&t) {
+                (t - 0.20) / 0.05
+            } else if (0.25..=0.30).contains(&t) {
+                1.0 - (t - 0.25) / 0.05
+            } else {
+                0.0
+            };
+            let brow = 0.8 * t;
+            let mut st = FaceMuscleState::neutral();
+            st.values[10] = blink;
+            st.values[11] = blink;
+            st.values[0] = brow;
+            st.values[1] = brow;
+            let ctx = FaceContext {
+                arousal: t,
+                surprise: blink,
+                ..Default::default()
+            };
+            seq.push((ctx, st));
+        }
+
+        let untrained = FaceInstinct::neutral("base").rms_error(&seq);
+        let trained = FaceInstinct::train_from_sequences(&[&seq], fps, 140, 2026, "seq_calib");
+        let trained_rms = trained.rms_error(&seq);
+        assert!(
+            trained_rms < untrained,
+            "expected sequence training RMS drop: {untrained:.4} -> {trained_rms:.4}"
+        );
+        assert!(
+            trained
+                .channel_tau_s
+                .iter()
+                .all(|&t| t.is_finite() && (MIN_CHANNEL_TAU_S..=MAX_CHANNEL_TAU_S).contains(&t))
+        );
+        assert!(
+            trained.channel_tau_s[10] < trained.channel_tau_s[0] * 0.25,
+            "fast blink tau ({}) should be much smaller than slow brow tau ({})",
+            trained.channel_tau_s[10],
+            trained.channel_tau_s[0]
+        );
+
+        // Verify v2 binary round-trip preserves calibrated channel_tau_s.
+        let decoded = FaceInstinct::from_bytes(&trained.to_bytes()).expect("decode v2");
+        assert_eq!(decoded.channel_tau_s, trained.channel_tau_s);
+
+        // Verify v1 backward compatibility (payload without trailing channel_tau_s).
+        let mut v1_bytes = trained.to_bytes();
+        v1_bytes[8] = 1;
+        v1_bytes.truncate(v1_bytes.len() - FACE_MUSCLE_CHANNELS * 4);
+        let decoded_v1 = FaceInstinct::from_bytes(&v1_bytes).expect("decode legacy v1");
+        assert_eq!(decoded_v1.channel_tau_s, default_channel_tau_s(trained.tau_s));
     }
 }
