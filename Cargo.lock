@@ -471,6 +471,7 @@ dependencies = [
  "foreplay-people",
  "foreplay-physiology",
  "foreplay-skin",
+ "image",
 ]
 
 [[package]]
