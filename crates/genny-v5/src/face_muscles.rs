@@ -22,6 +22,68 @@ pub const MUSCLE_COUNT: usize = 65;
 /// Default warm hazel-blue iris color (linear-friendly RGB in `0..=1`).
 pub const DEFAULT_IRIS_RGB: [f32; 3] = [0.24, 0.42, 0.56];
 
+/// Refractive index of the human cornea and aqueous humor (single source of truth).
+pub const CORNEA_IOR: f32 = 1.336;
+
+/// Schlick Fresnel base reflectance at normal incidence for [`CORNEA_IOR`]:
+/// `((1.336 - 1.0) / (1.336 + 1.0))^2 ≈ 0.02069`.
+pub const CORNEA_F0: f32 = ((CORNEA_IOR - 1.0) / (CORNEA_IOR + 1.0))
+    * ((CORNEA_IOR - 1.0) / (CORNEA_IOR + 1.0));
+
+/// Computes physically grounded cornea-refracted iris color (`IOR = 1.336`),
+/// combining Schlick Fresnel rim darkening/reflection with opposite-to-light
+/// internal refraction caustic brightening across the lower iris bowl.
+#[must_use]
+pub fn cornea_caustic_color(
+    base_iris_rgb: [f32; 3],
+    light_dir: Vec3,
+    view_dir: Vec3,
+    normal: Vec3,
+) -> [f32; 3] {
+    let base = [
+        sanitize_01(base_iris_rgb[0]),
+        sanitize_01(base_iris_rgb[1]),
+        sanitize_01(base_iris_rgb[2]),
+    ];
+    let n = normal.try_normalize().unwrap_or(Vec3::Z);
+    let l = light_dir.try_normalize().unwrap_or(vec3(0.35, 0.55, 0.75).normalize_or(Vec3::Z));
+    let v = view_dir.try_normalize().unwrap_or(Vec3::Z);
+
+    let ndv = n.dot(v).clamp(0.0, 1.0);
+    let om = 1.0 - ndv;
+    let om2 = om * om;
+    let fresnel = (CORNEA_F0 + (1.0 - CORNEA_F0) * om2 * om2 * om).clamp(0.0, 1.0);
+
+    // Opposite-to-light refraction focus: light entering one side of the curved
+    // cornea (Snell: sin_t = sin_i / CORNEA_IOR) concentrates onto the opposite
+    // lower iris quadrant.
+    let l_tan = vec3(l.x, l.y, 0.0);
+    let n_tan = vec3(n.x, n.y, 0.0);
+    let l_len = l_tan.length();
+    let n_len = n_tan.length();
+    let opp = if l_len > 1e-4 && n_len > 1e-4 {
+        (-l_tan / l_len).dot(n_tan / n_len).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ndl = n.dot(l).clamp(-1.0, 1.0);
+    let sin_i2 = (1.0 - ndl * ndl).clamp(0.0, 1.0);
+    let cos_t = (1.0 - sin_i2 / (CORNEA_IOR * CORNEA_IOR)).max(0.0).sqrt();
+    let iris_band = smoothstep(0.05, 0.55, n_len) * (1.0 - smoothstep(0.65, 0.98, n_len));
+    let caustic = opp.powf(1.35) * cos_t * iris_band * (0.45 + 0.55 * l.z.max(0.0));
+
+    // Rim darkening from total internal refraction near the limbal border +
+    // delicate glassy sky sheen from Schlick Fresnel.
+    let rim_dark = 1.0 - 0.38 * smoothstep(0.18, 0.85, fresnel);
+    let sky_sheen = fresnel * 0.24;
+    let boost = 1.0 + caustic * 0.72;
+    [
+        (base[0] * rim_dark * boost * (1.0 + 0.08 * caustic) + sky_sheen * 0.92).clamp(0.0, 1.0),
+        (base[1] * rim_dark * boost * (1.0 + 0.04 * caustic) + sky_sheen * 0.96).clamp(0.0, 1.0),
+        (base[2] * rim_dark * boost * (1.0 - 0.02 * caustic) + sky_sheen).clamp(0.0, 1.0),
+    ]
+}
+
 /// Frozen 65-channel facial muscle indices.
 pub mod ch {
     pub const FRONTALIS_INNER_L: usize = 0;
@@ -420,6 +482,10 @@ fn detect_mouth(
 
 /// Watertight procedural left/right eyeball pair stored in eye-local unit space
 /// (scaled by `eye_radius` and rotated/translated per frame into head space).
+///
+/// Also stores a sub-millimeter watertight wet tear meniscus strip tucked along
+/// each lower inner eyelid margin (exposed via [`EyePair::tear_meniscus_vertex_count`]
+/// and [`EyePair::pose_tear_meniscus_into`]) so pure-sphere eyeball invariants remain intact.
 #[derive(Clone, Debug)]
 pub struct EyePair {
     pub center_l: Vec3,
@@ -432,7 +498,16 @@ pub struct EyePair {
     /// Cached base vertex colors matching `last_iris_rgb` (recomputed if iris changes).
     pub base_colors: Vec<[f32; 3]>,
     pub iris_rgb: [f32; 3],
+    /// Local positions (scaled to `radius`) and rest normals for one eye's wet tear meniscus strip.
+    tear_local_pos: Vec<Vec3>,
+    tear_local_norm: Vec<Vec3>,
+    tear_colors: Vec<[f32; 3]>,
+    tear_indices: Vec<u32>,
 }
+
+/// Tear meniscus ribbon tessellation (segments across lower lid × cross-section ring).
+const TEAR_SEGS: usize = 10;
+const TEAR_SECT: usize = 4;
 
 impl EyePair {
     /// Builds a watertight, pole-clean bilateral eyeball pair centered at
@@ -492,6 +567,8 @@ impl EyePair {
         indices.extend(indices_one.iter().map(|&i| i + nv_one));
 
         let base_colors = compute_eye_colors(&unit_dirs, iris_rgb);
+        let (tear_local_pos, tear_local_norm, tear_colors, tear_indices) =
+            build_tear_meniscus_pair(radius);
 
         Self {
             center_l,
@@ -501,6 +578,10 @@ impl EyePair {
             indices,
             base_colors,
             iris_rgb,
+            tear_local_pos,
+            tear_local_norm,
+            tear_colors,
+            tear_indices,
         }
     }
 
@@ -509,6 +590,61 @@ impl EyePair {
     #[must_use]
     pub fn vertices_per_eye(&self) -> usize {
         self.unit_dirs.len()
+    }
+
+    /// Total number of vertices across both eyes' glossy wet tear meniscus strips.
+    #[inline]
+    #[must_use]
+    pub fn tear_meniscus_vertex_count(&self) -> usize {
+        self.tear_local_pos.len() * 2
+    }
+
+    /// Triangle indices for both eyes' watertight wet tear meniscus strips.
+    #[inline]
+    #[must_use]
+    pub fn tear_meniscus_indices(&self) -> &[u32] {
+        &self.tear_indices
+    }
+
+    /// Base glossy wet tear meniscus vertex colors for both eyes.
+    #[inline]
+    #[must_use]
+    pub fn tear_meniscus_colors(&self) -> &[[f32; 3]] {
+        &self.tear_colors
+    }
+
+    /// Poses both eyes' sub-millimeter wet tear meniscus strips into caller-owned
+    /// buffers with zero heap allocations on steady-state reuse.
+    ///
+    /// Tracks eye rotation subtly (lower-lid follow) so the meniscus stays hugged
+    /// tightly against the lower inner eyelid margin across all gaze angles.
+    pub fn pose_tear_meniscus_into(
+        &self,
+        look_side_l: f32,
+        look_up_l: f32,
+        look_side_r: f32,
+        look_up_r: f32,
+        out_pos: &mut Vec<Vec3>,
+        out_norm: &mut Vec<Vec3>,
+    ) {
+        let nv_one = self.tear_local_pos.len();
+        let total = nv_one * 2;
+        if out_pos.len() != total {
+            out_pos.resize(total, Vec3::ZERO);
+        }
+        if out_norm.len() != total {
+            out_norm.resize(total, Vec3::Z);
+        }
+        let m_l = Mat3::from_quat(eye_gaze_quat(look_side_l * 0.22, look_up_l * 0.28));
+        let m_r = Mat3::from_quat(eye_gaze_quat(look_side_r * 0.22, look_up_r * 0.28));
+        for i in 0..nv_one {
+            out_pos[i] = self.center_l + m_l * self.tear_local_pos[i];
+            out_norm[i] = m_l * self.tear_local_norm[i];
+        }
+        for i in 0..nv_one {
+            out_pos[nv_one + i] = self.center_r + m_r * self.tear_local_pos[i];
+            out_norm[nv_one + i] = m_r * self.tear_local_norm[i];
+        }
     }
 
     /// Writes posed world-space eye vertices, outward normals, and colors into
@@ -604,12 +740,104 @@ fn eye_gaze_quat(look_side: f32, look_up: f32) -> Quat {
     Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
 }
 
+fn build_tear_meniscus_pair(radius: f32) -> (Vec<Vec3>, Vec<Vec3>, Vec<[f32; 3]>, Vec<u32>) {
+    let r_safe = if radius.is_finite() { radius.max(0.005) } else { 0.010 };
+    // Sub-millimeter meniscus film (≈0.32 mm thick at 10 mm eye radius) resting
+    // slightly proud of the lower corneal/scleral margin.
+    let tube_r = (0.032 * r_safe).clamp(0.00018, 0.00060);
+    let shell_r = r_safe + tube_r * 0.48;
+    let az_max = 0.50f32; // ±28.6° spanning lower almond aperture.
+    let el_base = -0.34f32; // ~19.5° below horizontal gaze axis.
+
+    let mut local_pos = Vec::with_capacity((TEAR_SEGS + 1) * TEAR_SECT + 2);
+    let mut local_norm = Vec::with_capacity((TEAR_SEGS + 1) * TEAR_SECT + 2);
+    let mut single_colors = Vec::with_capacity((TEAR_SEGS + 1) * TEAR_SECT + 2);
+    let mut ring_centers = [Vec3::ZERO; TEAR_SEGS + 1];
+
+    for i in 0..=TEAR_SEGS {
+        let u = i as f32 / TEAR_SEGS as f32;
+        let s = u * 2.0 - 1.0; // -1 .. +1
+        let az = s * az_max;
+        // Gently curves upward at medial/lateral canthi to match lower eyelid rim.
+        let el = el_base + 0.14 * s * s;
+        let ce = el.cos();
+        let se = el.sin();
+        let dir = vec3(az.sin() * ce, se, az.cos() * ce).normalize_or(Vec3::Z);
+        let center = dir * shell_r;
+        ring_centers[i] = center;
+
+        let taper = (1.0 - 0.58 * s * s).max(0.28);
+        let tr = tube_r * taper;
+        let tangent = vec3(az.cos(), 0.0, -az.sin()).normalize_or(Vec3::X);
+        let binorm = tangent.cross(dir).normalize_or(Vec3::Y);
+
+        for j in 0..TEAR_SECT {
+            let theta = core::f32::consts::TAU * (j as f32 / TEAR_SECT as f32);
+            let ct = theta.cos();
+            let st = theta.sin();
+            let n = (dir * ct + binorm * st).normalize_or(dir);
+            local_pos.push(center + n * tr);
+            local_norm.push(n);
+            // Bright glossy wet tear film catching specular sky/cornea sheen.
+            let sheen = 0.82 + 0.16 * n.z.max(0.0) * (1.0 - 0.25 * s * s);
+            single_colors.push([
+                (sheen * 0.94).clamp(0.0, 1.0),
+                (sheen * 0.97).clamp(0.0, 1.0),
+                sheen.clamp(0.0, 1.0),
+            ]);
+        }
+    }
+
+    let cap_start_i = local_pos.len() as u32;
+    let cap_start_n = -Vec3::X;
+    local_pos.push(ring_centers[0]);
+    local_norm.push(cap_start_n);
+    single_colors.push([0.80, 0.86, 0.90]);
+
+    let cap_end_i = local_pos.len() as u32;
+    let cap_end_n = Vec3::X;
+    local_pos.push(ring_centers[TEAR_SEGS]);
+    local_norm.push(cap_end_n);
+    single_colors.push([0.80, 0.86, 0.90]);
+
+    let ring_v = |i: usize, j: usize| -> u32 { (i * TEAR_SECT + (j % TEAR_SECT)) as u32 };
+    let mut indices_one = Vec::with_capacity(TEAR_SEGS * TEAR_SECT * 6 + TEAR_SECT * 6);
+    for i in 0..TEAR_SEGS {
+        for j in 0..TEAR_SECT {
+            let a = ring_v(i, j);
+            let b = ring_v(i + 1, j);
+            let c = ring_v(i + 1, j + 1);
+            let d = ring_v(i, j + 1);
+            indices_one.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    for j in 0..TEAR_SECT {
+        indices_one.extend_from_slice(&[cap_start_i, ring_v(0, j), ring_v(0, j + 1)]);
+    }
+    for j in 0..TEAR_SECT {
+        indices_one.extend_from_slice(&[cap_end_i, ring_v(TEAR_SEGS, j + 1), ring_v(TEAR_SEGS, j)]);
+    }
+
+    let nv_one = local_pos.len() as u32;
+    let mut indices = Vec::with_capacity(indices_one.len() * 2);
+    indices.extend_from_slice(&indices_one);
+    indices.extend(indices_one.iter().map(|&i| i + nv_one));
+
+    let mut both_colors = Vec::with_capacity(single_colors.len() * 2);
+    both_colors.extend_from_slice(&single_colors);
+    both_colors.extend_from_slice(&single_colors);
+
+    (local_pos, local_norm, both_colors, indices)
+}
+
 fn compute_eye_colors(unit_dirs: &[Vec3], iris_rgb: [f32; 3]) -> Vec<[f32; 3]> {
     let iris_rgb = [
         sanitize_01(iris_rgb[0]),
         sanitize_01(iris_rgb[1]),
         sanitize_01(iris_rgb[2]),
     ];
+    let key_l = vec3(0.38, 0.56, 0.74).normalize_or(Vec3::Z);
+    let view_d = Vec3::Z;
     let mut single = Vec::with_capacity(unit_dirs.len());
     for &d in unit_dirs {
         let ang = d.z.clamp(-1.0, 1.0).acos();
@@ -621,7 +849,8 @@ fn compute_eye_colors(unit_dirs: &[Vec3], iris_rgb: [f32; 3]) -> Vec<[f32; 3]> {
             let t = smoothstep(0.17, 0.21, ang);
             lerp3([0.02, 0.02, 0.03], [iris_rgb[0] * 0.55, iris_rgb[1] * 0.55, iris_rgb[2] * 0.55], t)
         } else if ang < 0.50 {
-            // Rich iris gradient: warm inner collarette -> saturated mid-iris -> dark limbal ring.
+            // Rich iris gradient: warm inner collarette -> saturated mid-iris -> dark limbal ring,
+            // modulated by cornea IOR=1.336 refraction caustic & Fresnel rim darkening.
             let u = ((ang - 0.21) / 0.29).clamp(0.0, 1.0);
             let inner = [
                 (iris_rgb[0] * 1.18 + 0.08).min(1.0),
@@ -633,11 +862,12 @@ fn compute_eye_colors(unit_dirs: &[Vec3], iris_rgb: [f32; 3]) -> Vec<[f32; 3]> {
                 lerp3(inner, mid, u / 0.35)
             } else {
                 let limbal = smoothstep(0.68, 1.0, u);
-                lerp3(mid, [iris_rgb[0] * 0.22, iris_rgb[1] * 0.24, iris_rgb[2] * 0.28], limbal)
+                lerp3(mid, [iris_rgb[0] * 0.18, iris_rgb[1] * 0.20, iris_rgb[2] * 0.24], limbal)
             };
+            let refracted = cornea_caustic_color(base, key_l, view_d, d);
             // Blend into crisp limbal border.
             let border = smoothstep(0.45, 0.50, ang);
-            lerp3(base, [0.10, 0.11, 0.14], border)
+            lerp3(refracted, [0.09, 0.10, 0.13], border)
         } else {
             // Warm off-white sclera with delicate limbal feather and posterior rose tint.
             let edge_blend = smoothstep(0.50, 0.56, ang);
@@ -645,7 +875,7 @@ fn compute_eye_colors(unit_dirs: &[Vec3], iris_rgb: [f32; 3]) -> Vec<[f32; 3]> {
             let sclera_back = [0.84, 0.72, 0.70];
             let shade = smoothstep(0.95, 2.2, ang);
             let sclera = lerp3(sclera_front, sclera_back, shade);
-            lerp3([0.14, 0.15, 0.18], sclera, edge_blend)
+            lerp3([0.13, 0.14, 0.17], sclera, edge_blend)
         };
         single.push(c);
     }
@@ -667,6 +897,10 @@ pub struct PosedFace {
     pub eye_normals: Vec<Vec3>,
     pub eye_colors: Vec<[f32; 3]>,
     pub eye_indices: Vec<u32>,
+    pub tear_meniscus_positions: Vec<Vec3>,
+    pub tear_meniscus_normals: Vec<Vec3>,
+    pub tear_meniscus_colors: Vec<[f32; 3]>,
+    pub tear_meniscus_indices: Vec<u32>,
     eye_iris_rgb: [f32; 3],
     /// Private SIMD-aligned scratch buffers for L2-local zero-alloc normal recomputation.
     local_pos: Vec<Vec3A>,
@@ -692,6 +926,17 @@ impl PosedFace {
         };
         let (eye_positions, eye_normals, eye_colors) =
             rig.eyes.pose(0.0, 0.0, 0.0, 0.0, rig.eyes.iris_rgb);
+        let tear_nv = rig.eyes.tear_meniscus_vertex_count();
+        let mut tear_meniscus_positions = vec![Vec3::ZERO; tear_nv];
+        let mut tear_meniscus_normals = vec![Vec3::Z; tear_nv];
+        rig.eyes.pose_tear_meniscus_into(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            &mut tear_meniscus_positions,
+            &mut tear_meniscus_normals,
+        );
         let dv = rig.dirty_verts.len();
         Self {
             positions: base_pos.to_vec(),
@@ -701,6 +946,10 @@ impl PosedFace {
             eye_normals,
             eye_colors,
             eye_indices: rig.eyes.indices.clone(),
+            tear_meniscus_positions,
+            tear_meniscus_normals,
+            tear_meniscus_colors: rig.eyes.tear_meniscus_colors().to_vec(),
+            tear_meniscus_indices: rig.eyes.tear_meniscus_indices().to_vec(),
             eye_iris_rgb: rig.eyes.iris_rgb,
             local_pos: vec![Vec3A::ZERO; dv],
             local_norm: vec![Vec3A::ZERO; dv],
@@ -715,6 +964,18 @@ impl PosedFace {
             &self.eye_normals,
             &self.eye_colors,
             &self.eye_indices,
+        )
+    }
+
+    /// Returns a read-only view of the wet tear meniscus strip buffers for rendering.
+    #[inline]
+    #[must_use]
+    pub fn tear_meniscus_mesh(&self) -> (&[Vec3], &[Vec3], &[[f32; 3]], &[u32]) {
+        (
+            &self.tear_meniscus_positions,
+            &self.tear_meniscus_normals,
+            &self.tear_meniscus_colors,
+            &self.tear_meniscus_indices,
         )
     }
 
@@ -758,6 +1019,10 @@ pub struct FacialMuscleRig {
     psd_correctives: Vec<PsdCorrective>,
     /// Sparse `(vertex_idx, jaw_weight)` for smooth jaw hinge rotation and shifts.
     jaw_weights: Vec<(u32, f32)>,
+    /// Sparse `(vertex_idx, slit_weight)` for the inner mouth-slit membrane recess
+    /// that opens cleanly when `jaw_open` / lip-parting activates, revealing `OralCavity`
+    /// while preserving watertight `(0, 0)` topology and crisp outer vermilion borders.
+    mouth_slit_verts: Vec<(u32, f32)>,
     /// Sparse wrinkle-zone weights: `[crows_feet, nasolabial, glabella, forehead]`.
     wrinkle_zones: [Vec<(u32, f32)>; 4],
     /// Sparse set of all face vertices whose positions can change.
@@ -817,6 +1082,7 @@ impl FacialMuscleRig {
         ];
         debug_assert_eq!(psd_correctives.len(), PSD_COUNT);
         let mut jaw_weights: Vec<(u32, f32)> = Vec::new();
+        let mut mouth_slit_verts: Vec<(u32, f32)> = Vec::new();
         let mut wrinkle_zones: [Vec<(u32, f32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut movable = vec![false; nv];
 
@@ -1192,7 +1458,26 @@ impl FacialMuscleRig {
             push_delta(ch::TONGUE_UP, vi, vec3(0.0, 0.0016 * sc, 0.0) * tongue_w);
 
             // ── 6. Jaw hinge weight (chin + lower lip + mandible) ────────────
-            let j_below = smoothstep(-0.0025 * sc, 0.0045 * sc, mc.y - p.y);
+            // Smoothly respect the CC0 folded inner-lip seam: vertices tucked
+            // inside the lip band facing downward (`n.y < 0`) belong to the upper
+            // lip underside (anchored to maxilla), while upward-facing inner lip
+            // vertices (`n.y > 0`) belong to the lower lip (ride the mandible).
+            let dy_mc = p.y - mc.y;
+            let dz_mc = p.z - mc.z;
+            let u_lip = (ax / (mouth_hw * 0.96)).clamp(0.0, 1.0);
+            let dz_curved = dz_mc + 0.0060 * sc * u_lip * u_lip;
+            let base_j_below = smoothstep(-0.0025 * sc, 0.0045 * sc, mc.y - p.y);
+            let in_inner_lip = ax < mouth_hw * 1.12
+                && dy_mc.abs() < 0.0048 * sc
+                && dz_curved < -0.0006 * sc
+                && dz_mc > -0.0115 * sc;
+            let j_below = if in_inner_lip {
+                let lip_side = smoothstep(-0.40, 0.40, n.y);
+                let inner_blend = smoothstep(-0.0006 * sc, -0.0034 * sc, dz_curved);
+                base_j_below * (1.0 - inner_blend) + lip_side * inner_blend
+            } else {
+                base_j_below
+            };
             let j_neck = smoothstep(lm.chin_y - 0.028 * sc, lm.chin_y - 0.004 * sc, p.y);
             let j_width = smoothstep(0.088 * sc, 0.038 * sc, ax);
             let j_depth = smoothstep(lm.jaw_hinge.z - 0.008 * sc, lm.jaw_hinge.z + 0.045 * sc, p.z);
@@ -1201,6 +1486,24 @@ impl FacialMuscleRig {
             if jw > 0.015 {
                 jaw_weights.push((vi as u32, jw));
                 moved = true;
+            }
+
+            // ── 6a. Inner mouth-slit membrane band (reveals OralCavity when open) ─
+            // Measure recess depth relative to the curved horseshoe lip plane
+            // (`lip_z(u) = mc.z - 0.0060*sc*u^2`) so the central upper lip arches
+            // cleanly over the incisors instead of dipping relative to the sides.
+            if ax < mouth_hw * 0.96 && dz_curved < -0.0006 * sc && dz_mc > -0.0110 * sc {
+                let arch = (1.0 - u_lip * u_lip).max(0.0);
+                let wx = arch.powf(0.55);
+                let depth_in = smoothstep(-0.0006 * sc, -0.0032 * sc, dz_curved);
+                let half_h = (0.0046 * (0.45 + 0.55 * arch.sqrt())) * sc;
+                let wy = gauss(dy_mc, half_h * 0.72)
+                    * smoothstep(half_h * 1.35, half_h * 0.65, dy_mc.abs());
+                let slit_w = (wx * wy * depth_in).clamp(0.0, 1.0);
+                if slit_w > 0.14 {
+                    mouth_slit_verts.push((vi as u32, slit_w));
+                    moved = true;
+                }
             }
 
             // ── 6b. 12 RigLogic-inspired nonlinear PSD corrective combos ─────
@@ -1339,11 +1642,28 @@ impl FacialMuscleRig {
             muscle_deltas,
             psd_correctives,
             jaw_weights,
+            mouth_slit_verts,
             wrinkle_zones,
             dirty_verts: movable_verts,
             interior_local_tris,
             border_dirty_tris,
         }
+    }
+
+    /// Number of inner mouth-slit membrane vertices that recess backward when
+    /// the mouth opens so [`OralCavity`](crate::OralCavity) teeth and tongue
+    /// are unobstructed while preserving watertight `(0, 0)` body topology.
+    #[inline]
+    #[must_use]
+    pub fn mouth_slit_vertex_count(&self) -> usize {
+        self.mouth_slit_verts.len()
+    }
+
+    /// Sparse `(vertex_index, slit_weight)` entries for the inner mouth-slit membrane.
+    #[inline]
+    #[must_use]
+    pub fn mouth_slit_vertices(&self) -> &[(u32, f32)] {
+        &self.mouth_slit_verts
     }
 
     /// Applies the 65-channel muscle vector with the default iris color (`DEFAULT_IRIS_RGB`).
@@ -1377,6 +1697,17 @@ impl FacialMuscleRig {
             };
             let (eye_positions, eye_normals, eye_colors) =
                 self.eyes.pose(0.0, 0.0, 0.0, 0.0, iris_rgb);
+            let tear_nv = self.eyes.tear_meniscus_vertex_count();
+            let mut tear_meniscus_positions = vec![Vec3::ZERO; tear_nv];
+            let mut tear_meniscus_normals = vec![Vec3::Z; tear_nv];
+            self.eyes.pose_tear_meniscus_into(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                &mut tear_meniscus_positions,
+                &mut tear_meniscus_normals,
+            );
             return PosedFace {
                 positions: base_pos.to_vec(),
                 normals,
@@ -1385,6 +1716,10 @@ impl FacialMuscleRig {
                 eye_normals,
                 eye_colors,
                 eye_indices: self.eyes.indices.clone(),
+                tear_meniscus_positions,
+                tear_meniscus_normals,
+                tear_meniscus_colors: self.eyes.tear_meniscus_colors().to_vec(),
+                tear_meniscus_indices: self.eyes.tear_meniscus_indices().to_vec(),
                 eye_iris_rgb: [
                     sanitize_01(iris_rgb[0]),
                     sanitize_01(iris_rgb[1]),
@@ -1425,10 +1760,13 @@ impl FacialMuscleRig {
             return;
         }
         let dv = self.dirty_verts.len();
+        let tear_nv = self.eyes.tear_meniscus_vertex_count();
         if out.positions.len() != self.vertex_count
             || out.normals.len() != self.vertex_count
             || out.wrinkle_strain.len() != self.vertex_count
             || out.eye_indices.len() != self.eyes.indices.len()
+            || out.tear_meniscus_positions.len() != tear_nv
+            || out.tear_meniscus_normals.len() != tear_nv
             || out.local_pos.len() != dv
             || out.local_norm.len() != dv
         {
@@ -1508,6 +1846,38 @@ impl FacialMuscleRig {
                 let idx = vi as usize;
                 let p = out.positions[idx];
                 out.positions[idx] = p + (m_jaw * p + offset - p) * jw;
+            }
+        }
+
+        // 2b. Inner mouth-slit membrane recess: when mouth opens past rest
+        // threshold (`open > 0.04`), smoothly tuck the sealed inner lip seam
+        // backward along `-Z` behind OralCavity teeth, tongue, and hood while
+        // keeping neutral/closed smiles bit-for-bit identical (`recess == 0.0`).
+        let lev_l = sanitize_01(muscles[ch::LEVATOR_LABII_L]);
+        let lev_r = sanitize_01(muscles[ch::LEVATOR_LABII_R]);
+        let shrug = sanitize_01(muscles[ch::UPPER_LIP_SHRUG]);
+        let depl_l = sanitize_01(muscles[ch::DEPRESSOR_LABII_L]);
+        let depl_r = sanitize_01(muscles[ch::DEPRESSOR_LABII_R]);
+        let funnel_l = sanitize_01(muscles[ch::FUNNEL_L]);
+        let funnel_r = sanitize_01(muscles[ch::FUNNEL_R]);
+        let lp_l = sanitize_01(muscles[ch::LIP_PRESS_L]);
+        let lp_r = sanitize_01(muscles[ch::LIP_PRESS_R]);
+        let ltog_l = sanitize_01(muscles[ch::LIPS_TOGETHER_L]);
+        let ltog_r = sanitize_01(muscles[ch::LIPS_TOGETHER_R]);
+        let upper_lip_lift = (0.5 * (lev_l + lev_r) + shrug).clamp(0.0, 1.0);
+        let lower_lip_depress = 0.5 * (depl_l + depl_r);
+        let funneler_part = 0.5 * (funnel_l + funnel_r);
+        let lip_seal = (0.5 * (lp_l + lp_r)).max(0.5 * (ltog_l + ltog_r));
+        let mentalis = sanitize_01(muscles[ch::MENTALIS]);
+        let mouth_open = (jaw_open
+            + 0.35 * (upper_lip_lift + lower_lip_depress)
+            + 0.25 * funneler_part
+            - (0.45 * lip_seal + 0.38 * mentalis) * (1.0 - jaw_open))
+            .clamp(0.0, 1.0);
+        if mouth_open > 0.04 {
+            let recess_z = -0.025 * self.landmarks.scale * smoothstep(0.04, 0.22, mouth_open);
+            for &(vi, sw) in &self.mouth_slit_verts {
+                out.positions[vi as usize].z += recess_z * sw;
             }
         }
 
@@ -1624,7 +1994,7 @@ impl FacialMuscleRig {
             }
         }
 
-        // 5. Pose procedural watertight eyeballs into existing buffers.
+        // 5. Pose procedural watertight eyeballs & wet tear meniscus into existing buffers.
         self.eyes.pose_into(
             muscles[ch::LOOK_SIDE_L],
             muscles[ch::LOOK_UP_L],
@@ -1635,6 +2005,14 @@ impl FacialMuscleRig {
             &mut out.eye_positions,
             &mut out.eye_normals,
             &mut out.eye_colors,
+        );
+        self.eyes.pose_tear_meniscus_into(
+            muscles[ch::LOOK_SIDE_L],
+            muscles[ch::LOOK_UP_L],
+            muscles[ch::LOOK_SIDE_R],
+            muscles[ch::LOOK_UP_R],
+            &mut out.tear_meniscus_positions,
+            &mut out.tear_meniscus_normals,
         );
     }
 }

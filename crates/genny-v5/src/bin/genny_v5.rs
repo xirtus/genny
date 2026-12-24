@@ -17,11 +17,27 @@ use foreplay_motion::{
 };
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, DEFAULT_IRIS_RGB, ExtraSubmesh, FacialMuscleRig,
-    FastSubdStencil, GennyV5Basis, GlbExportOptions, MatsynthSkinSpec, MatsynthSkinTextures,
-    OralCavity, PelvicAnatomyParams, PosedFace, SkinChartRegion, SkinSwatch, export_rigged_glb,
-    validate_glb_bytes,
+    Archetype, BaseCage, BuildOptions, DEFAULT_IRIS_RGB, ExtraSubmesh, FaceAndScalpGroom,
+    FacialMuscleRig, FastSubdStencil, GennyV5Basis, GlbExportOptions, HairColorPreset,
+    HairStylePreset, MatsynthSkinSpec, MatsynthSkinTextures, OralCavity, PelvicAnatomyParams,
+    PosedFace, SkinChartRegion, SkinSwatch, StrainSample, SurfaceStrainSolver,
+    apply_kelvinlets_into, cheek_compression_bulge, export_rigged_glb, validate_glb_bytes,
 };
+
+fn parse_hair_color(s: &str) -> Result<HairColorPreset, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auburn" => Ok(HairColorPreset::Auburn),
+        "espresso" => Ok(HairColorPreset::Espresso),
+        "honey_blonde" | "blonde" => Ok(HairColorPreset::HoneyBlonde),
+        "raven_black" | "black" => Ok(HairColorPreset::RavenBlack),
+        "platinum" => Ok(HairColorPreset::Platinum),
+        "silver_fox" | "silver" => Ok(HairColorPreset::SilverFox),
+        "chestnut" => Ok(HairColorPreset::Chestnut),
+        other => Err(format!(
+            "unknown hair color `{other}` (expected auburn|espresso|honey_blonde|blonde|raven_black|black|platinum|silver_fox|silver|chestnut)"
+        )),
+    }
+}
 
 fn parse_archetype(s: &str) -> Result<Archetype, String> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -297,6 +313,18 @@ fn cmd_export_glb(args: &[String]) -> Result<(), String> {
         flag_val(args, "--out")?.unwrap_or_else(|| format!("/tmp/genny-v5-out/{}.glb", arch.label()).into()),
     );
     let include_pelvis = !args.iter().any(|a| a == "--neutral-pelvis");
+    let hair_style = match flag_val(args, "--hair")? {
+        Some(raw) => HairStylePreset::from_cli_name(&raw).ok_or_else(|| {
+            format!(
+                "unknown hair style `{raw}` (expected none|short_crop|bob_waves|long_waves|slick_back)"
+            )
+        })?,
+        None => HairStylePreset::None,
+    };
+    let hair_color = match flag_val(args, "--hair-color")? {
+        Some(raw) => parse_hair_color(&raw)?,
+        None => HairColorPreset::Chestnut,
+    };
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -313,28 +341,56 @@ fn cmd_export_glb(args: &[String]) -> Result<(), String> {
         &BuildOptions::default(),
     );
     let rig = FacialMuscleRig::build(&human);
+    let neutral = FaceMuscleState::neutral();
+    let posed = rig.apply_into_mesh(&human, &neutral.values, DEFAULT_IRIS_RGB);
     let oral = OralCavity::build(&rig.landmarks);
-    let oral_mesh = oral.pose(&FaceMuscleState::neutral().values);
-    let extras = [ExtraSubmesh {
-        name: "OralCavity",
-        positions: &oral_mesh.positions,
-        normals: &oral_mesh.normals,
-        colors: &oral_mesh.colors,
-        indices: &oral_mesh.indices,
-        metallic: 0.0,
-        roughness: 0.25,
-    }];
+    let oral_mesh = oral.pose(&neutral.values);
+    let groom = FaceAndScalpGroom::build(&human, &rig.landmarks, hair_style, hair_color);
+    let mut hair_mesh = groom.empty_mesh();
+    groom.pose_into(
+        &posed.positions,
+        &posed.normals,
+        bevy_math::Quat::IDENTITY,
+        &mut hair_mesh,
+    );
+    let (tm_pos, tm_nrm, tm_col, tm_idx) = posed.tear_meniscus_mesh();
+    let mut extras = vec![
+        ExtraSubmesh {
+            name: "OralCavity",
+            positions: &oral_mesh.positions,
+            normals: &oral_mesh.normals,
+            colors: &oral_mesh.colors,
+            indices: &oral_mesh.indices,
+            metallic: 0.0,
+            roughness: 0.25,
+        },
+        ExtraSubmesh {
+            name: "TearMeniscus",
+            positions: tm_pos,
+            normals: tm_nrm,
+            colors: tm_col,
+            indices: tm_idx,
+            metallic: 0.0,
+            roughness: 0.04,
+        },
+    ];
+    if !hair_mesh.positions.is_empty() {
+        extras.push(hair_mesh.to_extra_submesh("HairGroom", 0.44));
+    }
     let glb = export_rigged_glb(&human, Some(&rig), &extras, &GlbExportOptions::default())?;
     let summary = validate_glb_bytes(&glb)?;
     std::fs::write(&out_path, &glb).map_err(|e| format!("write {}: {e}", out_path.display()))?;
     println!(
-        "EXPORTED GLB {} in {}ms | {} bytes | joints={} morphs={} imgs={} v={} t={} -> {}",
+        "EXPORTED GLB {} (hair={}/{}) in {}ms | {} bytes | joints={} morphs={} imgs={} strands={} v={} t={} -> {}",
         arch.label(),
+        hair_style.name(),
+        hair_color.name(),
         t0.elapsed().as_millis(),
         summary.total_bytes,
         summary.joint_count,
         summary.morph_target_count,
         summary.embedded_image_count,
+        groom.total_strand_count(),
         summary.body_vertex_count,
         summary.body_triangle_count,
         out_path.display(),
@@ -448,13 +504,13 @@ fn cmd_bench() -> Result<(), String> {
     let mut posed_buf = PosedFace::for_rig(&human, &rig);
     for _ in 0..warmup {
         rig.apply_into(black_box(&human), black_box(&smile.values), DEFAULT_IRIS_RGB, &mut posed_buf);
-        black_box(&posed_buf.positions[0]);
+        black_box(posed_buf.positions.first());
     }
     let mut face_zero_ms = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t = Instant::now();
         rig.apply_into(black_box(&human), black_box(&smile.values), DEFAULT_IRIS_RGB, &mut posed_buf);
-        black_box(&posed_buf.positions[0]);
+        black_box(posed_buf.positions.first());
         face_zero_ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     face_zero_ms.sort_by(f64::total_cmp);
@@ -480,7 +536,7 @@ fn cmd_bench() -> Result<(), String> {
     let n_oral = 200usize;
     for _ in 0..n_oral {
         oral.pose_into(black_box(&smile.values), &mut oral_buf);
-        black_box(&oral_buf.positions[0]);
+        black_box(oral_buf.positions.first());
     }
     let oral_us = to.elapsed().as_secs_f64() * 1e6 / n_oral as f64;
 
@@ -514,8 +570,79 @@ fn cmd_bench() -> Result<(), String> {
     }
     let fi_us = ti.elapsed().as_secs_f64() * 1e6 / n_inf as f64;
 
+    // Wave 2 physics & hair micro-benchmarks (zero-alloc steady state).
+    let sc = rig.landmarks.scale;
+    let roi_verts: Vec<u32> = human
+        .rest_positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if p.y >= rig.landmarks.chin_y - 0.01 * sc
+                && p.y <= rig.landmarks.brow_y + 0.045 * sc
+                && p.z >= rig.landmarks.eye_center_l.z - 0.055 * sc
+            {
+                Some(i as u32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let strain_solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi_verts);
+    let mut strain_buf = vec![StrainSample::default(); strain_solver.roi_vertex_count()];
+    for _ in 0..warmup {
+        strain_solver.solve_into(black_box(&posed_buf.positions), &mut strain_buf);
+    }
+    let ts = Instant::now();
+    let n_strain = 100usize;
+    for _ in 0..n_strain {
+        strain_solver.solve_into(black_box(&posed_buf.positions), &mut strain_buf);
+        black_box(strain_buf.first());
+    }
+    let strain_tensor_us = ts.elapsed().as_secs_f64() * 1e6 / n_strain as f64;
+
+    let groom = FaceAndScalpGroom::build(
+        &human,
+        &rig.landmarks,
+        HairStylePreset::LongWaves,
+        HairColorPreset::Auburn,
+    );
+    let mut hair_buf = groom.empty_mesh();
+    for _ in 0..warmup {
+        groom.pose_into(
+            black_box(&posed_buf.positions),
+            black_box(&posed_buf.normals),
+            bevy_math::Quat::IDENTITY,
+            &mut hair_buf,
+        );
+    }
+    let th = Instant::now();
+    let n_hair = 100usize;
+    for _ in 0..n_hair {
+        groom.pose_into(
+            black_box(&posed_buf.positions),
+            black_box(&posed_buf.normals),
+            bevy_math::Quat::IDENTITY,
+            &mut hair_buf,
+        );
+        black_box(hair_buf.positions.first());
+    }
+    let hair_pose_us = th.elapsed().as_secs_f64() * 1e6 / n_hair as f64;
+
+    let kelv_brushes = cheek_compression_bulge(&rig.landmarks, 0.75, 0.75);
+    let mut kelv_out = human.rest_positions.clone();
+    for _ in 0..warmup {
+        apply_kelvinlets_into(black_box(&kelv_brushes), black_box(&human.rest_positions), &mut kelv_out);
+    }
+    let tk = Instant::now();
+    let n_kelv = 50usize;
+    for _ in 0..n_kelv {
+        apply_kelvinlets_into(black_box(&kelv_brushes), black_box(&human.rest_positions), &mut kelv_out);
+        black_box(kelv_out.first());
+    }
+    let kelvinlet_us = tk.elapsed().as_secs_f64() * 1e6 / n_kelv as f64;
+
     println!(
-        "{{\n  \"warmup\": {},\n  \"iters\": {},\n  \"m1_face_instinct_us\": {:.3},\n  \"m2_fast_subd_min_ms\": {:.3},\n  \"m2_fast_subd_p50_ms\": {:.3},\n  \"m2_fast_subd_p99_ms\": {:.3},\n  \"m3_facial_rig_min_ms\": {:.3},\n  \"m3_facial_rig_p50_ms\": {:.3},\n  \"m3_facial_rig_p99_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_min_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p50_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p99_ms\": {:.3},\n  \"oral_pose_us\": {:.3},\n  \"glb_export_ms\": {:.3},\n  \"glb_bytes\": {},\n  \"build_human_female_p50_ms\": {:.3},\n  \"build_human_female_p99_ms\": {:.3}\n}}",
+        "{{\n  \"warmup\": {},\n  \"iters\": {},\n  \"m1_face_instinct_us\": {:.3},\n  \"m2_fast_subd_min_ms\": {:.3},\n  \"m2_fast_subd_p50_ms\": {:.3},\n  \"m2_fast_subd_p99_ms\": {:.3},\n  \"m3_facial_rig_min_ms\": {:.3},\n  \"m3_facial_rig_p50_ms\": {:.3},\n  \"m3_facial_rig_p99_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_min_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p50_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p99_ms\": {:.3},\n  \"oral_pose_us\": {:.3},\n  \"strain_tensor_us\": {:.3},\n  \"strain_roi_tris\": {},\n  \"hair_pose_us\": {:.3},\n  \"hair_strands\": {},\n  \"kelvinlet_us\": {:.3},\n  \"glb_export_ms\": {:.3},\n  \"glb_bytes\": {},\n  \"build_human_female_p50_ms\": {:.3},\n  \"build_human_female_p99_ms\": {:.3}\n}}",
         warmup,
         iters,
         fi_us,
@@ -529,6 +656,11 @@ fn cmd_bench() -> Result<(), String> {
         face_zero_ms[iters / 2],
         face_zero_ms[p99_idx],
         oral_us,
+        strain_tensor_us,
+        strain_solver.roi_triangle_count(),
+        hair_pose_us,
+        groom.total_strand_count(),
+        kelvinlet_us,
         glb_ms,
         glb.len(),
         build_ms[build_ms.len() / 2],
@@ -550,7 +682,7 @@ fn main() -> Result<(), String> {
                 "genny-v5 factory CLI\n\
                  USAGE:\n  \
                    genny-v5 build --archetype <name> [--girth F] [--length F] [--foreskin F] [--expression <name>] [--out <dir>]\n  \
-                   genny-v5 export-glb --archetype <name> [--neutral-pelvis] --out <path.glb>\n  \
+                   genny-v5 export-glb --archetype <name> [--hair <style>] [--hair-color <color>] [--neutral-pelvis] --out <path.glb>\n  \
                    genny-v5 train-face-pack --out <path.fipack> [--fps F] [--dataset <file-or-dir> | --arkit-csv <file-or-dir>]\n  \
                    genny-v5 speak --text \"<phrase>\" [--duration F] [--fps F] --out <path.csv>\n  \
                    genny-v5 bench"

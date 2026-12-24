@@ -172,12 +172,14 @@ impl OralCavity {
         let lower_range = l_start..rest_positions.len();
 
         // ── 3. Dark recessed palate / back-wall hood (rides upper + lower seam) ──
+        // Set behind lower arch swing even at full `jaw_open = 1.0` so the dark
+        // crimson hood frames the cavity behind BOTH arches and the tongue.
         let h_start = rest_positions.len();
         let h_tri_start = indices.len();
         let hood_jaw_weights = build_oral_hood(
             mc,
             mouth_hw,
-            lower_labial_z - 0.0034 * sc,
+            lower_labial_z - 0.0145 * sc,
             sc,
             &mut rest_positions,
             &mut colors,
@@ -403,6 +405,56 @@ impl OralCavity {
     pub fn tongue_range(&self) -> Range<usize> {
         self.tongue_range.clone()
     }
+
+    /// Returns the front-most (`+Z`) world-space coordinate of the upper dental arch
+    /// incisors in the given posed `mesh`.
+    #[inline]
+    #[must_use]
+    pub fn upper_incisor_front_z(&self, mesh: &OralMesh) -> f32 {
+        self.front_teeth_bounds(mesh).1.z
+    }
+
+    /// Returns `(min_xyz, max_xyz)` bounding box of the upper central/lateral
+    /// incisors in the given posed `mesh` (within the front central arch span).
+    #[must_use]
+    pub fn front_teeth_bounds(&self, mesh: &OralMesh) -> (Vec3, Vec3) {
+        let start = self.upper_range.start.min(mesh.positions.len());
+        let end = self.upper_range.end.min(mesh.positions.len());
+        if start >= end {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let max_z = mesh.positions[start..end]
+            .iter()
+            .filter(|p| p.is_finite())
+            .map(|p| p.z)
+            .reduce(f32::max)
+            .unwrap_or(0.0);
+        let front_cut = max_z - 0.0065 * self.scale;
+        let x_cut = 0.012 * self.scale;
+        let mut min_v = Vec3::splat(f32::INFINITY);
+        let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+        let mut found = false;
+        for &p in &mesh.positions[start..end] {
+            if p.is_finite() && p.z >= front_cut && p.x.abs() <= x_cut {
+                min_v = min_v.min(p);
+                max_v = max_v.max(p);
+                found = true;
+            }
+        }
+        if !found {
+            for &p in &mesh.positions[start..end] {
+                if p.is_finite() {
+                    min_v = min_v.min(p);
+                    max_v = max_v.max(p);
+                }
+            }
+        }
+        if !min_v.is_finite() || !max_v.is_finite() {
+            (Vec3::ZERO, Vec3::ZERO)
+        } else {
+            (min_v, max_v)
+        }
+    }
 }
 
 struct ArchSpec {
@@ -551,7 +603,7 @@ fn build_oral_hood(
             let col = lerp3(PALATE_DARK_RGB, THROAT_DEEP_RGB, depth_shade);
             colors.push(col);
 
-            let jw = smoothstep(mc.y + 0.0055 * sc, mc.y - 0.0075 * sc, p.y);
+            let jw = smoothstep(mc.y + 0.0040 * sc, mc.y - 0.0045 * sc, p.y).max(0.35);
             jaw_weights.push(jw);
         }
     }
