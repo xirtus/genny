@@ -92,8 +92,12 @@ pub(super) struct Ask {
     pub trunk: Trunk,
     /// How much the hand's own direction matters now, 0..1.
     pub true_: f32,
-    /// The other hand has to reach the grip too: where its arm starts.
-    pub other: Option<Vec3>,
+    /// The other hand has to reach the grip too: where its arm starts, and
+    /// how far behind this hand it sits along the shaft (metres).
+    pub other: Option<(Vec3, f32)>,
+    /// Whether to keep the held blade clear of the trunk (false for the rear
+    /// support hand on a two-handed grip, since the primary hand checks it).
+    pub check_blade: bool,
 }
 
 /// An arm that fits: turns of upper arm, forearm and hand, each against its
@@ -164,7 +168,7 @@ fn fist(a: &Ask, lengths: (f32, f32), s: f32, e: &Elbow, roll: f32) -> Arm {
             let qh = (qf * wrist).normalize();
             let (d, b) = held(qh, tilt, s);
             // Only the hand that leads the blade has to mind its edge.
-            (wrist, d, b, d.angle_between(dir), if a.other.is_some() || s < 0.0 { b.angle_between(back) } else { 0.0 })
+            (wrist, d, b, d.angle_between(dir), if a.other.is_some() || a.check_blade { b.angle_between(back) } else { 0.0 })
         }
         // A fist stays in line with its forearm.
         Hold::Palm(palm) => (Quat::IDENTITY, f, qf * Vec3::Y, 0.0, 1.6 * (qf * Vec3::NEG_Y).angle_between(palm - f * palm.dot(f))),
@@ -173,16 +177,17 @@ fn fist(a: &Ask, lengths: (f32, f32), s: f32, e: &Elbow, roll: f32) -> Arm {
     let bent = wrist.angle_between(Quat::IDENTITY);
     let mut cost = e.cost + 0.25 * bent * bent
         + (0.8 + 9.0 * a.true_) * off * off + (0.05 + 0.5 * a.true_) * edge * edge + 0.1 * roll * roll;
-    if s < 0.0 && matches!(a.hold, Hold::Grip { .. }) {
+    if a.check_blade && matches!(a.hold, Hold::Grip { .. }) {
         // Nor does the blade go through its owner.
         let cuts = [0.15, 0.30, 0.45, 0.65].map(|k| a.trunk.depth(a.hand + dir * k) + 0.02).into_iter().fold(0.0, f32::max) / 0.03;
         cost += 3.0 * cuts * cuts;
     }
-    if let Some(o) = a.other {
-        let far = ((a.hand - dir * 0.15 - o).length() - 0.96 * (upper + fore)).max(0.0) / 0.05;
-        let in_ = (a.trunk.depth(a.hand - dir * 0.15) + 0.05).max(0.0) / 0.03;
+    if let Some((o, gap)) = a.other {
+        let grip2 = a.hand - dir * gap;
+        let far = ((grip2 - o).length() - 0.96 * (upper + fore)).max(0.0) / 0.05;
+        let in_ = (a.trunk.depth(grip2) + 0.05).max(0.0) / 0.03;
         // Behind its shoulder, or tight across the chest, it cannot follow.
-        let to = a.trunk.turn.inverse() * (a.hand - dir * 0.15 - o);
+        let to = a.trunk.turn.inverse() * (grip2 - o);
         let behind = (0.13 - to.z).max(0.0) / 0.05;
         cost += 3.0 * (far * far + in_ * in_ + behind * behind);
     }
