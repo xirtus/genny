@@ -169,6 +169,7 @@ fn both_male_archetypes_extrude_shaft_and_scrotum_and_respect_anatomy_params() {
             girth_scale: 1.20,
             scrotum_scale: 1.20,
             hang_drop: 1.0,
+            ..PelvicAnatomyParams::default()
         },
     };
     let m_def = basis.build_archetype(&cage, Archetype::LeanMale, true, &drive, &no_refine_opts);
@@ -187,6 +188,33 @@ fn both_male_archetypes_extrude_shaft_and_scrotum_and_respect_anatomy_params() {
         "expected PelvicAnatomyParams scaling to shift anatomy by >15 mm, got {max_delta:.4} m"
     );
 
+    // Foreskin option (0.0 exposed vs 1.0 intact) shifts vertices & mucosa tint while watertight.
+    let intact_opts = BuildOptions {
+        subd_levels: 0,
+        pelvis_refine_levels: 0,
+        anatomy_params: PelvicAnatomyParams {
+            foreskin: 1.0,
+            ..PelvicAnatomyParams::default()
+        },
+    };
+    let m_cut = basis.build_archetype(&cage, Archetype::MuscularMale, true, &drive, &no_refine_opts);
+    let m_intact = basis.build_archetype(&cage, Archetype::MuscularMale, true, &drive, &intact_opts);
+    assert!(m_intact.topology_stats().is_watertight());
+    let fs_max_pos = m_cut
+        .positions
+        .iter()
+        .zip(&m_intact.positions)
+        .map(|(a, b)| a.distance(*b))
+        .fold(0.0f32, f32::max);
+    let fs_max_col = m_cut
+        .colors
+        .iter()
+        .zip(&m_intact.colors)
+        .map(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(fs_max_pos > 0.004, "expected foreskin=1.0 geometry shift, got {fs_max_pos:.4} m");
+    assert!(fs_max_col > 0.05, "expected foreskin=1.0 mucosa color change, got {fs_max_col:.4}");
+
     // Default subdivision + local refine with scaled params must remain watertight.
     let scaled_default_opts = BuildOptions {
         anatomy_params: scaled_no_refine_opts.anatomy_params,
@@ -195,4 +223,19 @@ fn both_male_archetypes_extrude_shaft_and_scrotum_and_respect_anatomy_params() {
     let m_big_subd =
         basis.build_archetype(&cage, Archetype::LeanMale, true, &drive, &scaled_default_opts);
     assert!(m_big_subd.topology_stats().is_watertight());
+
+    // Conformed SlimAthleticFemale pelvis/crotch height sits near benchmark (~0.50*h, not ~0.46*h).
+    let sf = basis.build_archetype(&cage, Archetype::SlimAthleticFemale, false, &drive, &no_refine_opts);
+    let sf_h = sf.positions.iter().map(|p| p.y).fold(0.0f32, f32::max);
+    let sf_crotch = sf
+        .positions
+        .iter()
+        .filter(|p| p.x.abs() < 0.012 && p.y > 0.35 * sf_h && p.y < 0.56 * sf_h)
+        .map(|p| p.y)
+        .fold(sf_h, f32::min);
+    assert!(
+        sf_crotch / sf_h > 0.49,
+        "expected SlimAthleticFemale crotch height > 0.49*h, got {:.4} ({sf_crotch:.4}/{sf_h:.4})",
+        sf_crotch / sf_h
+    );
 }

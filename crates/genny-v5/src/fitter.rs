@@ -192,11 +192,19 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
     let nv = cage.rest_positions.len();
 
     let scaled_rest: Vec<Vec3> = cage.rest_positions.iter().map(|&p| p * scale).collect();
-    let scaled_heads = cage.scaled_heads(scale);
+    let c_src = cage.crotch_y * scale;
+    let crotch_tgt_raw = target
+        .positions
+        .iter()
+        .filter(|p| p.x.abs() < 0.010 && p.y > 0.35 * h_tgt && p.y < 0.56 * h_tgt)
+        .map(|p| p.y)
+        .fold(f32::INFINITY, f32::min);
+    let crotch_tgt = if crotch_tgt_raw.is_finite() { crotch_tgt_raw } else { c_src };
+    let warped_heads = cage.warped_heads(scale, crotch_tgt, h_tgt);
 
     // Measure A-pose arm drop angle & leg spread delta so limbs overlap cleanly before ICP.
-    let sh_l = scaled_heads[HumanBone::UpperArmL as usize];
-    let hip_l = scaled_heads[HumanBone::ThighL as usize];
+    let sh_l = warped_heads[HumanBone::UpperArmL as usize];
+    let hip_l = warped_heads[HumanBone::ThighL as usize];
     let a_cc0 = measure_arm_angle(&scaled_rest, sh_l, sh_l.x + 0.15);
     let a_tgt = measure_arm_angle(&target.positions, sh_l, sh_l.x + 0.15);
     // Inspect actual CC0 vs target arm/leg angles carefully:
@@ -217,8 +225,10 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
     align_pose.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_z(leg_spread_delta_rad);
     align_pose.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_z(-leg_spread_delta_rad);
     println!(
-        "  [align] scale={:.3} a_cc0={:.1}deg a_tgt={:.1}deg d_arm={:.1}deg an_cc0={:.3} an_tgt={:.3} d_leg={:.1}deg",
+        "  [align] scale={:.3} crotch={:.3}->{:.3} a_cc0={:.1}deg a_tgt={:.1}deg d_arm={:.1}deg an_cc0={:.3} an_tgt={:.3} d_leg={:.1}deg",
         scale,
+        c_src,
+        crotch_tgt,
         a_cc0.to_degrees(),
         a_tgt.to_degrees(),
         arm_drop_delta_rad.to_degrees(),
@@ -227,10 +237,8 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
         leg_spread_delta_rad.to_degrees(),
     );
 
-    // Center aligned cage Z onto target torso/pelvis median Z.
-    let mut x = cage.pose_positions(&scaled_rest, &scaled_heads, &align_pose);
-    // Align torso Z using the clean ribcage/waist band (0.55..0.82 * h),
-    // and keep z_shift in align_pose.root_offset.z so rest_deltas stay unshifted!
+    // Pose cage with warped skeleton heads and align torso Z onto target ribcage/waist band.
+    let mut x = cage.pose_positions(&scaled_rest, &warped_heads, &align_pose);
     let mean_yz = |pts: &[Vec3], lo: f32, hi: f32| -> (f32, f32) {
         let (mut sy, mut sz, mut n) = (0.0f32, 0.0f32, 0usize);
         for &p in pts {
@@ -250,11 +258,31 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
     }
     align_pose.root_offset.z = z_shift;
 
-    // Snapshot unshifted posed cage BEFORE head alignment so `rest_deltas` preserves
-    // `head_dy` / `head_dz` / `y_scale` in canonical rest space (instead of subtracting them out).
-    let pre_head_init = x.clone();
+    // Smooth piecewise vertical body-proportion warp matching target crotch height (`0 -> crotch_tgt -> 0.84*h`).
+    let anchor_top = 0.84 * h_tgt;
+    if (crotch_tgt - c_src).abs() > 0.004
+        && c_src > 0.3
+        && anchor_top > c_src + 0.15
+        && anchor_top > crotch_tgt + 0.15
+    {
+        let leg_s = (crotch_tgt / c_src).clamp(0.82, 1.22);
+        let torso_s = (anchor_top - crotch_tgt) / (anchor_top - c_src);
+        for p in &mut x {
+            if p.y <= c_src {
+                p.y *= leg_s;
+            } else if p.y < anchor_top {
+                p.y = crotch_tgt + (p.y - c_src) * torso_s;
+            }
+        }
+    }
 
-    // 2-landmark face alignment (nose tip + chin): locks eyes, nose, lips & chin cleanly!
+    let smoothstep = |e0: f32, e1: f32, v: f32| -> f32 {
+        let t = ((v - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    // 2-landmark face alignment (nose tip + chin): locks eyes, nose, lips & chin cleanly,
+    // with a wide chest-to-jaw Z ramp (`0.78..0.89*h`) to avoid vertical neck shear creases.
     let find_nose = |pts: &[Vec3]| -> Option<Vec3> {
         pts.iter()
             .copied()
@@ -276,41 +304,67 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
             1.0
         };
         for p in &mut x {
-            let t = ((p.y - 0.84 * h_tgt) / (0.04 * h_tgt)).clamp(0.0, 1.0);
-            let w = t * t * (3.0 - 2.0 * t);
+            let wy = smoothstep(0.84 * h_tgt, 0.89 * h_tgt, p.y);
+            let wz = smoothstep(0.78 * h_tgt, 0.89 * h_tgt, p.y);
             let dy_local = head_dy + (p.y - ns.y) * (y_scale - 1.0);
-            p.y += dy_local * w;
-            p.z += head_dz * w;
+            p.y += dy_local * wy;
+            p.z += head_dz * wz;
         }
     }
     let aligned_init = x.clone();
     let aligned_nose = find_nose(&aligned_init).unwrap_or(vec3(0.0, 0.915 * h_tgt, 0.11));
     let aligned_chin_y = find_chin_y(&aligned_init, aligned_nose).unwrap_or(aligned_nose.y - 0.068 * h_tgt);
-    let smoothstep = |e0: f32, e1: f32, v: f32| -> f32 {
-        let t = ((v - e0) / (e1 - e0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+
+    // Build 2D front-face max-Z depth map (`6 mm` bins) to mask out interior oral-cavity
+    // and eye-socket vertices in both Forward and Reverse ICP (prevents cheek dimples!).
+    let neck_y = 0.862 * h_tgt;
+    let bin_sz = 0.006f32;
+    let mut face_max_z: HashMap<(i32, i32), f32> = HashMap::new();
+    for &p in &target.positions {
+        if p.y > neck_y && p.x.abs() < 0.085 && p.z > aligned_nose.z - 0.11 {
+            let k = ((p.x / bin_sz).floor() as i32, (p.y / bin_sz).floor() as i32);
+            face_max_z
+                .entry(k)
+                .and_modify(|mz| *mz = (*mz).max(p.z))
+                .or_insert(p.z);
+        }
+    }
+    let max_z_local = |px: f32, py: f32| -> f32 {
+        let bx = (px / bin_sz).floor() as i32;
+        let by = (py / bin_sz).floor() as i32;
+        let mut best = f32::NEG_INFINITY;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(&mz) = face_max_z.get(&(bx + dx, by + dy)) {
+                    best = best.max(mz);
+                }
+            }
+        }
+        best
     };
 
-    // Detect target crotch nadir & build cutout-shield skip mask!
-    let crotch_tgt = target
-        .positions
-        .iter()
-        .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h_tgt && p.y < 0.55 * h_tgt)
-        .map(|p| p.y)
-        .fold(cage.crotch_y * scale, f32::min);
+    // Build cutout-shield + interior-face-cavity skip mask!
     let tgt_pts: Vec<Vec3> = target.positions.clone();
     let tgt_nrm: Vec<Vec3> = target.normals.clone();
     let tgt_skip: Vec<bool> = tgt_pts
         .iter()
         .map(|p| {
-            p.x.abs() < 0.055 && p.y > crotch_tgt - 0.028 && p.y < crotch_tgt + 0.095 && p.z > -0.025
+            let in_crotch = p.x.abs() < 0.055
+                && p.y > crotch_tgt - 0.028
+                && p.y < crotch_tgt + 0.095
+                && p.z > -0.025;
+            let in_face_interior = p.y > aligned_chin_y + 0.005
+                && p.y < aligned_nose.y + 0.035
+                && p.x.abs() < 0.062
+                && p.z > aligned_nose.z - 0.095
+                && p.z < max_z_local(p.x, p.y) - 0.014;
+            in_crotch || in_face_interior
         })
         .collect();
     let tgt_grid = SpatialGrid::build(&tgt_pts, 0.025);
 
     // Precompute rest normals on aligned head to protect eyelid/lip/nostril creases from folding!
     let init_nrms = compute_poly_normals(&aligned_init, &cage.polys);
-    let neck_y = 0.862 * h_tgt;
     let hand_cut = sh_l.x + 0.34 * scale;
     let tgt_hz = find_nose(&target.positions).map_or(0.05, |n| n.z - 0.06);
     let stiff: Vec<f64> = aligned_init
@@ -474,26 +528,29 @@ pub fn fit_cage_to_mesh(cage: &BaseCage, target: &FpmMesh) -> CageFitResult {
         }
     }
 
-    // Un-pose fitted deltas back into canonical rest space so all 5 archetypes share ONE pose!
-    let xf = cage.bone_xforms(&scaled_heads, &align_pose);
+    // Exact inverse-LBS un-pose back into canonical rest space using `warped_heads`,
+    // preserving 100% of vertical leg-length warp AND head alignment with zero pivot mismatch!
+    let xf = cage.bone_xforms(&warped_heads, &align_pose);
     let mut rest_deltas = Vec::with_capacity(nv);
     for i in 0..nv {
-        let posed_d = x[i] - pre_head_init[i];
         let ids = cage.bones[i];
         let ws = cage.weights[i];
         let mut r_blend = bevy_math::Mat3::ZERO;
+        let mut t_blend = Vec3::ZERO;
         for k in 0..4 {
             if ws[k] > 0.0 {
-                r_blend += xf[ids[k] as usize].0 * ws[k];
+                let (m, t) = xf[ids[k] as usize];
+                r_blend += m * ws[k];
+                t_blend += t * ws[k];
             }
         }
         let det = r_blend.determinant();
-        let rest_d = if det.abs() > 1e-4 {
-            r_blend.inverse() * posed_d
+        let rest_c = if det.abs() > 1e-4 {
+            r_blend.inverse() * (x[i] - t_blend)
         } else {
-            posed_d
+            x[i] - t_blend
         };
-        rest_deltas.push(rest_d);
+        rest_deltas.push(rest_c - scaled_rest[i]);
     }
 
     CageFitResult {
