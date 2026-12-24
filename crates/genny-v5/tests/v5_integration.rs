@@ -2,8 +2,9 @@
 
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, GennyV5Basis, MatsynthSkinSpec, MatsynthSkinTextures,
-    MotionKind, PelvicAnatomyParams, SkinChartRegion, SkinSwatch, pose_for_motion,
+    Archetype, BaseCage, BuildOptions, GennyV5Basis, HumanBone, MatsynthSkinSpec,
+    MatsynthSkinTextures, MotionKind, PelvicAnatomyParams, SkinChartRegion, SkinSwatch,
+    measure_crotch_y, measure_height, pose_for_motion,
 };
 
 #[test]
@@ -226,13 +227,8 @@ fn both_male_archetypes_extrude_shaft_and_scrotum_and_respect_anatomy_params() {
 
     // Conformed SlimAthleticFemale pelvis/crotch height sits near benchmark (~0.50*h, not ~0.46*h).
     let sf = basis.build_archetype(&cage, Archetype::SlimAthleticFemale, false, &drive, &no_refine_opts);
-    let sf_h = sf.positions.iter().map(|p| p.y).fold(0.0f32, f32::max);
-    let sf_crotch = sf
-        .positions
-        .iter()
-        .filter(|p| p.x.abs() < 0.012 && p.y > 0.35 * sf_h && p.y < 0.56 * sf_h)
-        .map(|p| p.y)
-        .fold(sf_h, f32::min);
+    let sf_h = measure_height(&sf.positions).expect("non-empty mesh");
+    let sf_crotch = measure_crotch_y(&sf.positions, sf_h).expect("midline crotch vertices");
     assert!(
         sf_crotch / sf_h > 0.49,
         "expected SlimAthleticFemale crotch height > 0.49*h, got {:.4} ({sf_crotch:.4}/{sf_h:.4})",
@@ -327,5 +323,47 @@ fn uvs_region_masks_obj_export_and_matsynth_textures_are_valid() {
         mean_r(&mucosa),
         mean_r(&face),
         mean_r(&body)
+    );
+}
+
+#[test]
+fn kintsugi_crotch_height_and_warped_hip_pivots_are_never_clamped() {
+    assert_eq!(measure_height(&[]), None);
+    assert_eq!(measure_crotch_y(&[], 1.7), None);
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    assert_eq!(cage.rest_positions.len(), 10_582);
+    assert_eq!(basis.entries.len(), 5);
+    assert!(core::ptr::eq(cage, BaseCage::builtin_ref()));
+    assert!(core::ptr::eq(basis, GennyV5Basis::builtin_ref()));
+
+    let drive = PelvicTissueDrive::default();
+    let sf = basis.build_archetype(cage, Archetype::SlimAthleticFemale, true, &drive, &BuildOptions::default());
+
+    let h = measure_height(&sf.positions).expect("non-empty mesh");
+    let crotch_y = measure_crotch_y(&sf.positions, h).expect("midline crotch vertices");
+    assert!(
+        crotch_y > 0.490 * h,
+        "expected SlimAthleticFemale crotch > 0.490*h, got {crotch_y:.4} / {h:.4} ({:.4}h)",
+        crotch_y / h
+    );
+
+    let scale = basis.entries[Archetype::SlimAthleticFemale.index()].scale;
+    let unwarped_pelvis_y = cage.scaled_heads(scale)[HumanBone::Pelvis as usize].y;
+    let actual_pelvis_y = sf.rest_heads[HumanBone::Pelvis as usize].y;
+    assert!(
+        actual_pelvis_y > unwarped_pelvis_y + 0.03,
+        "expected warped Pelvis pivot inside build_human: actual={actual_pelvis_y:.4} unwarped={unwarped_pelvis_y:.4}"
+    );
+
+    let refined_near_crotch = sf
+        .positions
+        .iter()
+        .filter(|p| p.x.abs() < 0.07 && (p.y - crotch_y).abs() < 0.04)
+        .count();
+    assert!(
+        refined_near_crotch > 500,
+        "expected >500 refined pelvic vertices around real crotch {crotch_y:.4}, got {refined_near_crotch}"
     );
 }

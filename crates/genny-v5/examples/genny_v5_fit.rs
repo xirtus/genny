@@ -14,7 +14,8 @@ use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
     Archetype, ArchetypeBasisEntry, BaseCage, BuildOptions, FpmMesh, GennyV5Basis, GrownHuman,
     MatsynthSkinSpec, MatsynthSkinTextures, MotionKind, PelvicAnatomyParams, SkinChartRegion,
-    SkinSwatch, evaluate_benchmark, fit_cage_to_mesh, pose_for_motion,
+    SkinSwatch, evaluate_benchmark, fit_cage_to_mesh, measure_crotch_y, measure_height,
+    pose_for_motion,
 };
 use image::{GrayImage, Rgb, RgbImage, RgbaImage};
 
@@ -313,12 +314,7 @@ fn render_compare_plate(
     let g_tris = as_tris(&grown.indices);
     let body_c = vec3(0.0, h * 0.50, 0.0);
     let face_c = vec3(0.0, h * 0.925, 0.05);
-    let crotch_y = target
-        .positions
-        .iter()
-        .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h && p.y < 0.55 * h)
-        .map(|p| p.y)
-        .fold(0.45 * h, f32::min);
+    let crotch_y = measure_crotch_y(&target.positions, h).unwrap_or(0.45 * h);
     let pel_c = vec3(0.0, crotch_y + 0.015, 0.02);
     let gray = [0.58, 0.59, 0.62];
     let cell_xy = |col: usize, row: usize| (pad + col * (tw + pad), pad + row * (th + pad));
@@ -588,7 +584,7 @@ fn render_textured_gallery(
         Rgb([18, 20, 26]),
     );
     for (i, (_, g)) in meshes.iter().enumerate() {
-        let h = g.positions.iter().map(|p| p.y).fold(0.0f32, f32::max);
+        let h = measure_height(&g.positions).unwrap_or(1.75);
         render_mesh_pbr(
             &mut img,
             pad + i * (tw + pad),
@@ -626,7 +622,7 @@ fn render_textured_faces(
         Rgb([18, 20, 26]),
     );
     for (i, (_, g)) in meshes.iter().enumerate() {
-        let h = g.positions.iter().map(|p| p.y).fold(0.0f32, f32::max);
+        let h = measure_height(&g.positions).unwrap_or(1.75);
         render_mesh_pbr(
             &mut img,
             pad + i * (tw + pad),
@@ -659,7 +655,7 @@ fn render_gallery(meshes: &[(String, GrownHuman)], path: &PathBuf) -> Result<(),
     );
     for (i, (_, g)) in meshes.iter().enumerate() {
         let tris = as_tris(&g.indices);
-        let h = g.positions.iter().map(|p| p.y).fold(1.75f32, f32::max);
+        let h = measure_height(&g.positions).unwrap_or(1.75);
         render_mesh(
             &mut img,
             pad + i * (tw + pad),
@@ -714,13 +710,8 @@ fn render_male_options_sheet(
         };
         let g = basis.build_archetype(cage, Archetype::MuscularMale, true, &drive, &opts);
         let tris = as_tris(&g.indices);
-        let h = g.positions.iter().map(|p| p.y).fold(1.85f32, f32::max);
-        let crotch_y = g
-            .positions
-            .iter()
-            .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h && p.y < 0.56 * h)
-            .map(|p| p.y)
-            .fold(0.47 * h, f32::min);
+        let h = measure_height(&g.positions).unwrap_or(1.85);
+        let crotch_y = measure_crotch_y(&g.positions, h).unwrap_or(0.47 * h);
         let pel_c = vec3(0.0, crotch_y + 0.015, 0.04);
         let ox = pad + i * (tw + pad);
         render_mesh(&mut img, ox, pad, tw, th, &g.positions, &g.normals, Some(&g.colors), [0.62, 0.43, 0.33], &tris, pel_c, 0.30, 18.0, -18.0);
@@ -733,13 +724,8 @@ fn render_animated_sheet(grown: &GrownHuman, path: &PathBuf) -> Result<(), Strin
     let tw = 240usize;
     let th = 300usize;
     let pad = 6usize;
-    let h = grown.positions.iter().map(|p| p.y).fold(1.75f32, f32::max);
-    let crotch_y = grown
-        .positions
-        .iter()
-        .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h && p.y < 0.56 * h)
-        .map(|p| p.y)
-        .fold(0.46 * h, f32::min);
+    let h = measure_height(&grown.positions).unwrap_or(1.75);
+    let crotch_y = measure_crotch_y(&grown.positions, h).unwrap_or(0.46 * h);
     let frames = [
         (MotionKind::Idle, 0.0f32),
         (MotionKind::Walk, 0.0),

@@ -8,6 +8,7 @@
 //! files, textures, or trademarks.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use bevy_math::{Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
@@ -147,12 +148,18 @@ impl GennyV5Basis {
         Ok(Self { nv, entries })
     }
 
+    /// Returns a cached `'static` reference to the embedded `FPB5` morph basis.
+    #[must_use]
+    pub fn builtin_ref() -> &'static Self {
+        static CACHE: OnceLock<GennyV5Basis> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            Self::from_bytes(BASIS_FPB5).expect("embedded genny_v5_basis.fpb5 must be valid")
+        })
+    }
+
     #[must_use]
     pub fn builtin() -> Self {
-        Self::from_bytes(BASIS_FPB5).unwrap_or(Self {
-            nv: 0,
-            entries: Vec::new(),
-        })
+        Self::builtin_ref().clone()
     }
 
     /// Builds a watertight, Catmull-Clark subdivided [`GrownHuman`] for `archetype`.

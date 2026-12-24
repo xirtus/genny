@@ -10,6 +10,7 @@
 //! `10,570` quads + `20` tris, `0` boundary edges, `0` non-manifold edges).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use bevy_math::{Mat3, Quat, Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
@@ -398,10 +399,87 @@ pub struct BaseCage {
     pub crotch_y: f32,
 }
 
+/// Measures maximum finite Y height across `pts` without fallback bias.
+#[must_use]
+pub fn measure_height(pts: &[Vec3]) -> Option<f32> {
+    pts.iter()
+        .map(|p| p.y)
+        .filter(|y| y.is_finite())
+        .reduce(f32::max)
+}
+
+/// Measures the midline crotch nadir (`|x| < 0.010`, `0.35*h..0.56*h`) without fallback bias.
+#[must_use]
+pub fn measure_crotch_y(pts: &[Vec3], height: f32) -> Option<f32> {
+    if !height.is_finite() || height <= 0.0 {
+        return None;
+    }
+    pts.iter()
+        .filter(|p| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.x.abs() < 0.010
+                && p.y > 0.35 * height
+                && p.y < 0.56 * height
+        })
+        .map(|p| p.y)
+        .reduce(f32::min)
+}
+
+/// Locates the midline nose tip (`max z` in `0.87*h..0.96*h`) without fallback bias.
+#[must_use]
+pub fn measure_nose_tip(pts: &[Vec3], height: f32, scale: f32) -> Option<Vec3> {
+    if !height.is_finite() || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    pts.iter()
+        .copied()
+        .filter(|p| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()
+                && p.x.abs() < 0.014 * scale
+                && p.y > 0.87 * height
+                && p.y < 0.96 * height
+        })
+        .max_by(|a, b| a.z.total_cmp(&b.z))
+}
+
+/// Locates the midline chin bottom (`min y` in front of `nose.z - 0.042*scale`) without fallback bias.
+#[must_use]
+pub fn measure_chin_y(pts: &[Vec3], nose: Vec3, height: f32, scale: f32) -> Option<f32> {
+    if !height.is_finite() || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    pts.iter()
+        .filter(|p| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()
+                && p.x.abs() < 0.016 * scale
+                && p.z > nose.z - 0.042 * scale
+                && p.y > 0.84 * height
+                && p.y < nose.y - 0.025 * scale
+        })
+        .map(|p| p.y)
+        .reduce(f32::min)
+}
+
 impl BaseCage {
+    /// Returns a cached `'static` reference to the built-in CC0 `genny_v5_base.fpv5` base cage.
+    #[must_use]
+    pub fn builtin_ref() -> &'static Self {
+        static CACHE: OnceLock<BaseCage> = OnceLock::new();
+        CACHE.get_or_init(Self::parse_builtin)
+    }
+
     /// Loads and caches the built-in CC0 `genny_v5_base.fpv5` base cage.
     #[must_use]
     pub fn builtin() -> Self {
+        Self::builtin_ref().clone()
+    }
+
+    fn parse_builtin() -> Self {
         assert!(BASE_FPV5.len() >= 12 && &BASE_FPV5[0..4] == b"FPV5");
         let nv = u32::from_le_bytes(BASE_FPV5[4..8].try_into().unwrap()) as usize;
         let npoly = u32::from_le_bytes(BASE_FPV5[8..12].try_into().unwrap()) as usize;
@@ -486,11 +564,7 @@ impl BaseCage {
             mirror[i] = best as u32;
         }
 
-        let crotch_y = rest_positions
-            .iter()
-            .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h && p.y < 0.55 * h)
-            .map(|p| p.y)
-            .fold(0.46 * h, f32::min);
+        let crotch_y = measure_crotch_y(&rest_positions, h).unwrap_or(0.46 * h);
 
         let skeleton = build_cage_skeleton(&rest_positions, h, crotch_y);
         let (bones, weights) = compute_cage_weights(&rest_positions, &skeleton, crotch_y);
@@ -613,13 +687,9 @@ impl BaseCage {
         let mut base_weights = self.weights.clone();
 
         // Compute body stature & midline crotch nadir directly on conformed base.
-        let h_base = base_pos.iter().map(|p| p.y).fold(0.0f32, f32::max).max(1.2);
+        let h_base = measure_height(&base_pos).unwrap_or(1.72).max(1.2);
         let sc_base = h_base / 1.72;
-        let crotch_base = base_pos
-            .iter()
-            .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h_base && p.y < 0.56 * h_base)
-            .map(|p| p.y)
-            .fold(self.crotch_y * scale, f32::min);
+        let crotch_base = measure_crotch_y(&base_pos, h_base).unwrap_or(self.crotch_y * scale);
         let mut base_uvs = compute_base_uvs(&base_pos, h_base, crotch_base, sc_base);
         let pel_z_base = {
             let mut zmin = f32::MAX;
@@ -662,7 +732,7 @@ impl BaseCage {
         );
         let mut indices = triangulate_polys(&polys);
 
-        let h = pos.iter().map(|p| p.y).fold(0.0f32, f32::max).max(1.2);
+        let h = measure_height(&pos).unwrap_or(h_base).max(1.2);
         let sc = h / 1.72;
         let crotch_y = crotch_base;
         let pelvis_z = pel_z_base;
@@ -1615,22 +1685,8 @@ fn classify_skin_masks(
     let g2 = |u: f32, s: f32| (-(u * u) / (2.0 * s * s).max(1e-6)).exp();
 
     // Auto-detect nose tip, chin, and bilateral breast/pec apices directly from mesh geometry.
-    let nose = pos
-        .iter()
-        .copied()
-        .filter(|p| p.x.abs() < 0.015 * sc && p.y > 0.88 * h && p.y < 0.96 * h)
-        .max_by(|a, b| a.z.total_cmp(&b.z))
-        .unwrap_or(vec3(0.0, 0.915 * h, 0.11 * sc));
-    let chin_y = pos
-        .iter()
-        .filter(|p| {
-            p.x.abs() < 0.018 * sc
-                && p.z > nose.z - 0.045 * sc
-                && p.y > 0.84 * h
-                && p.y < nose.y - 0.025 * sc
-        })
-        .map(|p| p.y)
-        .fold(nose.y - 0.072 * sc, f32::min);
+    let nose = measure_nose_tip(pos, h, sc).unwrap_or(vec3(0.0, 0.915 * h, 0.11 * sc));
+    let chin_y = measure_chin_y(pos, nose, h, sc).unwrap_or(nose.y - 0.072 * sc);
     let mouth_y = chin_y + 0.44 * (nose.y - chin_y);
 
     let find_apex = |sign: f32| -> Option<Vec3> {
