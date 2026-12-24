@@ -93,7 +93,7 @@ pub use bevy_math::{Quat, Vec3};
 pub use pack::{InstinctPack, PackBusInfo, PackError, PackLicense, PackMetadata};
 pub use rig_instinct::{
     InstinctBus, RIG_INSTINCT_MAGIC, RigChannel, RigClass, RigError, RigInstinct, RigSchema,
-    is_biped_anatomy_bone,
+    is_biped_anatomy_bone, is_biped_face_bone,
 };
 
 #[cfg(test)]

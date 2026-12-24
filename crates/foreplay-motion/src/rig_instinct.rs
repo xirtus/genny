@@ -40,6 +40,7 @@ pub enum RigClass {
     BipedCore,
     BipedAnatomy,
     BipedAux,
+    BipedFace,
     Quadruped,
     Arachnid,
     Avian,
@@ -54,6 +55,7 @@ impl RigClass {
             Self::BipedCore => "/rig/biped/core".into(),
             Self::BipedAnatomy => "/rig/biped/anatomy".into(),
             Self::BipedAux => "/rig/biped/aux".into(),
+            Self::BipedFace => "/rig/biped/face".into(),
             Self::Quadruped => "/rig/quadruped".into(),
             Self::Arachnid => "/rig/arachnid".into(),
             Self::Avian => "/rig/avian".into(),
@@ -68,6 +70,7 @@ impl RigClass {
             Self::BipedCore => "biped_core".into(),
             Self::BipedAnatomy => "biped_anatomy".into(),
             Self::BipedAux => "biped_aux".into(),
+            Self::BipedFace => "biped_face".into(),
             Self::Quadruped => "quadruped".into(),
             Self::Arachnid => "arachnid".into(),
             Self::Avian => "avian".into(),
@@ -75,8 +78,8 @@ impl RigClass {
         }
     }
 
-    /// Parses either a label (`"biped_anatomy"`, `"quadruped"`, `"custom:dragon"`)
-    /// or an OSC namespace (`"/rig/biped/anatomy"`, `"/rig/quadruped"`).
+    /// Parses either a label (`"biped_anatomy"`, `"biped_face"`, `"quadruped"`, `"custom:dragon"`)
+    /// or an OSC namespace (`"/rig/biped/anatomy"`, `"/rig/biped/face"`, `"/rig/quadruped"`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         let t = s.trim().to_ascii_lowercase();
@@ -84,6 +87,7 @@ impl RigClass {
             "biped_core" | "bipedcore" | "/rig/biped/core" => Some(Self::BipedCore),
             "biped_anatomy" | "bipedanatomy" | "/rig/biped/anatomy" => Some(Self::BipedAnatomy),
             "biped_aux" | "bipedaux" | "/rig/biped/aux" => Some(Self::BipedAux),
+            "biped_face" | "bipedface" | "/rig/biped/face" => Some(Self::BipedFace),
             "quadruped" | "/rig/quadruped" => Some(Self::Quadruped),
             "arachnid" | "/rig/arachnid" => Some(Self::Arachnid),
             "avian" | "/rig/avian" => Some(Self::Avian),
@@ -134,16 +138,38 @@ fn slugify_segment(raw: &str) -> String {
     }
 }
 
+/// Classifies a facial muscle/expression bone into [`RigClass::BipedFace`]
+/// (`/rig/biped/face`) so facial channels never misroute into pelvic anatomy
+/// or body core buses.
+#[must_use]
+pub fn is_biped_face_bone(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n.contains("butt_cheek") || n.contains("glute") {
+        return false;
+    }
+    const FACE_TOKENS: &[&str] = &[
+        "brow", "frontalis", "corrugator", "eyelid", "blink", "oculi", "cheek",
+        "zygomatic", "nasolabial", "nostril", "lip", "mouth", "jaw", "chin",
+        "mentalis", "risorius", "buccinator", "tongue", "eye_", "eyeball",
+        "smile", "frown", "facs",
+    ];
+    FACE_TOKENS.iter().any(|tok| n.contains(tok))
+}
+
 /// Classifies an extra (non-core) humanoid bone into [`RigClass::BipedAnatomy`]
-/// versus [`RigClass::BipedAux`] so anatomical soft-tissue buses stay isolated
-/// from fingers, facial references, hair, and clothing accessories.
+/// versus [`RigClass::BipedAux`] / [`RigClass::BipedFace`] so anatomical
+/// soft-tissue buses stay strictly isolated from facial cheeks, fingers, hair,
+/// and clothing accessories.
 #[must_use]
 pub fn is_biped_anatomy_bone(name: &str) -> bool {
+    if is_biped_face_bone(name) {
+        return false;
+    }
     let n = name.to_ascii_lowercase();
     const ANATOMY_TOKENS: &[&str] = &[
         "vulva", "labia", "clit", "vagina", "anus", "rectum", "pelvic", "perine",
         "penis", "shaft", "glans", "testis", "testicle", "scrot", "dick", "cock",
-        "breast", "boob", "nipple", "areola", "glute", "butt", "cheek", "pubic",
+        "breast", "boob", "nipple", "areola", "glute", "butt", "butt_cheek", "pubic",
         "pectoral", "groin", "jiggle", "ball_", "balls",
     ];
     ANATOMY_TOKENS.iter().any(|tok| n.contains(tok))

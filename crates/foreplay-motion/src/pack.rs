@@ -49,6 +49,8 @@ pub const SECTION_AUX: u8 = 2;
 pub const SECTION_UNIVERSAL: u8 = 3;
 /// `FPACK02` section tag for an isolated multi-bus `FPINST02` (multiple allowed).
 pub const SECTION_BUS: u8 = 4;
+/// `FPACK02` section tag for an isolated facial-muscle `FPFACE01` (`/rig/biped/face`).
+pub const SECTION_FACE: u8 = 5;
 
 /// Hard bound on JSON metadata header size (4 MiB).
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
@@ -615,7 +617,10 @@ impl InstinctPack {
         self.buses.iter().find(|b| {
             !matches!(
                 b.rig_class(),
-                RigClass::BipedCore | RigClass::BipedAnatomy | RigClass::BipedAux
+                RigClass::BipedCore
+                    | RigClass::BipedAnatomy
+                    | RigClass::BipedAux
+                    | RigClass::BipedFace
             )
         })
     }
