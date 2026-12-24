@@ -27,6 +27,15 @@
 //!   [`ProceduralPelvicSurfaceProvider`] anchored strictly to
 //!   [`PelvicAnchorFrame`] and modulated by [`PelvicTissueDrive`] and optional
 //!   `/rig/biped/anatomy` bus predictions (not used by default).
+//! * [`subd`] — Pure-Rust Catmull-Clark [`ControlCage`] subdivision,
+//!   [`RegionWeights`], and Wavefront `.obj` import/export.
+//! * [`cage_provider`] — Opt-in [`SubdCageSurfaceProvider`] deforming a
+//!   sculpted control cage from parameters, physiology, and optional
+//!   `/rig/biped/anatomy` bus predictions prior to subdivision.
+//! * [`skin_frame`] — Reusable sacrum-isolated Horn quaternion `SO(3)`
+//!   [`PelvicSkinBinder`] eliminating cross-bone seam jumps.
+//! * [`qa`] — Automated 3D topology, anti-fin/anti-cliff, self-intersection,
+//!   and 6-angle clay-render QA suite.
 //! * [`adapters`] — Pure-math adapters converting [`PelvicTissueDrive`] into
 //!   `foreplay-skin` shader deltas and `foreplay-people::Jiggle` /
 //!   `genny-tissue::GennyCharacter` mechanical multipliers.
@@ -36,8 +45,12 @@
 pub mod adapters;
 pub mod anchors;
 pub mod bus;
+pub mod cage_provider;
 pub mod physiology;
 pub mod procedural;
+pub mod qa;
+pub mod skin_frame;
+pub mod subd;
 pub mod surface;
 
 #[cfg(feature = "people")]
@@ -53,6 +66,7 @@ pub use anchors::{
 pub use bus::{
     ANATOMY_BUS_NAMESPACE, AnatomyBusPrediction, PelvicAnatomyBusConsumer, check_anatomy_bus,
 };
+pub use cage_provider::SubdCageSurfaceProvider;
 pub use foreplay_physiology::plugin::{
     OrganCoupling, PelvicTissueDrive, PhysiologySnapshot, RegionalPlugin,
 };
@@ -62,6 +76,12 @@ pub use physiology::{
 pub use procedural::{
     PROCEDURAL_GRID_NX, PROCEDURAL_GRID_NY, ProceduralPelvicSurfaceProvider,
 };
+pub use qa::{
+    GeometryQaReport, MultiAngleQaReport, QaThresholds, QaVerdict, RenderedView, ViewQaMetrics,
+    evaluate_full_qa, evaluate_geometry_qa, render_multi_angle_qa,
+};
+pub use skin_frame::{PelvicSkinBinder, horn_so3_cloud, horn_so3_from_cov, horn_so3_ring};
+pub use subd::{CageParseError, ControlCage, RegionWeights, SubdividedMesh};
 pub use surface::{
     EmptySurfaceProvider, PelvicParameters, PelvicSurfaceMetadata, PelvicSurfaceOutput,
     PelvicSurfaceProvider,

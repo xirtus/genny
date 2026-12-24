@@ -21,5 +21,8 @@ default = ["skin", "people"]
 skin = ["foreplay-physiology/skin", "dep:foreplay-skin"]
 people = ["foreplay-physiology/people", "dep:foreplay-people"]
 
+[dev-dependencies]
+image = { workspace = true }
+
 [lints]
 workspace = true
