@@ -2,8 +2,8 @@
 
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, GennyV5Basis, MotionKind, PelvicAnatomyParams,
-    pose_for_motion,
+    Archetype, BaseCage, BuildOptions, GennyV5Basis, MatsynthSkinSpec, MatsynthSkinTextures,
+    MotionKind, PelvicAnatomyParams, SkinChartRegion, SkinSwatch, pose_for_motion,
 };
 
 #[test]
@@ -237,5 +237,95 @@ fn both_male_archetypes_extrude_shaft_and_scrotum_and_respect_anatomy_params() {
         sf_crotch / sf_h > 0.49,
         "expected SlimAthleticFemale crotch height > 0.49*h, got {:.4} ({sf_crotch:.4}/{sf_h:.4})",
         sf_crotch / sf_h
+    );
+}
+
+#[test]
+fn uvs_region_masks_obj_export_and_matsynth_textures_are_valid() {
+    use std::collections::HashSet;
+
+    let cage = BaseCage::builtin();
+    let basis = GennyV5Basis::builtin();
+    let drive = PelvicTissueDrive::default();
+    let opts = BuildOptions::default();
+
+    for arch in Archetype::ALL {
+        let g = basis.build_archetype(&cage, arch, true, &drive, &opts);
+        assert_eq!(g.uvs.len(), g.positions.len());
+        assert_eq!(g.rest_positions.len(), g.positions.len());
+        assert_eq!(g.skin_masks.len(), g.positions.len());
+        assert!(
+            g.uvs
+                .iter()
+                .all(|uv| uv[0].is_finite() && uv[1].is_finite() && (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1])),
+            "{arch:?} has invalid UVs"
+        );
+        let living: HashSet<_> = g.living_skin_regions().into_iter().collect();
+        assert!(
+            living.len() >= 12,
+            "{arch:?} expected broad 17-region foreplay-skin coverage, got {}",
+            living.len()
+        );
+        let charts: HashSet<_> = g.skin_masks.iter().map(|m| m.chart).collect();
+        assert!(charts.contains(&SkinChartRegion::Face));
+        assert!(charts.contains(&SkinChartRegion::Body));
+        assert!(charts.contains(&SkinChartRegion::PelvicMucosa));
+    }
+
+    let g0 = basis.build_archetype(&cage, Archetype::MuscularMale, true, &drive, &BuildOptions {
+        subd_levels: 0,
+        pelvis_refine_levels: 0,
+        ..BuildOptions::default()
+    });
+    let obj = g0.to_obj_with_uv(None);
+    assert!(obj.contains("\nv "));
+    assert!(obj.contains("\nvt "));
+    assert!(obj.contains("\nvn "));
+    assert!(obj.contains("\nf 1/1/1 ") || obj.lines().any(|l| l.starts_with("f ") && l.contains('/')));
+
+    // Verify MatSynth PBR tile synthesis across Body, Face, and PelvicMucosa.
+    let swatch = SkinSwatch::from_linear_rgb([0.64, 0.45, 0.35]);
+    let body = MatsynthSkinTextures::synthesize(MatsynthSkinSpec {
+        size: 64,
+        physical_size_m: 0.08,
+        region: SkinChartRegion::Body,
+        seed: 1,
+        swatch,
+    });
+    let face = MatsynthSkinTextures::synthesize(MatsynthSkinSpec {
+        size: 64,
+        physical_size_m: 0.055,
+        region: SkinChartRegion::Face,
+        seed: 2,
+        swatch,
+    });
+    let mucosa = MatsynthSkinTextures::synthesize(MatsynthSkinSpec {
+        size: 64,
+        physical_size_m: 0.045,
+        region: SkinChartRegion::PelvicMucosa,
+        seed: 3,
+        swatch,
+    });
+    for t in [&body, &face, &mucosa] {
+        assert_eq!(t.albedo_rgb.len(), 64 * 64);
+        assert!(t.normal_xyz.iter().all(|n| {
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            l.is_finite() && (l - 1.0).abs() < 1e-3
+        }));
+        assert!(t.roughness.iter().all(|&r| r.is_finite() && (0.0..=1.0).contains(&r)));
+        let (lo, hi) = t
+            .height_m
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &h| (a.min(h), b.max(h)));
+        assert!(hi - lo > 1e-5, "expected non-flat pore micro-relief for {:?}", t.region);
+        assert!(t.manifest_json().contains("opengl_plus_y_up"));
+    }
+    let mean_r = |t: &MatsynthSkinTextures| t.roughness.iter().sum::<f32>() / t.roughness.len() as f32;
+    assert!(
+        mean_r(&mucosa) < mean_r(&face) && mean_r(&face) < mean_r(&body),
+        "expected mucosa ({:.3}) < face ({:.3}) < body ({:.3}) roughness",
+        mean_r(&mucosa),
+        mean_r(&face),
+        mean_r(&body)
     );
 }

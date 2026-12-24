@@ -14,11 +14,13 @@
 pub mod cage;
 pub mod fitter;
 pub mod presets;
+pub mod skin_synth;
 
 pub use cage::{
     BONE_COUNT, BaseCage, BoneDef, BuildOptions, GrownHuman, HumanBone, HumanPose, HumanSkeleton,
-    MeshTopologyStats, MotionKind, PelvicAnatomyKind, PelvicAnatomyParams, compute_smooth_normals,
-    pose_for_motion,
+    MeshTopologyStats, MotionKind, PelvicAnatomyKind, PelvicAnatomyParams, SkinChartRegion,
+    SkinSurfaceMask, compute_smooth_normals, pose_for_motion,
 };
 pub use fitter::{BenchmarkMetrics, CageFitResult, FpmMesh, evaluate_benchmark, fit_cage_to_mesh};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
+pub use skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};

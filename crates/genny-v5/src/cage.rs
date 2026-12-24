@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use bevy_math::{Mat3, Quat, Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
+use foreplay_skin::SkinRegion;
 
 pub const BONE_COUNT: usize = 21;
 pub static BASE_FPV5: &[u8] = include_bytes!("../data/genny_v5_base.fpv5");
@@ -170,12 +171,71 @@ impl MeshTopologyStats {
     }
 }
 
+/// Anatomical skin material chart class for MatSynth texture routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SkinChartRegion {
+    #[default]
+    Body,
+    Face,
+    Lips,
+    Areola,
+    PelvicMucosa,
+    Nails,
+}
+
+impl SkinChartRegion {
+    /// Stable lower-snake label used in MatSynth manifests and file names.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Body => "body",
+            Self::Face => "face",
+            Self::Lips => "lips",
+            Self::Areola => "areola",
+            Self::PelvicMucosa => "pelvic_mucosa",
+            Self::Nails => "nails",
+        }
+    }
+}
+
+/// Per-vertex skin material routing and physiological surface weights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinSurfaceMask {
+    pub chart: SkinChartRegion,
+    pub living_region: SkinRegion,
+    pub melanin: f32,
+    pub flush: f32,
+    pub roughness: f32,
+    pub moisture: f32,
+    pub microcavity: f32,
+}
+
+impl Default for SkinSurfaceMask {
+    fn default() -> Self {
+        Self {
+            chart: SkinChartRegion::Body,
+            living_region: SkinRegion::Chest,
+            melanin: 0.14,
+            flush: 0.08,
+            roughness: 0.54,
+            moisture: 0.05,
+            microcavity: 0.0,
+        }
+    }
+}
+
 /// Complete, unified, watertight all-quad-derived grown human mesh.
 #[derive(Clone, Debug, Default)]
 pub struct GrownHuman {
     pub positions: Vec<Vec3>,
+    /// Un-posed rest positions (post-subdivision) for `foreplay-skin` and triplanar PBR.
+    pub rest_positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
+    /// Deterministic anatomical chart UVs strictly inside `[0.0, 1.0]^2`.
+    pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 3]>,
+    /// Per-vertex MatSynth chart routing + 17-region `foreplay-skin` mapping.
+    pub skin_masks: Vec<SkinSurfaceMask>,
     pub bones: Vec<[u8; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
@@ -560,6 +620,7 @@ impl BaseCage {
             .filter(|p| p.x.abs() < 0.008 && p.y > 0.35 * h_base && p.y < 0.56 * h_base)
             .map(|p| p.y)
             .fold(self.crotch_y * scale, f32::min);
+        let mut base_uvs = compute_base_uvs(&base_pos, h_base, crotch_base, sc_base);
         let pel_z_base = {
             let mut zmin = f32::MAX;
             let mut zmax = f32::MIN;
@@ -580,6 +641,7 @@ impl BaseCage {
                 &mut base_polys,
                 &mut base_bones,
                 &mut base_weights,
+                &mut base_uvs,
                 crotch_base,
                 pel_z_base,
                 sc_base,
@@ -590,11 +652,12 @@ impl BaseCage {
             None
         };
 
-        let (mut pos, polys, mut bones, mut weights) = subdivide_catmull_clark(
+        let (mut pos, polys, mut bones, mut weights, mut uvs) = subdivide_catmull_clark(
             &base_pos,
             &base_polys,
             &base_bones,
             &base_weights,
+            &base_uvs,
             opts.subd_levels,
         );
         let mut indices = triangulate_polys(&polys);
@@ -612,11 +675,33 @@ impl BaseCage {
         if pelvic_kind == PelvicAnatomyKind::Female {
             let passes = opts.pelvis_refine_levels.max(2).min(2);
             for _ in 0..passes {
-                refine_red_green_skinned(&mut pos, &mut indices, &mut bones, &mut weights, pel_lo, pel_hi);
+                refine_red_green_skinned(
+                    &mut pos,
+                    &mut indices,
+                    &mut bones,
+                    &mut weights,
+                    &mut uvs,
+                    pel_lo,
+                    pel_hi,
+                );
             }
         } else if pelvic_kind == PelvicAnatomyKind::Male && opts.pelvis_refine_levels > 0 {
             // 1 gentle local pass around the perineum/anus while Catmull-Clark already smoothed shaft/scrotum.
-            refine_red_green_skinned(&mut pos, &mut indices, &mut bones, &mut weights, pel_lo, pel_hi);
+            refine_red_green_skinned(
+                &mut pos,
+                &mut indices,
+                &mut bones,
+                &mut weights,
+                &mut uvs,
+                pel_lo,
+                pel_hi,
+            );
+        }
+
+        // Clamp UVs strictly into `[0.0, 1.0]^2` after interpolation.
+        for uv in &mut uvs {
+            uv[0] = if uv[0].is_finite() { uv[0].clamp(0.0, 1.0) } else { 0.5 };
+            uv[1] = if uv[1].is_finite() { uv[1].clamp(0.0, 1.0) } else { 0.5 };
         }
 
         // Pre-sculpt smooth normals so native anatomy displaces cleanly outward.
@@ -624,7 +709,7 @@ impl BaseCage {
         let mut colors = vec![skin_rgb; pos.len()];
 
         // Sculpt high-detail female layers OR subtle male glans/anus shading DIRECTLY on the body mesh!
-        sculpt_native_pelvis(
+        let mucosa_weights = sculpt_native_pelvis(
             &mut pos,
             &base_normals,
             &mut colors,
@@ -637,6 +722,17 @@ impl BaseCage {
         );
 
         let normals = compute_smooth_normals(&pos, &indices);
+        let skin_masks = classify_skin_masks(
+            &pos,
+            &normals,
+            &mucosa_weights,
+            h,
+            crotch_y,
+            sc,
+            pelvic_kind,
+            drive,
+        );
+        let rest_positions_out = pos.clone();
         let rest_heads = self.warped_heads(scale, crotch_base, h);
         let mut parents = [None; BONE_COUNT];
         for i in 0..BONE_COUNT {
@@ -645,8 +741,11 @@ impl BaseCage {
 
         GrownHuman {
             positions: pos,
+            rest_positions: rest_positions_out,
             normals,
+            uvs,
             colors,
+            skin_masks,
             bones,
             weights,
             indices,
@@ -827,47 +926,97 @@ fn avg_skin(list: &[([u8; 4], [f32; 4])]) -> ([u8; 4], [f32; 4]) {
     (ids, ws)
 }
 
-/// Pure-Rust Catmull-Clark subdivision preserving watertightness and skinning weights.
+/// Generates deterministic anatomical chart UVs strictly inside `[0.0, 1.0]^2`
+/// (Head/Face upper-left, Torso/Pelvis upper-right, Arms lower-left, Legs lower-right).
+fn compute_base_uvs(pts: &[Vec3], h: f32, crotch_y: f32, sc: f32) -> Vec<[f32; 2]> {
+    let tau = core::f32::consts::TAU;
+    let head_center = vec3(0.0, 0.92 * h, 0.02 * sc);
+    let mut uvs = Vec::with_capacity(pts.len());
+    for &p in pts {
+        let (u, v) = if p.y > 0.855 * h {
+            // Head & Face: upper-left quadrant [0.02..0.48] x [0.54..0.98] (high texel density).
+            let d = p - head_center;
+            let ang = d.x.atan2(-d.z) / tau + 0.5;
+            let y_n = ((p.y - 0.855 * h) / (0.145 * h)).clamp(0.0, 1.0);
+            (0.02 + 0.46 * ang, 0.54 + 0.44 * y_n)
+        } else if p.x.abs() >= 0.21 * sc && p.y > 0.42 * h {
+            // Arms: lower-left quadrant [0.02..0.48] x [0.02..0.48], left/right side-by-side.
+            let side_u = if p.x >= 0.0 { 0.02 } else { 0.26 };
+            let ang = (p.y - 0.72 * h).atan2(p.z) / tau + 0.5;
+            let t = ((p.x.abs() - 0.21 * sc) / (0.48 * sc)).clamp(0.0, 1.0);
+            (side_u + 0.22 * ang, 0.02 + 0.46 * t)
+        } else if p.y <= crotch_y - 0.03 * sc {
+            // Legs & Feet: lower-right quadrant [0.52..0.98] x [0.02..0.48], left/right side-by-side.
+            let side_u = if p.x >= 0.0 { 0.52 } else { 0.76 };
+            let lx = p.x - if p.x >= 0.0 { 0.095 * sc } else { -0.095 * sc };
+            let ang = lx.atan2(-p.z) / tau + 0.5;
+            let y_n = (p.y / (crotch_y - 0.03 * sc).max(0.2)).clamp(0.0, 1.0);
+            (side_u + 0.22 * ang, 0.02 + 0.46 * y_n)
+        } else {
+            // Torso & Pelvis: upper-right quadrant [0.52..0.98] x [0.52..0.98].
+            let ang = p.x.atan2(-p.z) / tau + 0.5;
+            let y_n = ((p.y - (crotch_y - 0.03 * sc))
+                / (0.855 * h - (crotch_y - 0.03 * sc)).max(0.2))
+            .clamp(0.0, 1.0);
+            (0.52 + 0.46 * ang, 0.52 + 0.46 * y_n)
+        };
+        uvs.push([u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]);
+    }
+    uvs
+}
+
+/// Pure-Rust Catmull-Clark subdivision preserving watertightness, skinning weights, and UVs.
 fn subdivide_catmull_clark(
     verts_in: &[Vec3],
     polys_in: &[Vec<u32>],
     bones_in: &[[u8; 4]],
     weights_in: &[[f32; 4]],
+    uvs_in: &[[f32; 2]],
     levels: u8,
-) -> (Vec<Vec3>, Vec<Vec<u32>>, Vec<[u8; 4]>, Vec<[f32; 4]>) {
+) -> (Vec<Vec3>, Vec<Vec<u32>>, Vec<[u8; 4]>, Vec<[f32; 4]>, Vec<[f32; 2]>) {
     let mut verts = verts_in.to_vec();
     let mut polys = polys_in.to_vec();
     let mut bones = bones_in.to_vec();
     let mut weights = weights_in.to_vec();
+    let mut uvs = uvs_in.to_vec();
 
     for _ in 0..levels.min(2) {
         let nv = verts.len();
         let nf = polys.len();
         let mut face_pts = Vec::with_capacity(nf);
         let mut face_skin = Vec::with_capacity(nf);
+        let mut face_uvs = Vec::with_capacity(nf);
         let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nf * 2);
         let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); nv];
 
         for (fi, f) in polys.iter().enumerate() {
             let m = f.len();
             let mut sp = Vec3::ZERO;
+            let mut su = 0.0f32;
+            let mut sv = 0.0f32;
             let mut sk = Vec::with_capacity(m);
             for i in 0..m {
                 let v = f[i];
                 sp += verts[v as usize];
+                su += uvs[v as usize][0];
+                sv += uvs[v as usize][1];
                 sk.push((bones[v as usize], weights[v as usize]));
                 vert_faces[v as usize].push(fi);
                 edge_faces.entry(edge_key(v, f[(i + 1) % m])).or_default().push(fi);
             }
-            face_pts.push(sp / m as f32);
+            let inv_m = 1.0 / m as f32;
+            face_pts.push(sp * inv_m);
+            face_uvs.push([su * inv_m, sv * inv_m]);
             face_skin.push(avg_skin(&sk));
         }
 
         let mut next_v = vec![Vec3::ZERO; nv];
         let mut next_b = bones.clone();
         let mut next_w = weights.clone();
+        let mut next_uv = uvs.clone();
         let fp_base = nv as u32;
         next_v.extend_from_slice(&face_pts);
+        next_uv.extend_from_slice(&face_uvs);
         for &(b, w) in &face_skin {
             next_b.push(b);
             next_w.push(w);
@@ -887,12 +1036,17 @@ fn subdivide_catmull_clark(
             } else {
                 0.5 * (verts[a as usize] + verts[b as usize])
             };
+            let euv = [
+                0.5 * (uvs[a as usize][0] + uvs[b as usize][0]),
+                0.5 * (uvs[a as usize][1] + uvs[b as usize][1]),
+            ];
             let (eb, ew) = avg_skin(&[
                 (bones[a as usize], weights[a as usize]),
                 (bones[b as usize], weights[b as usize]),
             ]);
             let id = next_v.len() as u32;
             next_v.push(ep);
+            next_uv.push(euv);
             next_b.push(eb);
             next_w.push(ew);
             edge_idx.insert(e, id);
@@ -943,16 +1097,18 @@ fn subdivide_catmull_clark(
         polys = next_polys;
         bones = next_b;
         weights = next_w;
+        uvs = next_uv;
     }
-    (verts, polys, bones, weights)
+    (verts, polys, bones, weights, uvs)
 }
 
-/// Watertight Red-Green local subdivision inside `(lo, hi)` keeping skinning weights intact.
+/// Watertight Red-Green local subdivision inside `(lo, hi)` keeping skinning weights and UVs intact.
 fn refine_red_green_skinned(
     positions: &mut Vec<Vec3>,
     indices: &mut Vec<u32>,
     bones: &mut Vec<[u8; 4]>,
     weights: &mut Vec<[f32; 4]>,
+    uvs: &mut Vec<[f32; 2]>,
     lo: Vec3,
     hi: Vec3,
 ) {
@@ -1001,6 +1157,10 @@ fn refine_red_green_skinned(
     for &ek in &marked {
         let vid = positions.len() as u32;
         positions.push(0.5 * (positions[ek.0 as usize] + positions[ek.1 as usize]));
+        uvs.push([
+            0.5 * (uvs[ek.0 as usize][0] + uvs[ek.1 as usize][0]),
+            0.5 * (uvs[ek.0 as usize][1] + uvs[ek.1 as usize][1]),
+        ]);
         let (eb, ew) = avg_skin(&[
             (bones[ek.0 as usize], weights[ek.0 as usize]),
             (bones[ek.1 as usize], weights[ek.1 as usize]),
@@ -1038,11 +1198,13 @@ fn refine_red_green_skinned(
 /// Preserves exact outward winding and `wt = (0, 0)` across all rings so
 /// subsequent Catmull-Clark subdivision smooths the body-to-anatomy transition
 /// seamlessly with zero patching.
+#[allow(clippy::too_many_arguments)]
 fn extrude_quad_island(
     verts: &mut Vec<Vec3>,
     polys: &mut Vec<Vec<u32>>,
     bones: &mut Vec<[u8; 4]>,
     weights: &mut Vec<[f32; 4]>,
+    uvs: &mut Vec<[f32; 2]>,
     island_faces: &HashSet<usize>,
     rings: &[(Vec3, Vec3, Vec3, f32, f32, f32)],
     cap_center: Vec3,
@@ -1112,9 +1274,12 @@ fn extrude_quad_island(
     }
     *polys = kept;
 
-    // Emit smooth anatomical rings and stitch outward-oriented quads.
+    // Emit smooth anatomical rings with clean cylindrical strip UVs inside `[0.52..0.98] x [0.46..0.52]`.
+    let tau = core::f32::consts::TAU;
+    let n_rings = rings.len().max(1) as f32;
     let mut prev_ring = loop_v;
-    for &(c, u, v, rx, ry, raphe) in rings {
+    for (ri, &(c, u, v, rx, ry, raphe)) in rings.iter().enumerate() {
+        let vt = 0.46 + 0.055 * ((ri as f32 + 1.0) / (n_rings + 1.0));
         let mut cur_ring = Vec::with_capacity(k);
         for &phi in &phis {
             let (sp, cp) = phi.sin_cos();
@@ -1122,6 +1287,7 @@ fn extrude_quad_island(
             let p = c + u * (rx * cp) + v * (ry * sp - raphe * sp * sp2);
             let id = verts.len() as u32;
             verts.push(p);
+            uvs.push([0.52 + 0.46 * (phi / tau + 0.5).clamp(0.0, 1.0), vt]);
             bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
             weights.push([1.0, 0.0, 0.0, 0.0]);
             cur_ring.push(id);
@@ -1137,6 +1303,7 @@ fn extrude_quad_island(
     // Cap the tip cleanly with a single center vertex (Catmull-Clark smooths it seamlessly).
     let cap_id = verts.len() as u32;
     verts.push(cap_center);
+    uvs.push([0.75, 0.518]);
     bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
     weights.push([1.0, 0.0, 0.0, 0.0]);
     for i in 0..k {
@@ -1157,6 +1324,7 @@ fn extrude_male_genitalia(
     polys: &mut Vec<Vec<u32>>,
     bones: &mut Vec<[u8; 4]>,
     weights: &mut Vec<[f32; 4]>,
+    uvs: &mut Vec<[f32; 2]>,
     crotch_y: f32,
     pelvis_z: f32,
     sc: f32,
@@ -1271,7 +1439,7 @@ fn extrude_male_genitalia(
         let cap_center = tip_p + tip_t * ((0.004 + 0.006 * fs) * sc);
         glans_info = Some((bezier(0.88).0, r_base * 1.45, 1.0 - 0.88 * fs));
 
-        extrude_quad_island(verts, polys, bones, weights, &shaft_faces, &rings, cap_center);
+        extrude_quad_island(verts, polys, bones, weights, uvs, &shaft_faces, &rings, cap_center);
     }
 
     // 2. Locate the 2 symmetric inferior scrotal quads deterministically by saved canonical signature.
@@ -1322,7 +1490,7 @@ fn extrude_male_genitalia(
             (scro_c + vec3(0.0, -0.95 * drop, 0.80 * z_fwd), u_ax, v_ax, 0.024 * ss * sc, 0.019 * ss * sc, 0.003 * ss * sc),
         ];
         let cap_center = scro_c + vec3(0.0, -1.03 * drop, 0.72 * z_fwd);
-        extrude_quad_island(verts, polys, bones, weights, &scro_faces, &rings, cap_center);
+        extrude_quad_island(verts, polys, bones, weights, uvs, &scro_faces, &rings, cap_center);
     }
 
     glans_info
@@ -1342,9 +1510,10 @@ fn sculpt_native_pelvis(
     drive: &PelvicTissueDrive,
     base_col: [f32; 3],
     glans_info: Option<(Vec3, f32, f32)>,
-) {
+) -> Vec<f32> {
+    let mut mucosa_weights = vec![0.0f32; pos.len()];
     if kind == PelvicAnatomyKind::Neutral {
-        return;
+        return mucosa_weights;
     }
     let d = drive.sanitized();
     let eng = d.engorgement;
@@ -1417,6 +1586,7 @@ fn sculpt_native_pelvis(
         }
         if mucosa > 0.01 {
             let s = mucosa.clamp(0.0, 0.88);
+            mucosa_weights[i] = s;
             colors[i] = [
                 (base_col[0] * (1.0 - 0.05 * s) + 0.09 * s).clamp(0.0, 1.0),
                 (base_col[1] * (1.0 - 0.34 * s)).clamp(0.0, 1.0),
@@ -1424,6 +1594,189 @@ fn sculpt_native_pelvis(
             ];
         }
     }
+    mucosa_weights
+}
+
+/// Classifies every vertex into a 17-region `foreplay-skin` zone plus a
+/// MatSynth [`SkinChartRegion`] and continuous physiological weights (lips,
+/// auto-located bilateral chest-apex areolae, nails, pelvic mucosa, body).
+#[allow(clippy::too_many_arguments)]
+fn classify_skin_masks(
+    pos: &[Vec3],
+    normals: &[Vec3],
+    mucosa_weights: &[f32],
+    h: f32,
+    crotch_y: f32,
+    sc: f32,
+    pelvic_kind: PelvicAnatomyKind,
+    drive: &PelvicTissueDrive,
+) -> Vec<SkinSurfaceMask> {
+    let d = drive.sanitized();
+    let g2 = |u: f32, s: f32| (-(u * u) / (2.0 * s * s).max(1e-6)).exp();
+
+    // Auto-detect nose tip, chin, and bilateral breast/pec apices directly from mesh geometry.
+    let nose = pos
+        .iter()
+        .copied()
+        .filter(|p| p.x.abs() < 0.015 * sc && p.y > 0.88 * h && p.y < 0.96 * h)
+        .max_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap_or(vec3(0.0, 0.915 * h, 0.11 * sc));
+    let chin_y = pos
+        .iter()
+        .filter(|p| {
+            p.x.abs() < 0.018 * sc
+                && p.z > nose.z - 0.045 * sc
+                && p.y > 0.84 * h
+                && p.y < nose.y - 0.025 * sc
+        })
+        .map(|p| p.y)
+        .fold(nose.y - 0.072 * sc, f32::min);
+    let mouth_y = chin_y + 0.44 * (nose.y - chin_y);
+
+    let find_apex = |sign: f32| -> Option<Vec3> {
+        let lo_y = 0.68 * h;
+        let hi_y = 0.78 * h;
+        pos.iter()
+            .copied()
+            .filter(|p| {
+                p.y > lo_y
+                    && p.y < hi_y
+                    && p.x * sign > 0.045 * sc
+                    && p.x * sign < 0.165 * sc
+                    && p.z > 0.02 * sc
+            })
+            .max_by(|a, b| a.z.total_cmp(&b.z))
+    };
+    let apex_l = find_apex(1.0);
+    let apex_r = find_apex(-1.0);
+    let is_male = pelvic_kind == PelvicAnatomyKind::Male;
+    let areola_r = if is_male { 0.013 * sc } else { 0.019 * sc };
+
+    let mut out = Vec::with_capacity(pos.len());
+    for i in 0..pos.len() {
+        let p = pos[i];
+        let n = normals[i];
+        let ax = p.x.abs();
+
+        // 17-region `foreplay-skin` anatomical mapping.
+        let living_region = if p.y > 0.945 * h {
+            if p.z > nose.z - 0.07 * sc {
+                SkinRegion::Forehead
+            } else {
+                SkinRegion::Scalp
+            }
+        } else if p.y > 0.880 * h {
+            if p.z > nose.z - 0.095 * sc {
+                SkinRegion::Face
+            } else {
+                SkinRegion::Scalp
+            }
+        } else if p.y > 0.840 * h {
+            SkinRegion::Neck
+        } else if ax > 0.36 * sc && p.y > 0.68 * h {
+            SkinRegion::Hands
+        } else if ax > 0.27 * sc && p.y > 0.68 * h {
+            SkinRegion::Forearms
+        } else if ax > 0.19 * sc && p.y > 0.68 * h {
+            SkinRegion::UpperArms
+        } else if p.y > 0.785 * h {
+            SkinRegion::Shoulders
+        } else if p.y > 0.665 * h {
+            if p.z >= 0.0 {
+                SkinRegion::Chest
+            } else {
+                SkinRegion::UpperBack
+            }
+        } else if p.y > 0.560 * h {
+            if p.z >= 0.0 {
+                SkinRegion::Belly
+            } else {
+                SkinRegion::LowerBack
+            }
+        } else if p.y > crotch_y - 0.015 * sc {
+            SkinRegion::Hips
+        } else if p.y > 0.56 * crotch_y + 0.035 * sc {
+            SkinRegion::Thighs
+        } else if p.y > 0.56 * crotch_y - 0.045 * sc {
+            SkinRegion::Knees
+        } else if p.y > 0.068 * h {
+            SkinRegion::Calves
+        } else {
+            SkinRegion::Feet
+        };
+
+        let mut chart = SkinChartRegion::Body;
+        let mut melanin = 0.14f32;
+        let mut flush = 0.08f32;
+        let mut roughness = 0.54f32;
+        let mut moisture = 0.05f32;
+        let microcavity = (1.0 - n.y.abs() * 0.15).clamp(0.0, 0.35);
+
+        if living_region == SkinRegion::Face || living_region == SkinRegion::Forehead {
+            chart = SkinChartRegion::Face;
+            melanin = 0.10;
+            flush = 0.18 + 0.10 * g2(ax - 0.035 * sc, 0.024 * sc) * g2(p.y - nose.y, 0.028 * sc);
+            roughness = 0.44 - 0.06 * g2(ax, 0.018 * sc);
+            let lip_w = g2(ax, 0.019 * sc) * g2(p.y - mouth_y, 0.0085 * sc);
+            if lip_w > 0.45 && p.z > nose.z - 0.036 * sc && n.z > 0.25 {
+                chart = SkinChartRegion::Lips;
+                melanin = 0.04;
+                flush = 0.56;
+                roughness = 0.30;
+                moisture = 0.34;
+            }
+        }
+
+        // Bilateral chest/breast apex areola mask (forward-facing only).
+        if n.z > 0.45 && p.y > 0.67 * h && p.y < 0.79 * h {
+            let mut ar = 0.0f32;
+            if let Some(a) = apex_l {
+                let d_a = ((p.x - a.x).powi(2) + (p.y - a.y).powi(2)).sqrt();
+                ar = ar.max(1.0 - smoothstep(areola_r * 0.55, areola_r * 1.15, d_a));
+            }
+            if let Some(a) = apex_r {
+                let d_a = ((p.x - a.x).powi(2) + (p.y - a.y).powi(2)).sqrt();
+                ar = ar.max(1.0 - smoothstep(areola_r * 0.55, areola_r * 1.15, d_a));
+            }
+            if ar > 0.05 {
+                if ar > 0.35 {
+                    chart = SkinChartRegion::Areola;
+                }
+                melanin = melanin.max(0.14 + 0.34 * ar);
+                flush = flush.max(0.08 + 0.32 * ar);
+                roughness = roughness * (1.0 - ar) + 0.46 * ar;
+            }
+        }
+
+        // Distal finger/toe keratin nail sheen.
+        if (living_region == SkinRegion::Hands && ax > 0.41 * sc && n.y > 0.40)
+            || (living_region == SkinRegion::Feet && p.y < 0.024 * h && p.z > 0.14 * sc && n.y > 0.45)
+        {
+            chart = SkinChartRegion::Nails;
+            roughness = 0.24;
+            moisture = 0.10;
+        }
+
+        // Pelvic mucosa routing driven by `sculpt_native_pelvis` weights + live physiology drive.
+        let mw = mucosa_weights[i];
+        if mw > 0.12 {
+            chart = SkinChartRegion::PelvicMucosa;
+            flush = flush.max((0.45 + 0.35 * d.perfusion) * mw.min(1.0));
+            roughness = (roughness * (1.0 - mw) + (0.28 - 0.14 * d.moisture) * mw).clamp(0.12, 0.90);
+            moisture = moisture.max((0.25 + 0.70 * d.moisture) * mw.min(1.0));
+        }
+
+        out.push(SkinSurfaceMask {
+            chart,
+            living_region,
+            melanin: melanin.clamp(0.0, 1.0),
+            flush: flush.clamp(0.0, 1.0),
+            roughness: roughness.clamp(0.12, 0.95),
+            moisture: moisture.clamp(0.0, 1.0),
+            microcavity,
+        });
+    }
+    out
 }
 
 impl GrownHuman {
@@ -1508,5 +1861,33 @@ impl GrownHuman {
             s.push_str(&format!("f {} {} {}\n", tri[0] + 1, tri[1] + 1, tri[2] + 1));
         }
         s
+    }
+
+    /// Exports Wavefront OBJ including `v`, `vt`, `vn`, and `f v/vt/vn`.
+    #[must_use]
+    pub fn to_obj_with_uv(&self, posed_positions: Option<&[Vec3]>) -> String {
+        let pts = posed_positions.unwrap_or(&self.positions);
+        let mut s = String::with_capacity(pts.len() * 72 + self.indices.len() * 22);
+        s.push_str("# genny-v5 all-quad watertight grown human (with UVs and normals)\n");
+        for p in pts {
+            s.push_str(&format!("v {:.5} {:.5} {:.5}\n", p.x, p.y, p.z));
+        }
+        for uv in &self.uvs {
+            s.push_str(&format!("vt {:.5} {:.5}\n", uv[0], uv[1]));
+        }
+        for n in &self.normals {
+            s.push_str(&format!("vn {:.5} {:.5} {:.5}\n", n.x, n.y, n.z));
+        }
+        for tri in self.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] + 1, tri[1] + 1, tri[2] + 1);
+            s.push_str(&format!("f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n"));
+        }
+        s
+    }
+
+    /// Returns per-vertex 17-region `foreplay-skin` assignments for living-skin simulation.
+    #[must_use]
+    pub fn living_skin_regions(&self) -> Vec<SkinRegion> {
+        self.skin_masks.iter().map(|m| m.living_region).collect()
     }
 }
