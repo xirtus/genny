@@ -21,8 +21,8 @@ pub const SPECTRAL_WAVELENGTHS_NM: [f32; SPECTRAL_BANDS] = [
     430.0, 470.0, 510.0, 542.0, 555.0, 577.0, 620.0, 670.0,
 ];
 
-/// Refractive index of the human ocular cornea (Gullstrand model).
-pub const CORNEA_IOR: f32 = 1.336;
+/// Refractive index of the human ocular cornea (Gullstrand model), shared with [`crate::face_muscles`].
+pub use crate::face_muscles::{CORNEA_F0, CORNEA_IOR};
 
 /// Effective searchlight scaling factor converting true mean free path (`mfp_m`)
 /// into Burley's diffuse distance parameter `d = mfp / 3.5` (Christensen & Burley 2015).
@@ -402,11 +402,8 @@ impl BurleyDiffusionProfile {
 
 /// Normal-incidence Schlick base reflectance `F0` for the ocular cornea (`IOR = 1.336`).
 #[must_use]
-pub fn cornea_f0() -> f32 {
-    let num = CORNEA_IOR - 1.0;
-    let den = CORNEA_IOR + 1.0;
-    let r = num / den;
-    r * r
+pub const fn cornea_f0() -> f32 {
+    CORNEA_F0
 }
 
 /// Schlick Fresnel approximation for the ocular cornea (`IOR = 1.336`).

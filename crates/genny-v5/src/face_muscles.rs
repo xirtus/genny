@@ -22,11 +22,11 @@ pub const MUSCLE_COUNT: usize = 65;
 /// Default warm hazel-blue iris color (linear-friendly RGB in `0..=1`).
 pub const DEFAULT_IRIS_RGB: [f32; 3] = [0.24, 0.42, 0.56];
 
-/// Refractive index of the human cornea and aqueous humor.
+/// Refractive index of the human cornea and aqueous humor (single source of truth).
 pub const CORNEA_IOR: f32 = 1.336;
 
 /// Schlick Fresnel base reflectance at normal incidence for [`CORNEA_IOR`]:
-/// `((1.336 - 1.0) / (1.336 + 1.0))^2 ≈ 0.02067`.
+/// `((1.336 - 1.0) / (1.336 + 1.0))^2 ≈ 0.02069`.
 pub const CORNEA_F0: f32 = ((CORNEA_IOR - 1.0) / (CORNEA_IOR + 1.0))
     * ((CORNEA_IOR - 1.0) / (CORNEA_IOR + 1.0));
 

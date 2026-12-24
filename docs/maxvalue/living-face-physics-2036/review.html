@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Genny v5 — Wave 2 Living Face Physics (2036) Visual Review</title>
+<style>
+  :root {
+    --bg: #0c0e13;
+    --panel: #141821;
+    --panel-2: #1a202c;
+    --line: #283142;
+    --text: #e9eef7;
+    --muted: #9aa7bd;
+    --accent: #7cc4ff;
+    --ok: #5be0a0;
+    --gold: #f6c967;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px clamp(16px, 4vw, 48px) 64px;
+    background: radial-gradient(circle at top right, #182235 0%, var(--bg) 42%);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  header { max-width: 1320px; margin: 0 auto 28px; border-bottom: 1px solid var(--line); padding-bottom: 18px; }
+  h1 { margin: 0 0 6px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -0.02em; }
+  .sub { color: var(--muted); margin: 0; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--line); font-size: 12px; color: var(--muted);
+  }
+  .badge strong { color: var(--ok); }
+  main { max-width: 1320px; margin: 0 auto; display: grid; gap: 24px; }
+  section {
+    background: rgba(20, 24, 33, 0.92);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 20px 22px;
+  }
+  h2 { margin: 0 0 12px; font-size: 18px; color: var(--accent); letter-spacing: -0.01em; }
+  h3 { margin: 14px 0 6px; font-size: 14px; color: var(--gold); }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+  figure { margin: 0; background: #0a0c10; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  figure img { display: block; width: 100%; height: auto; }
+  figcaption { padding: 10px 12px; font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--line); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; }
+  .swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .swatch { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel-2); }
+  .swatch .chip { height: 54px; }
+  .swatch .meta { padding: 8px 10px; font-size: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #b9dcff; }
+  .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-top: 8px; }
+  .kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi .v { font-size: 22px; font-weight: 700; color: var(--text); }
+  .kpi .l { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
+  li strong { color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Genny v5 — Wave 2: Living Face Physics (2036)</h1>
+  <p class="sub">Zero-dep pure-Rust facial elasticity, Cauchy-Green micro-buckling, unobstructed watertight OralCavity, exact barycentric hair/brows/lashes, Beer-Lambert chromophores (Fitzpatrick I–VI), Burley SSS, cornea IOR 1.336, and Multiface/CASME harvester.</p>
+  <div class="badges">
+    <span class="badge">Branch <strong>antigravity/maxvalue-physics-face-w2</strong></span>
+    <span class="badge">Safety <strong>#![forbid(unsafe_code)]</strong></span>
+    <span class="badge">License <strong>GPL-3.0-only</strong></span>
+    <span class="badge">New External Crates <strong>0</strong></span>
+    <span class="badge">Proprietary Assets <strong>0</strong></span>
+    <span class="badge">Face Hair Intrusions <strong>0 / 8 combos</strong></span>
+  </div>
+  <div class="kpi-row">
+    <div class="kpi"><div class="v">0.152 ms</div><div class="l">Zero-alloc FacialMuscleRig p50 (-39% vs W1)</div></div>
+    <div class="kpi"><div class="v">+24.4 / +28.3 mm</div><div class="l">Upper incisor clearance (big_smile / surprised)</div></div>
+    <div class="kpi"><div class="v">0.000005 mm</div><div class="l">Max brow/lash/scalp root drift across expressions</div></div>
+    <div class="kpi"><div class="v">56.0 µs</div><div class="l">720-strand hair groom pose_into p50</div></div>
+    <div class="kpi"><div class="v">173.7 µs</div><div class="l">Cauchy-Green strain (4,102 anterior face tris)</div></div>
+    <div class="kpi"><div class="v">6.02 MB</div><div class="l">Validated v3 GLB (21j, 8 morphs, oral, tear, 720 hair)</div></div>
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>1. Visual Proof Sheets (`*_v3.png`)</h2>
+    <div class="grid-2">
+      <figure>
+        <img src="assets/expressions_female_v3.png" alt="Female 8-expression v3 proof sheet" />
+        <figcaption><strong>SlimAthleticFemale (Fitzpatrick II, LongWaves / Auburn):</strong> Unobstructed ivory teeth + dark crimson oral hood in <code>big_smile</code> and <code>surprised</code>, arched barycentric brows (+7.76 mm lift), lashes following blink/wink (-8.50 mm), cornea Fresnel IOR 1.336, and rose lip framing.</figcaption>
+      </figure>
+      <figure>
+        <img src="assets/expressions_male_v3.png" alt="Male 8-expression v3 proof sheet" />
+        <figcaption><strong>MuscularMale (Fitzpatrick III, ShortCrop / Chestnut):</strong> Visor-free Caesar-crop fringe via style-aware <code>face_top</code> keepout, crisp dental arches, angry brow furrow (-2.31 mm), and Cauchy-Green compression wrinkle AO.</figcaption>
+      </figure>
+    </div>
+    <div style="margin-top:16px; display:grid; gap:16px;">
+      <figure>
+        <img src="assets/all5_smiles_v3.png" alt="All 5 archetypes big_smile v3 proof sheet" />
+        <figcaption><strong>All 5 Archetypes (<code>big_smile</code>, Fitzpatrick I–V, all 4 scalp styles):</strong> <code>LongWaves/Auburn</code>, <code>BobWaves/Espresso</code>, <code>LongWaves/HoneyBlonde</code>, <code>ShortCrop/Chestnut</code>, <code>SlickBack/RavenBlack</code> — visible teeth, eyebrows, lashes, and Beer-Lambert spectral skin tones.</figcaption>
+      </figure>
+      <figure>
+        <img src="assets/speech_micro_timeline_v3.png" alt="Speech, blink, and LivingHuman flush timeline v3" />
+        <figcaption><strong>Speech + Micro-Life + LivingHuman Timeline (60 frames sampled):</strong> Co-articulated <code>SpeechVisemeDriver</code> opening over visible teeth/oral hood, involuntary lash-tracked blink (frame 4), and live autonomic run flush + sweat sheen via <code>modulate_from_living</code> (frame 5).</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Biophysical Beer-Lambert Skin Chromophores (Fitzpatrick I–VI)</h2>
+    <p class="sub" style="margin-bottom:12px;">Computed from 8-band visible spectrum (<code>430, 470, 510, 542, 555, 577, 620, 670 nm</code>) hitting exact <code>HbO2</code> twin Q-bands and deoxy-<code>Hb</code> peak, integrated via CIE 1931 2° × D65 → linear sRGB.</p>
+    <div class="swatches">
+      <div class="swatch"><div class="chip" style="background:#dccab9"></div><div class="meta"><strong>Type I</strong> · <code>#dccab9</code><br/>Y = 0.6094</div></div>
+      <div class="swatch"><div class="chip" style="background:#ccb295"></div><div class="meta"><strong>Type II</strong> · <code>#ccb295</code><br/>Y = 0.4688</div></div>
+      <div class="swatch"><div class="chip" style="background:#b7956f"></div><div class="meta"><strong>Type III</strong> · <code>#b7956f</code><br/>Y = 0.3278</div></div>
+      <div class="swatch"><div class="chip" style="background:#9e784f"></div><div class="meta"><strong>Type IV</strong> · <code>#9e784f</code><br/>Y = 0.2114</div></div>
+      <div class="swatch"><div class="chip" style="background:#815a36"></div><div class="meta"><strong>Type V</strong> · <code>#815a36</code><br/>Y = 0.1228</div></div>
+      <div class="swatch"><div class="chip" style="background:#644229"></div><div class="meta"><strong>Type VI</strong> · <code>#644229</code><br/>Y = 0.0679</div></div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div>
+      <h2>3. Oral Cavity Z-Clearance Proof (<code>W2-B</code>)</h2>
+      <table>
+        <thead><tr><th>Archetype / Pose</th><th class="num">Tooth Z</th><th class="num">Slit Mean Z</th><th class="num">Clearance</th></tr></thead>
+        <tbody>
+          <tr><td>Female · <code>rest</code> (closed)</td><td class="num">-4.43 mm</td><td class="num">0.00 mm (lip)</td><td class="num">4.43 mm behind</td></tr>
+          <tr><td>Female · <code>big_smile</code></td><td class="num">-4.43 mm</td><td class="num">-28.85 mm</td><td class="num"><strong>+24.43 mm</strong></td></tr>
+          <tr><td>Female · <code>surprised</code></td><td class="num">-4.43 mm</td><td class="num">-32.72 mm</td><td class="num"><strong>+28.29 mm</strong></td></tr>
+          <tr><td>Female · <code>jaw_open=1.0</code></td><td class="num">-4.43 mm</td><td class="num">-36.96 mm</td><td class="num"><strong>+32.54 mm</strong></td></tr>
+          <tr><td>Male · <code>rest</code> (closed)</td><td class="num">-4.66 mm</td><td class="num">0.00 mm (lip)</td><td class="num">4.66 mm behind</td></tr>
+          <tr><td>Male · <code>big_smile</code></td><td class="num">-4.66 mm</td><td class="num">-29.69 mm</td><td class="num"><strong>+25.04 mm</strong></td></tr>
+          <tr><td>Male · <code>surprised</code></td><td class="num">-4.66 mm</td><td class="num">-34.15 mm</td><td class="num"><strong>+29.49 mm</strong></td></tr>
+          <tr><td>Male · <code>jaw_open=1.0</code></td><td class="num">-4.66 mm</td><td class="num">-39.42 mm</td><td class="num"><strong>+34.76 mm</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div>
+      <h2>4. Wave 1 → Wave 2 Benchmarks (<code>--release</code>)</h2>
+      <table>
+        <thead><tr><th>Metric</th><th class="num">Wave 1</th><th class="num">Wave 2</th></tr></thead>
+        <tbody>
+          <tr><td><code>m2_fast_subd_p50_ms</code></td><td class="num">0.268 ms</td><td class="num"><strong>0.199 ms</strong></td></tr>
+          <tr><td><code>m3_facial_rig_zero_alloc_p50_ms</code></td><td class="num">0.250 ms</td><td class="num"><strong>0.152 ms</strong></td></tr>
+          <tr><td><code>oral_pose_us</code></td><td class="num">0.276 µs</td><td class="num">0.271 µs</td></tr>
+          <tr><td><code>strain_tensor_us</code> (19,465 tris)</td><td class="num">—</td><td class="num">871.434 µs</td></tr>
+          <tr><td><code>hair_pose_us</code> (720 strands)</td><td class="num">—</td><td class="num">111.086 µs</td></tr>
+          <tr><td><code>kelvinlet_us</code> (46,082 verts)</td><td class="num">—</td><td class="num">529.522 µs</td></tr>
+          <tr><td><code>export-glb</code> (hair=<code>long_waves</code>)</td><td class="num">5.21 MB (no hair)</td><td class="num"><strong>6.02 MB (262 ms)</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. Adversarial Gap Audit &amp; Next Wave (Wave 3) Horizon</h2>
+    <p class="sub" style="margin-bottom:8px;">Fresh zero-shared-history <code>GAP_AUDITOR</code>: <code>0 P0 | 3 P1 (3/3 CLOSED) | 8 P2 (4 closed, 4 parked)</code>. See <code>GAP_LEDGER.md</code> — closed <code>G1</code> (unchecked bench indexing), <code>G2</code> (single-source <code>CORNEA_IOR</code>/<code>CORNEA_F0</code>), <code>G3</code> (<code>*_r</code> monotonicity &amp; bool guard), <code>G4</code> (removed <code>unreachable!()</code>), <code>G9</code>, <code>G10</code>, and <code>G11</code>.</p>
+    <ul>
+      <li><strong>GPU WGSL Compute &amp; Marschner Hair Shading:</strong> Move <code>SurfaceStrainSolver</code>, Burley screen-space SSS, and dual-scattering hair into Foreplay's <code>wgpu</code> pipeline for 120 Hz hero playback.</li>
+      <li><strong>Multi-Identity Open Dataset Training:</strong> Run <code>harvest_face_mocap.py</code> across real public subsets of <code>Multiface</code>, <code>BEAT2</code>, <code>CASME-II/III</code>, and <code>MEAD</code> to train <code>FPFACE01 v3</code>.</li>
+      <li><strong>Hair Card Atlas &amp; Scalp Under-Cap:</strong> Alpha-dithered multi-fiber textures + dark scalp under-cap + XPBD shoulder/neck collision chains.</li>
+      <li><strong>Differentiable Actor-Fit Pipeline:</strong> Fit <code>BiophysicalChromophores</code>, <code>GennyV5Basis</code>, and <code>HairStylePreset</code> from 30 s phone video.</li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

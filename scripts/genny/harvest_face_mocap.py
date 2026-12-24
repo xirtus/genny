@@ -205,6 +205,8 @@ _AU_TOKEN_RE = re.compile(r"([LRlr]?)\s*(?:AU|au)?\s*0*([0-9]{1,2})[A-Ea-e]?")
 
 
 def clamp_unit(val: object) -> float:
+    if isinstance(val, bool):
+        return 0.0
     try:
         x = float(val)
     except (TypeError, ValueError):
@@ -358,7 +360,7 @@ def _apply_multiface_token(row: Dict[str, float], key: str, value: object) -> bo
             au_targets = FACS_AU_NUMBER_TO_ARKIT.get(au_num)
             if au_targets is not None:
                 raw_f = float(value) if _is_number(value) else 0.0
-                scale = 5.0 if snake_key.endswith("_r") and raw_f > 1.0 else 1.0
+                scale = 5.0 if snake_key.endswith("_r") else 1.0
                 w = clamp_unit(raw_f / scale)
                 for t in au_targets:
                     row[t] = max(row[t], w)
@@ -367,6 +369,8 @@ def _apply_multiface_token(row: Dict[str, float], key: str, value: object) -> bo
 
 
 def _is_number(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
     try:
         x = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -380,8 +384,12 @@ def _normalize_multiface_frame(frame: object, names: Optional[Sequence[str]]) ->
         for nested_key in ("blendshapes", "expressions", "weights", "expression"):
             nested = frame.get(nested_key)
             if isinstance(nested, (dict, list)):
-                return _normalize_multiface_frame(nested, names)
+                sub = _normalize_multiface_frame(nested, names)
+                for k, v in sub.items():
+                    out[k] = max(out[k], v)
         for k, v in frame.items():
+            if k in ("blendshapes", "expressions", "weights", "expression") and isinstance(v, (dict, list)):
+                continue
             _apply_multiface_token(out, str(k), v)
         return out
     if isinstance(frame, list):
@@ -455,11 +463,13 @@ def convert_multiface(in_path: Path, out_path: Path, fps_override: Optional[floa
         )
         if not files:
             raise ValueError(f"No .json or .csv Multiface files found in {in_path}")
+        fps_set = fps_override is not None
         for p in files:
             if p.suffix.lower() == ".json":
                 sub_rows, fps_found = _read_multiface_json(p)
-                if fps_override is None and fps_found is not None:
+                if not fps_set and fps_found is not None:
                     fps = fps_found
+                    fps_set = True
                 rows.extend(sub_rows)
             else:
                 rows.extend(_read_multiface_csv(p))
@@ -578,10 +588,16 @@ def convert_casme(
             raw_au = get_field(rec, "action units", "actionunits", "action unit", "au")
             emotion = get_field(rec, "estimated emotion", "emotion", "label")
             weights = _casme_target_weights(raw_au, emotion)
+            if not weights:
+                continue
 
             duration_s = (offset_src - onset_src) / src_fps
             apex_s_rel = (apex_src - onset_src) / src_fps
             n_out = max(3, int(round(duration_s * safe_fps)) + 1)
+            if n_out > 6000:
+                raise ValueError(
+                    f"CASME event exceeds 6000 frames ({n_out}); check --source-fps or onset/offset columns"
+                )
             for i in range(n_out):
                 t = (i / max(1, n_out - 1)) * duration_s
                 env = _raised_cosine_envelope(t, 0.0, apex_s_rel, duration_s)

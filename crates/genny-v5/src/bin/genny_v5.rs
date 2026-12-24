@@ -34,7 +34,7 @@ fn parse_hair_color(s: &str) -> Result<HairColorPreset, String> {
         "silver_fox" | "silver" => Ok(HairColorPreset::SilverFox),
         "chestnut" => Ok(HairColorPreset::Chestnut),
         other => Err(format!(
-            "unknown hair color `{other}` (expected auburn|espresso|honey_blonde|raven_black|platinum|silver_fox|chestnut)"
+            "unknown hair color `{other}` (expected auburn|espresso|honey_blonde|blonde|raven_black|black|platinum|silver_fox|silver|chestnut)"
         )),
     }
 }
@@ -504,13 +504,13 @@ fn cmd_bench() -> Result<(), String> {
     let mut posed_buf = PosedFace::for_rig(&human, &rig);
     for _ in 0..warmup {
         rig.apply_into(black_box(&human), black_box(&smile.values), DEFAULT_IRIS_RGB, &mut posed_buf);
-        black_box(&posed_buf.positions[0]);
+        black_box(posed_buf.positions.first());
     }
     let mut face_zero_ms = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t = Instant::now();
         rig.apply_into(black_box(&human), black_box(&smile.values), DEFAULT_IRIS_RGB, &mut posed_buf);
-        black_box(&posed_buf.positions[0]);
+        black_box(posed_buf.positions.first());
         face_zero_ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     face_zero_ms.sort_by(f64::total_cmp);
@@ -536,7 +536,7 @@ fn cmd_bench() -> Result<(), String> {
     let n_oral = 200usize;
     for _ in 0..n_oral {
         oral.pose_into(black_box(&smile.values), &mut oral_buf);
-        black_box(&oral_buf.positions[0]);
+        black_box(oral_buf.positions.first());
     }
     let oral_us = to.elapsed().as_secs_f64() * 1e6 / n_oral as f64;
 
@@ -596,7 +596,7 @@ fn cmd_bench() -> Result<(), String> {
     let n_strain = 100usize;
     for _ in 0..n_strain {
         strain_solver.solve_into(black_box(&posed_buf.positions), &mut strain_buf);
-        black_box(&strain_buf[0]);
+        black_box(strain_buf.first());
     }
     let strain_tensor_us = ts.elapsed().as_secs_f64() * 1e6 / n_strain as f64;
 
@@ -624,7 +624,7 @@ fn cmd_bench() -> Result<(), String> {
             bevy_math::Quat::IDENTITY,
             &mut hair_buf,
         );
-        black_box(&hair_buf.positions[0]);
+        black_box(hair_buf.positions.first());
     }
     let hair_pose_us = th.elapsed().as_secs_f64() * 1e6 / n_hair as f64;
 
@@ -637,7 +637,7 @@ fn cmd_bench() -> Result<(), String> {
     let n_kelv = 50usize;
     for _ in 0..n_kelv {
         apply_kelvinlets_into(black_box(&kelv_brushes), black_box(&human.rest_positions), &mut kelv_out);
-        black_box(&kelv_out[0]);
+        black_box(kelv_out.first());
     }
     let kelvinlet_us = tk.elapsed().as_secs_f64() * 1e6 / n_kelv as f64;
 

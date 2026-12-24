@@ -1350,7 +1350,7 @@ fn build_scalp_hair(
                 );
                 (l, flow, 0.0018 * sc, 2.0, swing_max * (0.4 + 0.6 * top_frac))
             }
-            HairStylePreset::None => unreachable!(),
+            HairStylePreset::None => return 0,
         };
 
         let mut prev = root;
