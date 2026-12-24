@@ -361,7 +361,8 @@ impl ControlCage {
                 let b = a + 1;
                 let c = a + NX as u32;
                 let d = c + 1;
-                faces.push(vec![a, b, d, c]);
+                // Winding [a, c, d, b] yields (+Z) x (+X) = +Y outward normals.
+                faces.push(vec![a, c, d, b]);
             }
         }
 
