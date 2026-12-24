@@ -15,8 +15,11 @@ pub mod cage;
 pub mod face_muscles;
 pub mod fast_subd;
 pub mod fitter;
+pub mod glb_export;
 pub mod living;
+pub mod oral;
 pub mod presets;
+pub mod retarget;
 pub mod skin_synth;
 
 pub use cage::{
