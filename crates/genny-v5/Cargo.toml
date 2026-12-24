@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 bevy_math.workspace = true
 foreplay-physiology = { path = "../foreplay-physiology", default-features = false }
+foreplay-skin = { path = "../foreplay-skin" }
 
 [dev-dependencies]
 image.workspace = true
