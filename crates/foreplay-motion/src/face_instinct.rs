@@ -869,12 +869,19 @@ impl FaceMuscleState {
                         let mut st = Self::neutral();
                         st.values.copy_from_slice(&nums);
                         out.push(st.clamped());
-                    } else {
+                    } else if nums.len() == ARKIT_52_NAMES.len() {
                         let pairs = ARKIT_52_NAMES
                             .iter()
                             .zip(nums.iter().copied())
                             .map(|(&n, v)| (n, v));
                         out.push(Self::from_arkit_pairs(pairs));
+                    } else {
+                        return Err(format!(
+                            "BEAT2 unnamed frame length {} (expected {} ARKit or {} FaceMuscleState channels)",
+                            nums.len(),
+                            ARKIT_52_NAMES.len(),
+                            FACE_MUSCLE_CHANNELS
+                        ));
                     }
                 }
                 Ok(out)

@@ -94,10 +94,19 @@ impl OralCavity {
     /// Builds all four watertight closed sub-meshes directly from [`FacialLandmarks`].
     #[must_use]
     pub fn build(lm: &FacialLandmarks) -> Self {
-        let sc = lm.scale.max(0.3);
-        let mc = lm.mouth_center;
-        let mouth_hw = (0.5 * (lm.mouth_corner_l.x.abs() + lm.mouth_corner_r.x.abs()))
-            .clamp(0.016 * sc, 0.032 * sc);
+        let sc = if lm.scale.is_finite() {
+            lm.scale.max(0.3)
+        } else {
+            1.0
+        };
+        let mc = if lm.mouth_center.is_finite() {
+            lm.mouth_center
+        } else {
+            vec3(0.0, 1.56 * sc, 0.09 * sc)
+        };
+        let cl_x = if lm.mouth_corner_l.x.is_finite() { lm.mouth_corner_l.x.abs() } else { 0.023 * sc };
+        let cr_x = if lm.mouth_corner_r.x.is_finite() { lm.mouth_corner_r.x.abs() } else { 0.023 * sc };
+        let mouth_hw = (0.5 * (cl_x + cr_x)).clamp(0.016 * sc, 0.032 * sc);
 
         let mut rest_positions = Vec::with_capacity(900);
         let mut colors = Vec::with_capacity(900);

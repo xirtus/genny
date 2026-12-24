@@ -295,16 +295,16 @@ impl FaceMicroLife {
         state.values[54] += self.saccade_current[1];
         state.values[55] += self.saccade_current[1];
 
-        // 4. Eyelid-follows-gaze coupling using effective vertical gaze.
+        // 4. Eyelid-follows-gaze coupling using effective vertical gaze (blink-gated).
         let effective_look_up = clean_bipolar(gy + self.saccade_current[1]);
         if effective_look_up > 0.0 {
             let lift = effective_look_up * 0.45;
-            state.values[6] += lift; // levator_palpebrae_l
-            state.values[7] += lift; // levator_palpebrae_r
+            state.values[6] = state.values[6].max(lift * (1.0 - state.values[10].clamp(0.0, 1.0))); // levator_palpebrae_l
+            state.values[7] = state.values[7].max(lift * (1.0 - state.values[11].clamp(0.0, 1.0))); // levator_palpebrae_r
         } else if effective_look_up < 0.0 {
             let drape = (-effective_look_up) * 0.32;
-            state.values[10] += drape; // blink_l
-            state.values[11] += drape; // blink_r
+            state.values[10] = state.values[10].max(drape); // blink_l
+            state.values[11] = state.values[11].max(drape); // blink_r
         }
 
         // 5. Breathing nostril flare and subtle jaw relax pulse.

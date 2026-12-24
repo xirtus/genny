@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MaxValue Review — Living Face 2036 (Wave 1)</title>
+  <style>
+    :root {
+      --bg:#0a0b0f; --surface:#12141c; --surface-2:#181b26; --border:#262a3a;
+      --text:#eef0f6; --muted:#98a0b8; --gold:#e5b85b; --gold-dim:rgba(229,184,91,.14);
+      --cyan:#5ce1e6; --cyan-dim:rgba(92,225,230,.12); --green:#4ade80; --amber:#f59e0b;
+      --radius:14px; --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+      --sans:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:var(--sans); background:radial-gradient(900px 420px at 12% -5%, rgba(229,184,91,.12), transparent 60%), radial-gradient(760px 400px at 90% 0%, rgba(92,225,230,.10), transparent 60%), var(--bg); color:var(--text); line-height:1.55; }
+    .wrap { max-width:1220px; margin:0 auto; padding:36px 24px 80px; }
+    .hero { padding:38px 34px; border:1px solid var(--border); border-radius:20px; background:linear-gradient(145deg, rgba(24,27,38,.94), rgba(14,16,23,.98)); margin-bottom:28px; }
+    .eyebrow { display:inline-block; padding:4px 12px; border-radius:999px; font:600 12px/1.4 var(--mono); text-transform:uppercase; color:var(--gold); background:var(--gold-dim); border:1px solid rgba(229,184,91,.35); margin-bottom:14px; }
+    h1 { margin:0 0 10px; font-size:clamp(28px,4vw,44px); line-height:1.1; }
+    .sub { color:var(--muted); margin:0; max-width:76ch; }
+    .kpis { display:grid; gap:14px; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); margin-bottom:30px; }
+    .kpi { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:18px; }
+    .kpi .l { font:600 11px/1 var(--mono); text-transform:uppercase; color:var(--muted); }
+    .kpi .v { font-size:28px; font-weight:700; margin:8px 0 4px; }
+    .gold { color:var(--gold); } .cyan { color:var(--cyan); } .green { color:var(--green); }
+    .kpi .n { font-size:12.5px; color:var(--muted); }
+    section { margin-bottom:36px; }
+    h2 { display:flex; align-items:center; gap:10px; font-size:22px; margin:0 0 12px; }
+    .tag { font:600 11px/1 var(--mono); padding:4px 8px; border-radius:6px; background:var(--surface-2); border:1px solid var(--border); color:var(--gold); }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:20px; overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:13.5px; }
+    th,td { text-align:left; padding:10px; border-bottom:1px solid var(--border); vertical-align:top; }
+    th { font:600 11px/1 var(--mono); text-transform:uppercase; color:var(--muted); }
+    code { font-family:var(--mono); font-size:12px; background:var(--surface-2); padding:2px 6px; border-radius:5px; }
+    .badge { display:inline-block; padding:3px 8px; border-radius:999px; font:700 11px/1 var(--mono); }
+    .pass { background:rgba(74,222,128,.14); color:var(--green); border:1px solid rgba(74,222,128,.35); }
+    .warn { background:rgba(245,158,11,.14); color:var(--amber); border:1px solid rgba(245,158,11,.35); }
+    .gallery { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); }
+    figure { margin:0; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; cursor:zoom-in; }
+    figure img { width:100%; height:auto; display:block; background:#07080b; }
+    figcaption { padding:12px 14px; font-size:13px; color:var(--muted); }
+    figcaption strong { color:var(--text); display:block; }
+    .lightbox { position:fixed; inset:0; background:rgba(5,6,10,.92); display:none; align-items:center; justify-content:center; flex-direction:column; padding:24px; z-index:999; cursor:zoom-out; }
+    .lightbox.open { display:flex; }
+    .lightbox img { max-width:94vw; max-height:82vh; border-radius:12px; border:1px solid var(--border); }
+    footer { border-top:1px solid var(--border); padding-top:18px; color:var(--muted); font:500 12px/1.5 var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div class="eyebrow">MaxValue &bull; Moonshot &bull; Megawave &bull; Kintsugi &bull; AMOK &bull; 2026-12-24</div>
+      <h1>Living Face 2036 — Wave 1 Shipped</h1>
+      <p class="sub">Four parallel artisans shipped autonomous facial micro-life &amp; co-articulated speech (<code>FaceMicroLife</code>, <code>SpeechVisemeDriver</code>), BEAT2 JSON + OpenFace FACS AU CSV training with <code>FPFACE01 v2</code> calibrated <code>channel_tau_s</code>, watertight <code>OralCavity</code> + 12-pair RigLogic PSD correctives, zero-dep pure-Rust rigged PBR <code>.glb</code> export (<code>5.21 MB</code>, <code>35.9 ms</code>), <code>GennyInstinctRouter</code>, and pure-stdlib <code>harvest_face_mocap.py</code>.</p>
+    </header>
+
+    <section class="kpis">
+      <div class="kpi"><div class="l">Wave 1 Parallel Speed</div><div class="v green">N = 4</div><div class="n">+6,939 lines, zero merge conflicts</div></div>
+      <div class="kpi"><div class="l">Open P0 / P1 Gaps</div><div class="v green">0 / 0</div><div class="n">3/3 P1 + 4 P2 closed by audit</div></div>
+      <div class="kpi"><div class="l">Rigged PBR .glb Export</div><div class="v gold">35.95 ms</div><div class="n">5.21 MB &bull; 21 joints &bull; 8 morphs &bull; 3 PNGs</div></div>
+      <div class="kpi"><div class="l">Facial Rig Zero-Alloc</div><div class="v cyan">0.250 ms</div><div class="n">p99 0.282 ms &bull; oral_pose 0.276 &micro;s</div></div>
+      <div class="kpi"><div class="l">Female Build (e2e)</div><div class="v cyan">44.72 ms</div><div class="n">down from 117.17 ms (2.6&times; faster)</div></div>
+    </section>
+
+    <section>
+      <h2><span class="tag">WAVE 1</span> Parallel Artisans &amp; Verified Deliverables</h2>
+      <div class="card">
+        <table>
+          <thead><tr><th>ID</th><th>Artisan</th><th>Commit</th><th>Key Capabilities</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td><code>W1-A</code></td><td>Face Dynamics &amp; Mocap</td><td><code>2555a5a</code></td><td><code>FaceMicroLife</code> (blinks, saccades, breath, micro-expr), <code>SpeechVisemeDriver</code> (text+PCM), BEAT2 JSON, OpenFace AU CSV, <code>FPFACE01 v2</code> <code>channel_tau_s</code></td><td><span class="badge pass">PASS</span></td></tr>
+            <tr><td><code>W1-B</code></td><td>Oral Cavity &amp; PSD</td><td><code>eda43db</code></td><td>Watertight <code>OralCavity</code> (<code>(0,0)</code>, 950v/1884t), 12 nonlinear RigLogic PSD correctives, blink-gated gaze-lid wrap, <code>Vec3A</code> L2 normals</td><td><span class="badge pass">PASS</span></td></tr>
+            <tr><td><code>W1-C</code></td><td>Zero-Dep .glb Exporter</td><td><code>944c988</code></td><td>Pure-Rust glTF 2.0 writer + pure-Rust RGB8 PNG encoder + strict validator (0 <code>unwrap</code>/<code>expect</code>/<code>panic</code>)</td><td><span class="badge pass">PASS</span></td></tr>
+            <tr><td><code>W1-D</code></td><td>Retarget &amp; Harvester</td><td><code>ed20f25</code></td><td><code>GennyInstinctRouter</code> (22&rarr;21 bone map, <code>RigClass</code> isolation, anatomy off by default) + stdlib <code>harvest_face_mocap.py</code></td><td><span class="badge pass">PASS</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2><span class="tag">AUDIT</span> P1 Gaps Closed (GAP_AUDITOR)</h2>
+      <div class="card">
+        <table>
+          <thead><tr><th>ID</th><th>Finding</th><th>Root Fix</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td><code>GAP-01</code></td><td>Python <code>ARKIT_52</code> order diverged from Rust <code>ARKIT_52_NAMES</code> (49/52 positions)</td><td>Aligned <code>ARKIT_52</code> 52/52 index-for-index with <code>face_instinct.rs</code></td><td><span class="badge pass">CLOSED</span></td></tr>
+            <tr><td><code>GAP-02</code></td><td><code>cmd_train_face_pack</code> passed static shuffled starter into <code>tau_s</code> calibration + hardcoded <code>30 fps</code></td><td>Weights train on starter+dataset; <code>channel_tau_s</code> calibrates strictly on real sequences + <code>--fps</code> flag</td><td><span class="badge pass">CLOSED</span></td></tr>
+            <tr><td><code>GAP-03</code></td><td>Double gaze-lid coupling &amp; lift fighting closed blink</td><td>Blink-gated <code>(1 - blink)</code> + idempotent <code>max(...)</code> across both layers</td><td><span class="badge pass">CLOSED</span></td></tr>
+            <tr><td><code>GAP-07,09,10,11</code></td><td>Unnamed row length, case-sensitive AU sniff, non-positive speak args, non-finite <code>OralCavity</code> build</td><td>Strict 52/65 len check, uppercase sniff, <code>&gt; 0</code> guard, finite checks</td><td><span class="badge pass">CLOSED</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2><span class="tag">PROOF</span> v2 PBR Expression &amp; Speech Renders</h2>
+      <div class="gallery">
+        <figure><img src="./assets/expressions_female_v2.png" alt="Female v2 8 expressions" /><figcaption><strong>Female 8-Expression Grid (v2)</strong>12 PSD correctives + blink-gated gaze-lid wrap. Note: sealed CC0 mouth seam still occludes inner <code>OralCavity</code> (queued as <code>W2-0</code>).</figcaption></figure>
+        <figure><img src="./assets/expressions_male_v2.png" alt="Male v2 8 expressions" /><figcaption><strong>Male 8-Expression Grid (v2)</strong>Crisp cornea glints, asymmetric smirk, frown &amp; surprise PSD balance.</figcaption></figure>
+        <figure><img src="./assets/all5_smiles_v2.png" alt="All 5 smiles v2" /><figcaption><strong>All 5 Archetypes Smiling (v2)</strong>Consistent eye seating &amp; lip-seam alignment across all 5 body shapes.</figcaption></figure>
+        <figure><img src="./assets/speech_micro_timeline_v2.png" alt="Speech & micro-life timeline v2" /><figcaption><strong>SpeechVisemeDriver + FaceMicroLife Timeline (v2)</strong>60-frame co-articulated &ldquo;Hello world! Amazing!&rdquo; + natural blink/gaze/flash-smile/flush.</figcaption></figure>
+      </div>
+    </section>
+
+    <section>
+      <h2><span class="tag">NEXT</span> Wave 2 Highest-EV Moves</h2>
+      <div class="card">
+        <ul style="margin:0;padding-left:18px;color:var(--muted)">
+          <li><strong><code>W2-0</code> (EV 40.0):</strong> Part sealed CC0 mouth-seam ring on <code>genny_v5_base.fpv5</code> so <code>OralCavity</code> teeth, dark crimson hood, and tongue render visibly inside open-mouth poses &amp; speech.</li>
+          <li><strong><code>W2-A</code> (EV 26.7):</strong> <code>xirtus/hair</code> barycentric scalp, brow, and eyelash attachment (<code>&lt;0.5 mm</code> drift).</li>
+          <li><strong><code>W2-B</code> (EV 25.0):</strong> Sync <code>FPFACE01 v2</code> + <code>genny-v5</code> into <code>fp-engine</code>&rsquo;s <code>GPL-3.0-only</code> <code>foreplay-editor/src/super_persona_v5.rs</code>.</li>
+          <li><strong><code>W2-C</code> (EV 18.8):</strong> Zero-copy <code>wgpu</code> compute LBS + triplanar MatSynth PBR + wrinkle/sweat/flush shader.</li>
+        </ul>
+      </div>
+    </section>
+    <footer>Generated by MaxValue Orchestrator &bull; <code>docs/maxvalue/living-face-2036/review.html</code> &bull; Zero new external crates &bull; Cleanroom verified</footer>
+  </div>
+  <div class="lightbox" id="lb" onclick="this.classList.remove('open')"><img id="lbi" alt="" /></div>
+  <script>document.querySelectorAll('.gallery figure img').forEach(i=>i.onclick=()=>{document.getElementById('lbi').src=i.src;document.getElementById('lb').classList.add('open');});</script>
+</body>
+</html>

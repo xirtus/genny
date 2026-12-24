@@ -1445,26 +1445,29 @@ impl FacialMuscleRig {
             }
         }
 
-        // 1. Apply sparse linear FACS muscle pull tables (with eyelid-follows-gaze coupling).
+        // 1. Apply sparse linear FACS muscle pull tables (with blink-gated eyelid-follows-gaze coupling).
         let look_up_l = sanitize_sym(muscles[ch::LOOK_UP_L]);
         let look_up_r = sanitize_sym(muscles[ch::LOOK_UP_R]);
+        let blink_open_l = 1.0 - sanitize_01(muscles[ch::BLINK_L]);
+        let blink_open_r = 1.0 - sanitize_01(muscles[ch::BLINK_R]);
         for (ci, table) in self.muscle_deltas.iter().enumerate() {
             if table.is_empty() {
                 continue;
             }
             let w = match ci {
-                ch::LEVATOR_PALPEBRAE_L => {
-                    (sanitize_01(muscles[ci]) + GAZE_LEVATOR_GAIN * look_up_l.max(0.0)).clamp(0.0, 1.0)
-                }
-                ch::LEVATOR_PALPEBRAE_R => {
-                    (sanitize_01(muscles[ci]) + GAZE_LEVATOR_GAIN * look_up_r.max(0.0)).clamp(0.0, 1.0)
-                }
-                ch::BLINK_L => {
-                    (sanitize_01(muscles[ci]) + GAZE_BLINK_GAIN * (-look_up_l).max(0.0)).clamp(0.0, 1.0)
-                }
-                ch::BLINK_R => {
-                    (sanitize_01(muscles[ci]) + GAZE_BLINK_GAIN * (-look_up_r).max(0.0)).clamp(0.0, 1.0)
-                }
+                // Idempotent `max` avoids double-counting when FaceMicroLife already applied gaze-lid coupling.
+                ch::LEVATOR_PALPEBRAE_L => sanitize_01(muscles[ci])
+                    .max(GAZE_LEVATOR_GAIN * look_up_l.max(0.0) * blink_open_l)
+                    .clamp(0.0, 1.0),
+                ch::LEVATOR_PALPEBRAE_R => sanitize_01(muscles[ci])
+                    .max(GAZE_LEVATOR_GAIN * look_up_r.max(0.0) * blink_open_r)
+                    .clamp(0.0, 1.0),
+                ch::BLINK_L => sanitize_01(muscles[ci])
+                    .max(GAZE_BLINK_GAIN * (-look_up_l).max(0.0))
+                    .clamp(0.0, 1.0),
+                ch::BLINK_R => sanitize_01(muscles[ci])
+                    .max(GAZE_BLINK_GAIN * (-look_up_r).max(0.0))
+                    .clamp(0.0, 1.0),
                 ch::MOUTH_SIDE | ch::TONGUE_SIDE | ch::TONGUE_UP => sanitize_sym(muscles[ci]),
                 _ => sanitize_01(muscles[ci]),
             };
