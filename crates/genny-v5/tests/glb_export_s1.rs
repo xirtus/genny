@@ -6,10 +6,12 @@ use std::time::Instant;
 use bevy_math::{Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::glb_export::{
-    ExtraSubmesh, GlbExportOptions, export_rigged_glb, validate_glb_bytes,
+    ExtraSubmesh, GlbExportOptions, compute_pelvic_morph_targets,
+    compute_pelvic_morph_targets_for_human, export_rigged_glb, validate_glb_bytes,
 };
 use genny_v5::{
     Archetype, BONE_COUNT, BaseCage, BuildOptions, FacialMuscleRig, GennyV5Basis, GrownHuman,
+    SkinChartRegion,
 };
 
 fn build_human(arch: Archetype) -> GrownHuman {
@@ -255,4 +257,588 @@ fn validator_rejects_truncated_and_corrupt_glbs_without_panic() {
     let mut bad_json = good.clone();
     bad_json[20] = b'!';
     assert!(validate_glb_bytes(&bad_json).is_err());
+}
+
+fn glb_chunks(glb: &[u8]) -> (&str, &[u8]) {
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let json_str = std::str::from_utf8(&glb[20..20 + json_len])
+        .unwrap()
+        .trim_end_matches(' ');
+    let bin_len = u32::from_le_bytes(glb[20 + json_len..24 + json_len].try_into().unwrap()) as usize;
+    let bin_start = 20 + json_len + 8;
+    let bin = &glb[bin_start..bin_start + bin_len];
+    (json_str, bin)
+}
+
+fn parse_buffer_view(json_str: &str, bv_idx: usize) -> (usize, usize) {
+    let bvs_start = json_str.find(r#""bufferViews":["#).unwrap() + r#""bufferViews":["#.len();
+    let mut cur = &json_str[bvs_start..];
+    for i in 0..=bv_idx {
+        let open = cur.find('{').unwrap();
+        let close = cur.find('}').unwrap();
+        if i == bv_idx {
+            let obj = &cur[open..=close];
+            let o_pos = obj.find(r#""byteOffset":"#).unwrap() + r#""byteOffset":"#.len();
+            let off: usize = obj[o_pos..].split([',', '}']).next().unwrap().parse().unwrap();
+            let l_pos = obj.find(r#""byteLength":"#).unwrap() + r#""byteLength":"#.len();
+            let len: usize = obj[l_pos..].split([',', '}']).next().unwrap().parse().unwrap();
+            return (off, len);
+        }
+        cur = &cur[close + 1..];
+    }
+    panic!("bufferView {bv_idx} not found");
+}
+
+fn extract_accessor_json(json_str: &str, acc_idx: usize) -> &str {
+    let accs_start = json_str.find(r#""accessors":["#).unwrap() + r#""accessors":["#.len();
+    let bytes = json_str.as_bytes();
+    let mut i = accs_start;
+    let mut current = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != b'{' {
+            i += 1;
+        }
+        let obj_start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let obj_end = i;
+                        if current == acc_idx {
+                            return &json_str[obj_start..=obj_end];
+                        }
+                        current += 1;
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    panic!("accessor {acc_idx} not found");
+}
+
+fn extract_body_color_0(glb: &[u8]) -> Vec<[f32; 3]> {
+    let (json_str, bin) = glb_chunks(glb);
+    let meshes_pos = json_str.find(r#""meshes":["#).unwrap();
+    let body_slice = &json_str[meshes_pos..];
+    let col_key = r#""COLOR_0":"#;
+    let col_pos = body_slice
+        .find(col_key)
+        .expect("Body primitive must expose COLOR_0 attribute")
+        + col_key.len();
+    let acc_idx: usize = body_slice[col_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let acc_obj = extract_accessor_json(json_str, acc_idx);
+    let bv_key = r#""bufferView":"#;
+    let bv_pos = acc_obj.find(bv_key).unwrap() + bv_key.len();
+    let bv_idx: usize = acc_obj[bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (off, len) = parse_buffer_view(json_str, bv_idx);
+    let raw = &bin[off..off + len];
+    assert_eq!(raw.len() % 12, 0, "COLOR_0 VEC3 f32 byte length must be multiple of 12");
+    raw.chunks_exact(12)
+        .map(|c| {
+            [
+                f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                f32::from_le_bytes(c[8..12].try_into().unwrap()),
+            ]
+        })
+        .collect()
+}
+
+fn extract_named_morph_sparse_deltas(glb: &[u8], target_name: &str) -> Vec<(u32, Vec3)> {
+    let (json_str, bin) = glb_chunks(glb);
+    let tn_key = r#""targetNames":["#;
+    let tn_start = json_str.find(tn_key).expect("missing targetNames") + tn_key.len();
+    let tn_end = tn_start + json_str[tn_start..].find(']').unwrap();
+    let names: Vec<&str> = json_str[tn_start..tn_end]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"'))
+        .collect();
+    let target_idx = names
+        .iter()
+        .position(|&n| n == target_name)
+        .unwrap_or_else(|| panic!("morph target '{target_name}' missing from {names:?}"));
+
+    let targets_key = r#""targets":["#;
+    let t_start = json_str.find(targets_key).expect("missing targets") + targets_key.len();
+    let mut cur = &json_str[t_start..];
+    let mut pos_acc_idx = None;
+    for i in 0..=target_idx {
+        let open = cur.find('{').unwrap();
+        let close = cur.find('}').unwrap();
+        if i == target_idx {
+            let obj = &cur[open..=close];
+            let p_key = r#""POSITION":"#;
+            let p_pos = obj.find(p_key).unwrap() + p_key.len();
+            pos_acc_idx = Some(
+                obj[p_pos..]
+                    .split([',', '}'])
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap(),
+            );
+        }
+        cur = &cur[close + 1..];
+    }
+    let acc_obj = extract_accessor_json(json_str, pos_acc_idx.unwrap());
+    let sp_pos = acc_obj
+        .find(r#""sparse":{"count":"#)
+        .unwrap_or_else(|| panic!("morph target '{target_name}' has zero sparse entries: {acc_obj}"));
+    let sp_slice = &acc_obj[sp_pos + r#""sparse":{"count":"#.len()..];
+    let sp_count: usize = sp_slice.split(',').next().unwrap().parse().unwrap();
+
+    let idx_marker = r#""indices":{"bufferView":"#;
+    let idx_pos = sp_slice.find(idx_marker).unwrap() + idx_marker.len();
+    let idx_bv: usize = sp_slice[idx_pos..].split(',').next().unwrap().parse().unwrap();
+
+    let val_marker = r#""values":{"bufferView":"#;
+    let val_pos = sp_slice.find(val_marker).unwrap() + val_marker.len();
+    let val_bv: usize = sp_slice[val_pos..].split([',', '}']).next().unwrap().parse().unwrap();
+
+    let (idx_off, idx_len) = parse_buffer_view(json_str, idx_bv);
+    let (val_off, val_len) = parse_buffer_view(json_str, val_bv);
+    assert_eq!(idx_len, sp_count * 4);
+    assert_eq!(val_len, sp_count * 12);
+
+    let idx_raw = &bin[idx_off..idx_off + idx_len];
+    let val_raw = &bin[val_off..val_off + val_len];
+    (0..sp_count)
+        .map(|k| {
+            let vi = u32::from_le_bytes(idx_raw[k * 4..k * 4 + 4].try_into().unwrap());
+            let dx = f32::from_le_bytes(val_raw[k * 12..k * 12 + 4].try_into().unwrap());
+            let dy = f32::from_le_bytes(val_raw[k * 12 + 4..k * 12 + 8].try_into().unwrap());
+            let dz = f32::from_le_bytes(val_raw[k * 12 + 8..k * 12 + 12].try_into().unwrap());
+            (vi, vec3(dx, dy, dz))
+        })
+        .collect()
+}
+
+fn mean_rgb_for_chart(human: &GrownHuman, colors: &[[f32; 3]], chart: SkinChartRegion) -> ([f32; 3], usize) {
+    let mut sum = [0.0f64; 3];
+    let mut n = 0usize;
+    for (m, c) in human.skin_masks.iter().zip(colors) {
+        if m.chart == chart {
+            sum[0] += f64::from(c[0]);
+            sum[1] += f64::from(c[1]);
+            sum[2] += f64::from(c[2]);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        ([0.0; 3], 0)
+    } else {
+        let inv = 1.0 / n as f64;
+        ([(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32], n)
+    }
+}
+
+fn rgb_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+#[test]
+fn body_primitive_exports_color_0_preserving_pelvic_mucosa_lips_and_areola() {
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let drive = PelvicTissueDrive {
+        perfusion: 0.90,
+        engorgement: 0.85,
+        compliance_scale: 0.78,
+        moisture: 0.80,
+        temp_delta_c: 0.6,
+        color_shift: 0.85,
+        pelvic_floor_tone: 0.20,
+    };
+    let human = basis.build_archetype(
+        cage,
+        Archetype::SlimAthleticFemale,
+        true,
+        &drive,
+        &BuildOptions::default(),
+    );
+    let rig = FacialMuscleRig::build(&human);
+
+    for embed_tex in [true, false] {
+        let opts = GlbExportOptions {
+            embed_matsynth_textures: embed_tex,
+            ..GlbExportOptions::default()
+        };
+        let glb = export_rigged_glb(&human, Some(&rig), &[], &opts).expect("GLB export");
+        let summary = validate_glb_bytes(&glb).expect("GLB validation");
+        assert_eq!(summary.body_vertex_count, human.positions.len());
+
+        let cols = extract_body_color_0(&glb);
+        assert_eq!(cols.len(), human.positions.len());
+        assert!(
+            cols.iter().all(|c| c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))),
+            "all COLOR_0 values must be finite in [0, 1]"
+        );
+
+        let (body_rgb, body_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::Body);
+        let (muc_rgb, muc_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::PelvicMucosa);
+        let (lip_rgb, lip_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::Lips);
+        let (are_rgb, are_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::Areola);
+        assert!(body_n > 1000 && muc_n > 50 && lip_n > 20 && are_n > 10);
+
+        let d_muc = rgb_dist(body_rgb, muc_rgb);
+        let d_lip = rgb_dist(body_rgb, lip_rgb);
+        let d_are = rgb_dist(body_rgb, are_rgb);
+        println!(
+            "COLOR_0 (tex={embed_tex}): Body={body_rgb:?}({body_n}) Mucosa={muc_rgb:?}({muc_n}, d={d_muc:.3}) Lips={lip_rgb:?}({lip_n}, d={d_lip:.3}) Areola={are_rgb:?}({are_n}, d={d_are:.3})"
+        );
+        let min_muc = if embed_tex { 0.10 } else { 0.05 };
+        assert!(
+            d_muc > min_muc,
+            "PelvicMucosa COLOR_0 must stay distinct from Body (tex={embed_tex}, d={d_muc:.4})"
+        );
+        assert!(
+            d_lip > 0.08,
+            "Lips COLOR_0 must stay distinct from Body (tex={embed_tex}, d={d_lip:.4})"
+        );
+        assert!(
+            d_are > 0.05,
+            "Areola COLOR_0 must stay distinct from Body (tex={embed_tex}, d={d_are:.4})"
+        );
+        // Rosier hue on mucosa & lips: G/R ratio strictly lower than neutral body skin.
+        assert!(muc_rgb[1] / muc_rgb[0].max(1e-4) < body_rgb[1] / body_rgb[0].max(1e-4) - 0.05);
+        assert!(lip_rgb[1] / lip_rgb[0].max(1e-4) < body_rgb[1] / body_rgb[0].max(1e-4) - 0.05);
+    }
+}
+
+#[test]
+fn export_rigged_glb_with_pelvic_morph_targets_female_and_male() {
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let build_opts = BuildOptions::default();
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let human = basis.build_archetype(
+            cage,
+            arch,
+            true,
+            &PelvicTissueDrive::default(),
+            &build_opts,
+        );
+        let rig = FacialMuscleRig::build(&human);
+        let pelvic_morphs = compute_pelvic_morph_targets(cage, basis, arch, &build_opts);
+        assert_eq!(pelvic_morphs.len(), 2);
+
+        let opts = GlbExportOptions {
+            pelvic_morph_targets: pelvic_morphs,
+            ..GlbExportOptions::default()
+        };
+        let glb = export_rigged_glb(&human, Some(&rig), &[], &opts).expect("pelvic GLB export");
+        let summary = validate_glb_bytes(&glb).expect("pelvic GLB validation");
+        assert_eq!(
+            summary.morph_target_count, 10,
+            "{}: expected 8 FACS + 2 pelvic morph targets",
+            arch.label()
+        );
+
+        for tname in ["pelvis_engorgement", "pelvis_floor_tone"] {
+            let sparse = extract_named_morph_sparse_deltas(&glb, tname);
+            assert!(
+                sparse.len() >= 16,
+                "{}/{tname}: expected >= 16 non-zero sparse vertices, got {}",
+                arch.label(),
+                sparse.len()
+            );
+            let mut max_disp = 0.0f32;
+            for &(vi, d) in &sparse {
+                assert!((vi as usize) < human.positions.len());
+                assert!(d.is_finite(), "{}/{tname}: non-finite delta at v={vi}", arch.label());
+                max_disp = max_disp.max(d.length());
+            }
+            println!(
+                "Pelvic morph {}/{tname}: sparse_verts={}, max_disp={:.4} m",
+                arch.label(),
+                sparse.len(),
+                max_disp
+            );
+            let (min_disp, max_bound) = match (arch, tname) {
+                (Archetype::MuscularMale, "pelvis_engorgement") => (0.10f32, 0.40f32),
+                _ => (1e-3f32, 0.025f32),
+            };
+            assert!(
+                max_disp > min_disp && max_disp < max_bound,
+                "{}/{tname}: unexpected max_disp={max_disp} (expected {min_disp}..{max_bound})",
+                arch.label()
+            );
+        }
+    }
+}
+
+fn extract_body_joints_and_weights(glb: &[u8]) -> (Vec<[u8; 4]>, Vec<[f32; 4]>) {
+    let (json_str, bin) = glb_chunks(glb);
+    let meshes_pos = json_str.find(r#""meshes":["#).unwrap();
+    let body_slice = &json_str[meshes_pos..];
+
+    let j_key = r#""JOINTS_0":"#;
+    let j_pos = body_slice.find(j_key).expect("missing JOINTS_0") + j_key.len();
+    let j_acc_idx: usize = body_slice[j_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let j_acc = extract_accessor_json(json_str, j_acc_idx);
+    let j_bv_pos = j_acc.find(r#""bufferView":"#).unwrap() + r#""bufferView":"#.len();
+    let j_bv: usize = j_acc[j_bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (j_off, j_len) = parse_buffer_view(json_str, j_bv);
+    let joints: Vec<[u8; 4]> = bin[j_off..j_off + j_len]
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
+
+    let w_key = r#""WEIGHTS_0":"#;
+    let w_pos = body_slice.find(w_key).expect("missing WEIGHTS_0") + w_key.len();
+    let w_acc_idx: usize = body_slice[w_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let w_acc = extract_accessor_json(json_str, w_acc_idx);
+    let w_bv_pos = w_acc.find(r#""bufferView":"#).unwrap() + r#""bufferView":"#.len();
+    let w_bv: usize = w_acc[w_bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (w_off, w_len) = parse_buffer_view(json_str, w_bv);
+    let weights: Vec<[f32; 4]> = bin[w_off..w_off + w_len]
+        .chunks_exact(16)
+        .map(|c| {
+            [
+                f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                f32::from_le_bytes(c[8..12].try_into().unwrap()),
+                f32::from_le_bytes(c[12..16].try_into().unwrap()),
+            ]
+        })
+        .collect();
+
+    (joints, weights)
+}
+
+fn extract_skin_ibms(glb: &[u8]) -> Vec<[f32; 16]> {
+    let (json_str, bin) = glb_chunks(glb);
+    let ibm_key = r#""inverseBindMatrices":"#;
+    let ibm_pos = json_str.find(ibm_key).expect("missing inverseBindMatrices") + ibm_key.len();
+    let acc_idx: usize = json_str[ibm_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let acc_obj = extract_accessor_json(json_str, acc_idx);
+    let bv_pos = acc_obj.find(r#""bufferView":"#).unwrap() + r#""bufferView":"#.len();
+    let bv_idx: usize = acc_obj[bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (off, len) = parse_buffer_view(json_str, bv_idx);
+    assert_eq!(len % 64, 0, "IBM MAT4 byte length must be multiple of 64");
+    bin[off..off + len]
+        .chunks_exact(64)
+        .map(|chunk| {
+            let mut m = [0.0f32; 16];
+            for k in 0..16 {
+                m[k] = f32::from_le_bytes(chunk[k * 4..k * 4 + 4].try_into().unwrap());
+            }
+            m
+        })
+        .collect()
+}
+
+#[test]
+fn export_pelvic_secondary_joints_25_with_color_0_and_pelvic_morph_alignment() {
+    // Backward compatibility: default must remain false (21 joints).
+    assert!(!GlbExportOptions::default().include_pelvic_secondary_joints);
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let build_opts = BuildOptions::default();
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let human = basis.build_archetype(
+            cage,
+            arch,
+            true,
+            &PelvicTissueDrive::default(),
+            &build_opts,
+        );
+        let rig = FacialMuscleRig::build(&human);
+        let pelvic_morphs =
+            compute_pelvic_morph_targets_for_human(&human, cage, basis, arch, &build_opts);
+
+        let opts = GlbExportOptions {
+            include_pelvic_secondary_joints: true,
+            pelvic_morph_targets: pelvic_morphs,
+            ..GlbExportOptions::default()
+        };
+        let glb = export_rigged_glb(&human, Some(&rig), &[], &opts)
+            .expect("25-joint pelvic GLB export must succeed");
+        let summary = validate_glb_bytes(&glb).expect("25-joint pelvic GLB validation must pass");
+
+        assert_eq!(
+            summary.joint_count,
+            BONE_COUNT + 4,
+            "{}: expected 25 joints (21 + 4 pelvic secondary)",
+            arch.label()
+        );
+        assert_eq!(summary.joint_count, 25);
+        assert_eq!(summary.morph_target_count, 10);
+        assert_eq!(summary.body_vertex_count, human.positions.len());
+
+        let (json_str, _) = glb_chunks(&glb);
+        for jname in ["PelvisFloor", "ShaftBase", "ShaftTip", "Scrotum"] {
+            assert!(
+                json_str.contains(&format!(r#""name":"{jname}""#)),
+                "{}: missing secondary joint node '{jname}'",
+                arch.label()
+            );
+        }
+
+        // Verify node 0 (Pelvis) parents all 4 secondary joints (21, 22, 23, 24).
+        let pelvis_start = json_str
+            .find(r#""nodes":[{"name":"Pelvis""#)
+            .expect("missing top-level nodes[0] Pelvis");
+        let pelvis_end = pelvis_start + json_str[pelvis_start..].find('}').unwrap();
+        let pelvis_node = &json_str[pelvis_start..=pelvis_end];
+        for sec_idx in ["21", "22", "23", "24"] {
+            assert!(
+                pelvis_node.contains(sec_idx),
+                "{}: Pelvis node must parent secondary joint {sec_idx}: {pelvis_node}",
+                arch.label()
+            );
+        }
+
+        // Verify 25 exact finite IBMs.
+        let ibms = extract_skin_ibms(&glb);
+        assert_eq!(ibms.len(), 25);
+        for (ji, ibm) in ibms.iter().enumerate() {
+            assert!(
+                ibm.iter().all(|v| v.is_finite()),
+                "{}: non-finite IBM at joint {ji}",
+                arch.label()
+            );
+            assert!((ibm[0] - 1.0).abs() < 1e-6 && (ibm[5] - 1.0).abs() < 1e-6);
+            assert!((ibm[10] - 1.0).abs() < 1e-6 && (ibm[15] - 1.0).abs() < 1e-6);
+            if ji >= BONE_COUNT {
+                // Pelvic secondary joints must have reasonable world Y around crotch/pelvis (~0.5..1.1 m).
+                let head_y = -ibm[13];
+                assert!(
+                    (0.45..1.25).contains(&head_y),
+                    "{}: secondary joint {ji} unexpected head_y={head_y}",
+                    arch.label()
+                );
+            }
+        }
+
+        // Verify smooth local vertex skin weights on secondary joints.
+        let (joints, weights) = extract_body_joints_and_weights(&glb);
+        assert_eq!(joints.len(), human.positions.len());
+        assert_eq!(weights.len(), human.positions.len());
+        let mut sec_counts = [0usize; 4];
+        for (vi, (j, w)) in joints.iter().zip(&weights).enumerate() {
+            let sum: f32 = w.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-3,
+                "{}: unnormalized weights sum={sum} at vertex {vi}",
+                arch.label()
+            );
+            for k in 0..4 {
+                assert!(
+                    usize::from(j[k]) < 25,
+                    "{}: joint index {} >= 25 at vertex {vi}",
+                    arch.label(),
+                    j[k]
+                );
+                if usize::from(j[k]) >= BONE_COUNT && w[k] > 0.02 {
+                    sec_counts[usize::from(j[k]) - BONE_COUNT] += 1;
+                }
+            }
+        }
+        println!(
+            "Secondary pelvic joints ({}): counts [PelvisFloor={}, ShaftBase={}, ShaftTip={}, Scrotum={}]",
+            arch.label(),
+            sec_counts[0],
+            sec_counts[1],
+            sec_counts[2],
+            sec_counts[3]
+        );
+        assert!(
+            sec_counts[0] >= 20,
+            "{}: PelvisFloor should smoothly weight >= 20 vertices, got {}",
+            arch.label(),
+            sec_counts[0]
+        );
+        if arch == Archetype::MuscularMale {
+            assert!(
+                sec_counts[1] >= 15 && sec_counts[2] >= 15 && sec_counts[3] >= 15,
+                "MuscularMale: ShaftBase/ShaftTip/Scrotum must each weight >= 15 vertices, got {:?}",
+                sec_counts
+            );
+        }
+
+        // Verify COLOR_0 alignment & distinctness alongside 25-joint rig.
+        let cols = extract_body_color_0(&glb);
+        assert_eq!(cols.len(), human.positions.len());
+        let (body_rgb, body_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::Body);
+        let (muc_rgb, muc_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::PelvicMucosa);
+        assert!(body_n > 1000 && muc_n > 50);
+        assert!(
+            rgb_dist(body_rgb, muc_rgb) > 0.08,
+            "{}: COLOR_0 PelvicMucosa must stay distinct from Body",
+            arch.label()
+        );
+
+        // Verify pelvis_engorgement & pelvis_floor_tone sparse morph vertex alignment:
+        // every displaced vertex must lie strictly inside the anatomical pelvic envelope.
+        let h = genny_v5::measure_height(&human.rest_positions).unwrap_or(1.72);
+        for tname in ["pelvis_engorgement", "pelvis_floor_tone"] {
+            let sparse = extract_named_morph_sparse_deltas(&glb, tname);
+            assert!(sparse.len() >= 16);
+            let mut misaligned = 0usize;
+            for &(vi, delta) in &sparse {
+                let p = human.rest_positions[vi as usize];
+                assert!(delta.is_finite());
+                // Strictly inside pelvic region (no head/arm/foot bleed from index permutation).
+                if p.x.abs() > 0.16 || p.y < 0.28 * h || p.y > 0.64 * h {
+                    misaligned += 1;
+                }
+            }
+            assert_eq!(
+                misaligned, 0,
+                "{}/{tname}: found {misaligned} morph delta vertices outside pelvic envelope!",
+                arch.label()
+            );
+        }
+    }
 }

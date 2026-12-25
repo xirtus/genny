@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use bevy_math::{Mat3, Quat, Vec3, vec3};
+use bevy_math::{Mat3, Quat, Vec3, Vec4, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_skin::SkinRegion;
 
@@ -235,8 +235,10 @@ pub struct GrownHuman {
     /// Deterministic anatomical chart UVs strictly inside `[0.0, 1.0]^2`.
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 3]>,
-    /// Per-vertex MatSynth chart routing + 17-region `foreplay-skin` mapping.
+    /// Per-vertex MatSynth chart routing + 17-region `foreplay-skin` mapping (live/modulated).
     pub skin_masks: Vec<SkinSurfaceMask>,
+    /// Immutable baseline rest skin masks used for idempotent physiological modulation.
+    pub rest_skin_masks: Vec<SkinSurfaceMask>,
     pub bones: Vec<[u8; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
@@ -605,7 +607,7 @@ impl BaseCage {
         let crotch_y = measure_crotch_y(&rest_positions, h).unwrap_or(0.46 * h);
 
         let skeleton = build_cage_skeleton(&rest_positions, h, crotch_y);
-        let (bones, weights) = compute_cage_weights(&rest_positions, &skeleton, crotch_y);
+        let (bones, weights) = compute_cage_weights(&rest_positions, &neighbors, &skeleton, crotch_y);
 
         Self {
             rest_positions,
@@ -644,7 +646,8 @@ impl BaseCage {
         out
     }
 
-    /// Poses vertex array `rest` by `pose` using the cage's smooth skinning weights.
+    /// Poses vertex array `rest` by `pose` using zero-alloc Dual-Quaternion Skinning
+    /// and analytical inguinal/gluteal hip-flexion PSD.
     #[must_use]
     pub fn pose_positions(
         &self,
@@ -652,20 +655,24 @@ impl BaseCage {
         rest_heads: &[Vec3; BONE_COUNT],
         pose: &HumanPose,
     ) -> Vec<Vec3> {
-        let xf = self.bone_xforms(rest_heads, pose);
+        let mut parents = [None; BONE_COUNT];
+        for i in 0..BONE_COUNT {
+            parents[i] = self.skeleton.bones[i].parent;
+        }
+        let (dqs, mats) = compute_bone_dqs(rest_heads, &parents, pose);
+        let hip_psd = HipPsdState::from_pose(rest_heads, pose);
         rest.iter()
             .enumerate()
             .map(|(i, &p0)| {
-                let ids = self.bones[i];
-                let ws = self.weights[i];
-                let mut p = Vec3::ZERO;
-                for k in 0..4 {
-                    let w = ws[k];
-                    if w > 0.0 {
-                        let (m, t) = xf[ids[k] as usize];
-                        p += (m * p0 + t) * w;
-                    }
-                }
+                let (p, _) = skin_vertex_dqs_psd(
+                    p0,
+                    Vec3::Y,
+                    self.bones[i],
+                    self.weights[i],
+                    &dqs,
+                    &mats,
+                    &hip_psd,
+                );
                 p
             })
             .collect()
@@ -744,7 +751,7 @@ impl BaseCage {
         // Topologically extrude full male shaft + glans + bilateral scrotum
         // directly from the native pelvic floor quads BEFORE Catmull-Clark!
         let glans_info = if pelvic_kind == PelvicAnatomyKind::Male {
-            extrude_male_genitalia(
+            crate::pelvic_sculpt::extrude_male_genitalia(
                 &mut base_pos,
                 &mut base_polys,
                 &mut base_bones,
@@ -761,21 +768,37 @@ impl BaseCage {
         };
 
         let (mut pos, mut indices, mut bones, mut weights, mut uvs) = if opts.subd_levels == 1
-            && pelvic_kind != PelvicAnatomyKind::Male
             && core::ptr::eq(self, BaseCage::builtin_ref())
         {
-            let stencil = crate::fast_subd::FastSubdStencil::builtin();
-            let mut p = Vec::with_capacity(stencil.out_verts);
-            let mut uv = Vec::with_capacity(stencil.out_verts);
-            stencil.apply_positions(&base_pos, &mut p);
-            stencil.apply_uvs(&base_uvs, &mut uv);
-            (
-                p,
-                stencil.triangles.clone(),
-                stencil.bones.clone(),
-                stencil.skin_weights.clone(),
-                uv,
-            )
+            let stencil = if pelvic_kind == PelvicAnatomyKind::Male {
+                crate::fast_subd::FastSubdStencil::builtin_male()
+            } else {
+                crate::fast_subd::FastSubdStencil::builtin()
+            };
+            if stencil.in_verts == base_pos.len() && stencil.in_faces() == base_polys.len() {
+                let mut p = Vec::with_capacity(stencil.out_verts);
+                let mut uv = Vec::with_capacity(stencil.out_verts);
+                stencil.apply_positions(&base_pos, &mut p);
+                stencil.apply_uvs(&base_uvs, &mut uv);
+                (
+                    p,
+                    stencil.triangles.clone(),
+                    stencil.bones.clone(),
+                    stencil.skin_weights.clone(),
+                    uv,
+                )
+            } else {
+                let (p, polys, b, w, uv) = subdivide_catmull_clark(
+                    &base_pos,
+                    &base_polys,
+                    &base_bones,
+                    &base_weights,
+                    &base_uvs,
+                    opts.subd_levels,
+                );
+                let idx = triangulate_polys(&polys);
+                (p, idx, b, w, uv)
+            }
         } else {
             let (p, polys, b, w, uv) = subdivide_catmull_clark(
                 &base_pos,
@@ -836,8 +859,9 @@ impl BaseCage {
         let mut colors = vec![skin_rgb; pos.len()];
 
         // Sculpt high-detail female layers OR subtle male glans/anus shading DIRECTLY on the body mesh!
-        let mucosa_weights = sculpt_native_pelvis(
+        let mucosa_weights = crate::pelvic_sculpt::sculpt_native_pelvis(
             &mut pos,
+            &indices,
             &base_normals,
             &mut colors,
             pf,
@@ -859,6 +883,7 @@ impl BaseCage {
             pelvic_kind,
             drive,
         );
+        let rest_skin_masks = skin_masks.clone();
         let rest_positions_out = pos.clone();
         let rest_heads = self.warped_heads(scale, crotch_base, h);
         let mut parents = [None; BONE_COUNT];
@@ -873,6 +898,7 @@ impl BaseCage {
             uvs,
             colors,
             skin_masks,
+            rest_skin_masks,
             bones,
             weights,
             indices,
@@ -957,21 +983,46 @@ fn build_cage_skeleton(pts: &[Vec3], h: f32, crotch_y: f32) -> HumanSkeleton {
     }
 }
 
+#[inline]
+const fn is_arm_bone(id: usize) -> bool {
+    id == HumanBone::ClavicleL as usize
+        || id == HumanBone::UpperArmL as usize
+        || id == HumanBone::ForearmL as usize
+        || id == HumanBone::HandL as usize
+        || id == HumanBone::ClavicleR as usize
+        || id == HumanBone::UpperArmR as usize
+        || id == HumanBone::ForearmR as usize
+        || id == HumanBone::HandR as usize
+}
+
 fn compute_cage_weights(
     pts: &[Vec3],
+    neighbors: &[Vec<u32>],
     skel: &HumanSkeleton,
     crotch_y: f32,
 ) -> (Vec<[u8; 4]>, Vec<[f32; 4]>) {
-    let mut bones = Vec::with_capacity(pts.len());
-    let mut weights = Vec::with_capacity(pts.len());
-    for &p in pts {
-        let side_gate = if p.x > 0.012 { 1i8 } else if p.x < -0.012 { -1i8 } else { 0i8 };
+    let nv = pts.len();
+    let mut full: Vec<[f32; BONE_COUNT]> = vec![[0.0f32; BONE_COUNT]; nv];
+    let hip_y = skel.bones[HumanBone::ThighL as usize].head.y;
+
+    for (vi, &p) in pts.iter().enumerate() {
+        let strip_arm = p.y < crotch_y + 0.16 && p.x.abs() < 0.22;
         let mut dists = [f32::MAX; BONE_COUNT];
         let mut least = f32::MAX;
         let mut nearest = 0usize;
         for (i, b) in skel.bones.iter().enumerate() {
+            // Strip A-pose arm/hand bone proximity leakage from torso/pelvis/thigh vertices
+            // so arm swings during Idle/Walk/Run never tug groin/hip vertices.
+            if strip_arm && is_arm_bone(i) {
+                continue;
+            }
             let bs = HumanBone::side(i as u8);
-            if side_gate != 0 && bs != 0 && bs != side_gate {
+            // Strict side separation for limbs (no discontinuous step at |x|=0.012:
+            // midline attenuation handles the smooth transition across x=0).
+            if bs == 1 && p.x < -0.002 {
+                continue;
+            }
+            if bs == -1 && p.x > 0.002 {
                 continue;
             }
             if (i == HumanBone::BreastL as usize || i == HumanBone::BreastR as usize) && p.z < 0.01 {
@@ -984,46 +1035,176 @@ fn compute_cage_weights(
                 nearest = i;
             }
         }
-        // Smooth pelvic-floor attenuation (NO hard cutoff!) keeps groin & inner
-        // thighs deforming silky-smoothly with zero vertical fin during Walk/Run.
-        let pel_lock = if p.y > crotch_y - 0.09 && p.y < crotch_y + 0.09 {
-            (1.0 - smoothstep(0.018, 0.058, p.x.abs()))
-                * (1.0 - smoothstep(0.040, 0.090, (p.y - crotch_y).abs()))
-        } else {
-            0.0
-        };
-        let give = 0.036;
-        let mut ranked: Vec<(u8, f32)> = dists
-            .iter()
-            .enumerate()
-            .filter(|&(_, &d)| d < f32::MAX * 0.5)
-            .map(|(i, &d)| {
-                let mut w = (-(d - least) / give).exp();
-                if i == HumanBone::ThighL as usize || i == HumanBone::ThighR as usize {
-                    w *= 1.0 - pel_lock;
-                } else if i == HumanBone::Pelvis as usize {
-                    w = w.max(pel_lock * 2.0);
+
+        // Anatomical diagonal inguinal crease (anterior) & gluteal fold (posterior):
+        // Above the crease -> Pelvis; below the crease -> ThighL/ThighR.
+        // Never pin inner-thigh vertices below `crotch_y - 0.015` to Pelvis!
+        let ax = p.x.abs();
+        let ant_t = smoothstep(-0.02, 0.04, p.z);
+        let y_inguinal = crotch_y + 0.006 + 0.88 * (ax - 0.020).max(0.0);
+        let y_gluteal = crotch_y - 0.006 + 0.36 * (ax - 0.020).max(0.0);
+        let y_crease = y_gluteal + (y_inguinal - y_gluteal) * ant_t;
+        // 0.0 well below crease (pure thigh), 1.0 well above crease (pelvis).
+        let above_crease = smoothstep(y_crease - 0.056, y_crease + 0.060, p.y);
+        // Smooth midline pelvic-floor lock (STRICTLY above crotch_y - 0.018!).
+        let midline_lock = (1.0 - smoothstep(0.006, 0.032, ax))
+            * smoothstep(crotch_y - 0.022, crotch_y + 0.004, p.y)
+            * (1.0 - smoothstep(hip_y + 0.04, hip_y + 0.12, p.y));
+
+        let give = 0.046;
+        let mut row = [0.0f32; BONE_COUNT];
+        let mut sum = 0.0f32;
+        for (i, &d) in dists.iter().enumerate() {
+            if d >= f32::MAX * 0.5 {
+                continue;
+            }
+            let mut w = (-(d - least) / give).exp();
+            if i == HumanBone::ThighL as usize || i == HumanBone::ThighR as usize {
+                // Smoothly taper thigh weight to 0 across the midline & above the inguinal crease.
+                let side_t = smoothstep(0.002, 0.024, ax);
+                let below_pelvis = 1.0 - above_crease * 0.92;
+                w *= side_t * below_pelvis * (1.0 - midline_lock);
+                // Below the crotch, inner thigh belongs clearly to its thigh bone.
+                if p.y < crotch_y - 0.018 {
+                    let leg_boost = smoothstep(crotch_y - 0.012, crotch_y - 0.060, p.y);
+                    w = w.max(leg_boost * side_t * 2.5);
                 }
-                (i as u8, w)
-            })
-            .filter(|&(_, w)| w > 1e-3)
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ranked.truncate(4);
-        if ranked.is_empty() {
-            bones.push([nearest as u8, 0, 0, 0]);
-            weights.push([1.0, 0.0, 0.0, 0.0]);
-            continue;
+            } else if i == HumanBone::Pelvis as usize {
+                if p.y < crotch_y - 0.045 {
+                    w *= 1.0 - smoothstep(crotch_y - 0.030, crotch_y - 0.085, p.y);
+                }
+                w = w.max(midline_lock * 2.5);
+            }
+            if w > 1e-4 {
+                row[i] = w;
+                sum += w;
+            }
         }
-        let sum: f32 = ranked.iter().map(|r| r.1).sum::<f32>().max(1e-6);
+        if sum <= 1e-6 {
+            row[nearest] = 1.0;
+        } else {
+            let inv = 1.0 / sum;
+            for v in &mut row {
+                *v *= inv;
+            }
+        }
+        full[vi] = row;
+    }
+
+    // Topological mesh Laplacian diffusion over the cage graph:
+    // 14 passes body-wide and 18 passes across the widened hip/groin/inguinal-crease band
+    // guarantees C1-smooth, manifold-aligned weights with zero sharp diagonal crease folds
+    // while strictly preserving left/right limb isolation and arm-bone stripping.
+    let mut next = full.clone();
+    for pass in 0..18 {
+        for vi in 0..nv {
+            let p = pts[vi];
+            let in_hip_band = p.y > crotch_y - 0.18 && p.y < hip_y + 0.18;
+            if pass >= 14 && !in_hip_band {
+                next[vi] = full[vi];
+                continue;
+            }
+            let nbrs = &neighbors[vi];
+            if nbrs.is_empty() {
+                next[vi] = full[vi];
+                continue;
+            }
+            // Extra-smooth diffusion across the diagonal inguinal crease (|x| 1.5..4.5 cm).
+            let ax = p.x.abs();
+            let in_inguinal = in_hip_band && ax >= 0.014 && ax <= 0.052;
+            let alpha = if in_inguinal {
+                0.65f32
+            } else if in_hip_band {
+                0.58f32
+            } else {
+                0.35f32
+            };
+            let inv_deg = 1.0 / nbrs.len() as f32;
+            let mut row = [0.0f32; BONE_COUNT];
+            for b in 0..BONE_COUNT {
+                let mut avg = 0.0f32;
+                for &ni in nbrs {
+                    avg += full[ni as usize][b];
+                }
+                row[b] = full[vi][b] * (1.0 - alpha) + (avg * inv_deg) * alpha;
+            }
+            // Keep lower-torso/pelvis/thigh vertices strictly free of arm-bone leakage.
+            if p.y < crotch_y + 0.16 && ax < 0.22 {
+                for b in 0..BONE_COUNT {
+                    if is_arm_bone(b) {
+                        row[b] = 0.0;
+                    }
+                }
+            }
+            // Enforce strict left/right limb barrier so ThighL never leaks onto right leg & vice versa.
+            if p.x > 0.004 {
+                for b in 0..BONE_COUNT {
+                    if HumanBone::side(b as u8) == -1 {
+                        row[b] = 0.0;
+                    }
+                }
+            } else if p.x < -0.004 {
+                for b in 0..BONE_COUNT {
+                    if HumanBone::side(b as u8) == 1 {
+                        row[b] = 0.0;
+                    }
+                }
+            }
+            // Reinforce midline pelvic core during the first 8 passes, then let the final
+            // 10 hip-band diffusion passes feather the diagonal inguinal crease smoothly.
+            if pass < 8
+                && ax < 0.022
+                && p.y >= crotch_y - 0.008
+                && p.y <= crotch_y + 0.078
+                && p.z > -0.055
+            {
+                let lock = (1.0 - smoothstep(0.006, 0.022, ax))
+                    * smoothstep(crotch_y - 0.008, crotch_y + 0.010, p.y)
+                    * 0.45;
+                row[HumanBone::Pelvis as usize] += lock;
+                row[HumanBone::ThighL as usize] *= 1.0 - lock;
+                row[HumanBone::ThighR as usize] *= 1.0 - lock;
+            }
+            let sum: f32 = row.iter().sum();
+            if sum > 1e-6 {
+                let inv = 1.0 / sum;
+                for v in &mut row {
+                    *v *= inv;
+                }
+            } else {
+                row = full[vi];
+            }
+            next[vi] = row;
+        }
+        core::mem::swap(&mut full, &mut next);
+    }
+
+    let mut bones = Vec::with_capacity(nv);
+    let mut weights = Vec::with_capacity(nv);
+    for row in &full {
+        let mut ranked: [(u8, f32); BONE_COUNT] = core::array::from_fn(|i| (i as u8, row[i]));
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut ids = [ranked[0].0; 4];
         let mut ws = [0.0f32; 4];
-        for (k, &(bi, w)) in ranked.iter().enumerate() {
-            ids[k] = bi;
-            ws[k] = w / sum;
+        let mut sum = 0.0f32;
+        for k in 0..4 {
+            if ranked[k].1 > 1e-4 {
+                ids[k] = ranked[k].0;
+                ws[k] = ranked[k].1;
+                sum += ranked[k].1;
+            }
         }
-        bones.push(ids);
-        weights.push(ws);
+        if sum <= 1e-6 {
+            bones.push([0, 0, 0, 0]);
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        } else {
+            let inv = 1.0 / sum;
+            for w in &mut ws {
+                *w *= inv;
+            }
+            bones.push(ids);
+            weights.push(ws);
+        }
     }
     (bones, weights)
 }
@@ -1286,8 +1467,10 @@ fn refine_red_green_skinned(
             break;
         }
     }
-    let mut mid_idx: HashMap<(u32, u32), u32> = HashMap::with_capacity(marked.len());
-    for &ek in &marked {
+    let mut marked_sorted: Vec<(u32, u32)> = marked.into_iter().collect();
+    marked_sorted.sort_unstable();
+    let mut mid_idx: HashMap<(u32, u32), u32> = HashMap::with_capacity(marked_sorted.len());
+    for ek in marked_sorted {
         let vid = positions.len() as u32;
         positions.push(0.5 * (positions[ek.0 as usize] + positions[ek.1 as usize]));
         uvs.push([
@@ -1323,411 +1506,6 @@ fn refine_red_green_skinned(
         }
     }
     *indices = next_idx;
-}
-
-/// Pure-Rust watertight manifold extrusion of a connected polygon island
-/// into a smooth ringed tube capped cleanly at `cap_center`.
-///
-/// Preserves exact outward winding and `wt = (0, 0)` across all rings so
-/// subsequent Catmull-Clark subdivision smooths the body-to-anatomy transition
-/// seamlessly with zero patching.
-#[allow(clippy::too_many_arguments)]
-fn extrude_quad_island(
-    verts: &mut Vec<Vec3>,
-    polys: &mut Vec<Vec<u32>>,
-    bones: &mut Vec<[u8; 4]>,
-    weights: &mut Vec<[f32; 4]>,
-    uvs: &mut Vec<[f32; 2]>,
-    island_faces: &HashSet<usize>,
-    rings: &[(Vec3, Vec3, Vec3, f32, f32, f32)],
-    cap_center: Vec3,
-) {
-    if island_faces.is_empty() || rings.is_empty() {
-        return;
-    }
-    // Collect directed boundary edges whose reverse edge is not inside the island.
-    let mut directed: HashSet<(u32, u32)> = HashSet::new();
-    for &fi in island_faces {
-        let f = &polys[fi];
-        let m = f.len();
-        for i in 0..m {
-            directed.insert((f[i], f[(i + 1) % m]));
-        }
-    }
-    let mut next_map: HashMap<u32, u32> = HashMap::new();
-    let mut bnd_edges = Vec::new();
-    for &(a, b) in &directed {
-        if !directed.contains(&(b, a)) {
-            if next_map.insert(a, b).is_some() {
-                // Non-simple boundary; bail safely without mutating.
-                return;
-            }
-            bnd_edges.push((a, b));
-        }
-    }
-    if bnd_edges.len() < 4 {
-        return;
-    }
-    // Chain directed boundary edges into one closed ordered vertex loop.
-    let start = bnd_edges[0].0;
-    let mut loop_v = Vec::with_capacity(bnd_edges.len());
-    let mut cur = start;
-    for _ in 0..bnd_edges.len() {
-        loop_v.push(cur);
-        let Some(&nxt) = next_map.get(&cur) else {
-            return;
-        };
-        cur = nxt;
-        if cur == start {
-            break;
-        }
-    }
-    if loop_v.len() != bnd_edges.len() || cur != start {
-        return;
-    }
-    let k = loop_v.len();
-
-    // Compute island centroid & align each boundary vertex's polar angle in ring 0's (u, v) frame.
-    let centroid = loop_v.iter().map(|&vi| verts[vi as usize]).sum::<Vec3>() / k as f32;
-    let (_, u0, v0, _, _, _) = rings[0];
-    let phis: Vec<f32> = loop_v
-        .iter()
-        .map(|&vi| {
-            let d = verts[vi as usize] - centroid;
-            d.dot(v0).atan2(d.dot(u0))
-        })
-        .collect();
-
-    // Remove the replaced host island faces (keep ordering clean).
-    let mut kept = Vec::with_capacity(polys.len() - island_faces.len());
-    for (fi, f) in polys.drain(..).enumerate() {
-        if !island_faces.contains(&fi) {
-            kept.push(f);
-        }
-    }
-    *polys = kept;
-
-    // Emit smooth anatomical rings with clean cylindrical strip UVs inside `[0.52..0.98] x [0.46..0.52]`.
-    let tau = core::f32::consts::TAU;
-    let n_rings = rings.len().max(1) as f32;
-    let mut prev_ring = loop_v;
-    for (ri, &(c, u, v, rx, ry, raphe)) in rings.iter().enumerate() {
-        let vt = 0.46 + 0.055 * ((ri as f32 + 1.0) / (n_rings + 1.0));
-        let mut cur_ring = Vec::with_capacity(k);
-        for &phi in &phis {
-            let (sp, cp) = phi.sin_cos();
-            let sp2 = sp * sp;
-            let p = c + u * (rx * cp) + v * (ry * sp - raphe * sp * sp2);
-            let id = verts.len() as u32;
-            verts.push(p);
-            uvs.push([0.52 + 0.46 * (phi / tau + 0.5).clamp(0.0, 1.0), vt]);
-            bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
-            weights.push([1.0, 0.0, 0.0, 0.0]);
-            cur_ring.push(id);
-        }
-        for i in 0..k {
-            let j = (i + 1) % k;
-            // Same edge direction (prev[i] -> prev[j]) as deleted island preserves outward winding!
-            polys.push(vec![prev_ring[i], prev_ring[j], cur_ring[j], cur_ring[i]]);
-        }
-        prev_ring = cur_ring;
-    }
-
-    // Cap the tip cleanly with a single center vertex (Catmull-Clark smooths it seamlessly).
-    let cap_id = verts.len() as u32;
-    verts.push(cap_center);
-    uvs.push([0.75, 0.518]);
-    bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
-    weights.push([1.0, 0.0, 0.0, 0.0]);
-    for i in 0..k {
-        let j = (i + 1) % k;
-        polys.push(vec![prev_ring[i], prev_ring[j], cap_id]);
-    }
-}
-
-/// Topologically extrudes realistic resting/aroused male shaft + coronal ridge
-/// + glans + hanging bilateral scrotum straight from the CC0 pelvic quads!
-///
-/// Uses canonical vertex-disjoint CC0 polygon pairs (`[3439, 8656]` for the
-/// shaft root and `[3502, 8719]` for the scrotum root) whenever `polys.len() == 10_590`
-/// so every male archetype and blend deterministically receives both structures.
-#[allow(clippy::too_many_arguments)]
-fn extrude_male_genitalia(
-    verts: &mut Vec<Vec3>,
-    polys: &mut Vec<Vec<u32>>,
-    bones: &mut Vec<[u8; 4]>,
-    weights: &mut Vec<[f32; 4]>,
-    uvs: &mut Vec<[f32; 2]>,
-    crotch_y: f32,
-    pelvis_z: f32,
-    sc: f32,
-    drive: &PelvicTissueDrive,
-    params: PelvicAnatomyParams,
-) -> Option<(Vec3, f32, f32)> {
-    const CANONICAL_POLY_COUNT: usize = 10_590;
-    const CANONICAL_SHAFT_FACES: [usize; 2] = [3439, 8656];
-    const CANONICAL_SCROTUM_FACES: [usize; 2] = [3502, 8719];
-
-    let poly_center = |f: &[u32], vs: &[Vec3]| -> Vec3 {
-        f.iter().map(|&vi| vs[vi as usize]).sum::<Vec3>() / f.len().max(1) as f32
-    };
-    let eng = drive.sanitized().engorgement;
-    let ap = params.sanitized();
-
-    // Capture canonical vertex-disjoint scrotum polygon signatures BEFORE shaft extrusion mutates `polys`.
-    let (shaft_faces, scro_vert_sigs): (HashSet<usize>, Option<[Vec<u32>; 2]>) =
-        if polys.len() == CANONICAL_POLY_COUNT {
-            (
-                HashSet::from(CANONICAL_SHAFT_FACES),
-                Some([
-                    polys[CANONICAL_SCROTUM_FACES[0]].clone(),
-                    polys[CANONICAL_SCROTUM_FACES[1]].clone(),
-                ]),
-            )
-        } else {
-            let mut shaft_cands: Vec<(usize, f32)> = polys
-                .iter()
-                .enumerate()
-                .filter_map(|(fi, f)| {
-                    let c = poly_center(f, verts);
-                    if c.x.abs() < 0.028 * sc
-                        && c.y > crotch_y + 0.015 * sc
-                        && c.y < crotch_y + 0.072 * sc
-                        && c.z > pelvis_z + 0.042 * sc
-                    {
-                        let target = vec3(0.0, crotch_y + 0.042 * sc, pelvis_z + 0.085 * sc);
-                        Some((fi, c.distance_squared(target)))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            shaft_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-            (shaft_cands.iter().take(2).map(|&(fi, _)| fi).collect(), None)
-        };
-
-    let mut glans_info = None;
-    if shaft_faces.len() == 2 {
-        // Compute exact root center right on the selected quads' surface.
-        let root_pts: Vec<Vec3> = shaft_faces
-            .iter()
-            .flat_map(|&fi| polys[fi].iter().map(|&vi| verts[vi as usize]))
-            .collect();
-        let root_c = root_pts.iter().copied().sum::<Vec3>() / root_pts.len() as f32;
-        let len = (0.128 + 0.062 * eng) * ap.length_scale * sc;
-        let r_base = (0.0275 + 0.0065 * eng) * ap.girth_scale * sc;
-        let hang = ap.hang_drop;
-        let fs = (ap.foreskin * (1.0 - 0.75 * eng)).clamp(0.0, 1.0);
-
-        // Smooth natural downward-draping hang curve (resting) -> lifted (aroused),
-        // with anterior clearance so the fuller shaft clears the scrotum cleanly.
-        let p0 = root_c;
-        let p1 = root_c + vec3(0.0, (-0.16 + 0.44 * eng) * len, (0.38 + 0.14 * eng) * len);
-        let p2 = root_c + vec3(0.0, (-0.64 * hang + 1.04 * eng) * len, (0.42 + 0.48 * eng) * len);
-        let p3 = root_c + vec3(0.0, (-1.04 * hang + 1.48 * eng) * len, (0.32 + 0.76 * eng) * len);
-        let bezier = |t: f32| -> (Vec3, Vec3) {
-            let u = 1.0 - t;
-            let pos = p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
-            let tan = (p1 - p0) * (3.0 * u * u)
-                + (p2 - p1) * (6.0 * u * t)
-                + (p3 - p2) * (3.0 * t * t);
-            (pos, tan.normalize_or(vec3(0.0, -0.7, 0.7)))
-        };
-
-        // 9 anatomical rings blended continuously between exposed glans (`fs=0.0`)
-        // and intact prepuce sheath (`fs=1.0`, naturally retracting with engorgement).
-        let exposed: [(f32, f32, f32); 9] = [
-            (0.05, 1.24, 1.18),
-            (0.20, 1.04, 1.02),
-            (0.38, 1.01, 1.00),
-            (0.54, 0.99, 0.98),
-            (0.66, 0.96, 0.96),
-            (0.73, 0.88, 0.89), // coronal sulcus
-            (0.80, 1.18, 1.15), // coronal ridge
-            (0.90, 0.96, 0.94), // mid-glans
-            (0.97, 0.54, 0.52), // glans taper
-        ];
-        let intact: [(f32, f32, f32); 9] = [
-            (0.05, 1.24, 1.18),
-            (0.20, 1.05, 1.03),
-            (0.38, 1.03, 1.02),
-            (0.54, 1.03, 1.02),
-            (0.66, 1.04, 1.03),
-            (0.75, 1.06, 1.05), // smooth prepuce sleeve over sulcus
-            (0.85, 1.05, 1.04), // prepuce body over glans
-            (0.94, 0.84, 0.82), // foreskin taper
-            (1.00, 0.42, 0.40), // preputial tip
-        ];
-        let mut rings = Vec::with_capacity(exposed.len());
-        for (&(t0, rx0, ry0), &(t1, rx1, ry1)) in exposed.iter().zip(&intact) {
-            let t = t0 + (t1 - t0) * fs;
-            let rx_m = rx0 + (rx1 - rx0) * fs;
-            let ry_m = ry0 + (ry1 - ry0) * fs;
-            let (c, tan) = bezier(t);
-            let u_ax = Vec3::X;
-            let v_ax = tan.cross(u_ax).normalize_or(Vec3::Z);
-            rings.push((c, u_ax, v_ax, r_base * rx_m, r_base * ry_m, 0.0));
-        }
-        let (tip_p, tip_t) = bezier(1.0);
-        let cap_center = tip_p + tip_t * ((0.004 + 0.006 * fs) * sc);
-        glans_info = Some((bezier(0.88).0, r_base * 1.45, 1.0 - 0.88 * fs));
-
-        extrude_quad_island(verts, polys, bones, weights, uvs, &shaft_faces, &rings, cap_center);
-    }
-
-    // 2. Locate the 2 symmetric inferior scrotal quads deterministically by saved canonical signature.
-    let scro_faces: HashSet<usize> = if let Some(sigs) = scro_vert_sigs {
-        polys
-            .iter()
-            .enumerate()
-            .filter_map(|(fi, f)| (f == &sigs[0] || f == &sigs[1]).then_some(fi))
-            .collect()
-    } else {
-        let mut scro_cands: Vec<(usize, f32)> = polys
-            .iter()
-            .enumerate()
-            .filter_map(|(fi, f)| {
-                let c = poly_center(f, verts);
-                if c.x.abs() < 0.036 * sc
-                    && c.y > crotch_y - 0.025 * sc
-                    && c.y < crotch_y + 0.034 * sc
-                    && c.z > pelvis_z - 0.022 * sc
-                    && c.z < pelvis_z + 0.056 * sc
-                {
-                    let target = vec3(0.0, crotch_y + 0.002 * sc, pelvis_z + 0.018 * sc);
-                    Some((fi, c.distance_squared(target)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        scro_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-        scro_cands.iter().take(2).map(|&(fi, _)| fi).collect()
-    };
-
-    if scro_faces.len() == 2 {
-        let scro_pts: Vec<Vec3> = scro_faces
-            .iter()
-            .flat_map(|&fi| polys[fi].iter().map(|&vi| verts[vi as usize]))
-            .collect();
-        let scro_c = scro_pts.iter().copied().sum::<Vec3>() / scro_pts.len() as f32;
-        let ss = ap.scrotum_scale;
-        let drop = (0.072 - 0.014 * eng) * ss * sc;
-        let z_fwd = 0.022 * sc;
-        let u_ax = Vec3::X;
-        let v_ax = Vec3::Z;
-        let rings = [
-            (scro_c + vec3(0.0, -0.16 * drop, 0.45 * z_fwd), u_ax, v_ax, 0.032 * ss * sc, 0.027 * ss * sc, 0.002 * ss * sc),
-            (scro_c + vec3(0.0, -0.44 * drop, 0.90 * z_fwd), u_ax, v_ax, 0.041 * ss * sc, 0.033 * ss * sc, 0.004 * ss * sc),
-            (scro_c + vec3(0.0, -0.76 * drop, 1.00 * z_fwd), u_ax, v_ax, 0.039 * ss * sc, 0.031 * ss * sc, 0.005 * ss * sc),
-            (scro_c + vec3(0.0, -0.95 * drop, 0.80 * z_fwd), u_ax, v_ax, 0.024 * ss * sc, 0.019 * ss * sc, 0.003 * ss * sc),
-        ];
-        let cap_center = scro_c + vec3(0.0, -1.03 * drop, 0.72 * z_fwd);
-        extrude_quad_island(verts, polys, bones, weights, uvs, &scro_faces, &rings, cap_center);
-    }
-
-    glans_info
-}
-
-/// Sculpts high-detail native **Female** vulvar anatomy (mons, majora, minora,
-/// hood/glans, deep vestibule/introitus, perineum, anus) OR subtle **Male**
-/// glans/anus finish directly onto the unified mesh (ZERO patching!).
-#[allow(clippy::too_many_arguments)]
-fn sculpt_native_pelvis(
-    pos: &mut [Vec3],
-    normals: &[Vec3],
-    colors: &mut [[f32; 3]],
-    pf: Vec3,
-    sc: f32,
-    kind: PelvicAnatomyKind,
-    drive: &PelvicTissueDrive,
-    base_col: [f32; 3],
-    glans_info: Option<(Vec3, f32, f32)>,
-) -> Vec<f32> {
-    let mut mucosa_weights = vec![0.0f32; pos.len()];
-    if kind == PelvicAnatomyKind::Neutral {
-        return mucosa_weights;
-    }
-    let d = drive.sanitized();
-    let eng = d.engorgement;
-    let perf = d.perfusion;
-    let out_ax = vec3(0.0, -0.82, 0.57).normalize();
-    let z_ax = vec3(0.0, 0.57, 0.82).normalize();
-    let g2 = |u: f32, s: f32| (-(u * u) / (2.0 * s * s).max(1e-6)).exp();
-
-    for i in 0..pos.len() {
-        let p = pos[i];
-        let rel = p - pf;
-        if rel.x.abs() > 0.072 * sc || rel.y.abs() > 0.14 * sc || rel.z.abs() > 0.18 * sc {
-            continue;
-        }
-        let n = normals[i];
-        let lx = rel.x / sc;
-        let lz = rel.dot(z_ax) / sc;
-        let mut shift_out = 0.0f32;
-        let mut mucosa = 0.0f32;
-
-        match kind {
-            PelvicAnatomyKind::Neutral => {}
-            PelvicAnatomyKind::Female => {
-                if n.dot(out_ax) < -0.25 && rel.z < 0.02 * sc {
-                    continue;
-                }
-                let ax = lx.abs();
-                // Full rounded mons pubis cushion tapering seamlessly into abdomen.
-                let mons = 0.014 * g2(ax, 0.032) * g2(lz - 0.056, 0.028);
-                // Plump curved labia majora wrapping from anterior commissure to fourchette.
-                let maj_curve = 0.0155 * (1.0 - 0.25 * ((lz - 0.008) / 0.042).powi(2)).max(0.4);
-                let maj_env = g2(lz - 0.006, 0.034);
-                let majora = (0.016 + 0.003 * eng) * maj_env * g2(ax - maj_curve, 0.0092);
-                // Distinct delicate inner labia minora ridges curling into the hood.
-                let min_env = g2(lz - 0.006, 0.022);
-                let minora = (0.010 + 0.0035 * eng + 0.0015 * perf) * min_env * g2(ax - 0.0050, 0.0032);
-                // Clitoral hood & distinct small glans crowning the anterior commissure.
-                let hood = (0.0085 + 0.0022 * eng) * g2(ax, 0.0065) * g2(lz - 0.027, 0.0072);
-                let glans = (0.0045 + 0.0018 * eng) * g2(ax, 0.0028) * g2(lz - 0.022, 0.0035);
-                // Deep recessed vertical vulvar cleft, vestibule & introitus.
-                let cleft = -0.016 * g2(ax, 0.0032) * g2(lz - 0.002, 0.026);
-                let intro = -0.012 * g2(ax, 0.0045) * g2(lz + 0.009, 0.0085);
-                // Distinct posterior anal recess behind smooth perineal body.
-                let anus = -0.010 * g2(ax, 0.0062) * g2(lz + 0.044, 0.0068);
-                let env = (1.0 - smoothstep(0.038, 0.062, ax))
-                    * (1.0 - smoothstep(0.056, 0.092, lz.abs()));
-                shift_out = (mons + majora + minora + hood + glans + cleft + intro + anus) * env;
-                mucosa = ((min_env * g2(ax, 0.009) * 0.85)
-                    + g2(ax, 0.007) * g2(lz + 0.044, 0.008) * 0.50)
-                    * env;
-            }
-            PelvicAnatomyKind::Male => {
-                // Real shaft + coronal ridge + glans + scrotum are ALREADY topologically extruded!
-                // Add only the subtle posterior anal recess + soft glans warmth.
-                let ax = lx.abs();
-                let anus_env = 1.0 - smoothstep(0.015, 0.030, ax);
-                let anus = -0.009 * g2(ax, 0.0065) * g2(lz + 0.044, 0.0070) * anus_env;
-                shift_out = anus;
-                let glans_tint = if let Some((gc, gr, vis)) = glans_info {
-                    0.42 * vis * g2(p.distance(gc), gr)
-                } else {
-                    0.0
-                };
-                mucosa = glans_tint + g2(ax, 0.007) * g2(lz + 0.044, 0.008) * 0.45 * anus_env;
-            }
-        }
-
-        if shift_out.abs() > 1e-6 {
-            pos[i] += out_ax * (shift_out * sc);
-        }
-        if mucosa > 0.01 {
-            let s = mucosa.clamp(0.0, 0.88);
-            mucosa_weights[i] = s;
-            colors[i] = [
-                (base_col[0] * (1.0 - 0.05 * s) + 0.09 * s).clamp(0.0, 1.0),
-                (base_col[1] * (1.0 - 0.34 * s)).clamp(0.0, 1.0),
-                (base_col[2] * (1.0 - 0.26 * s)).clamp(0.0, 1.0),
-            ];
-        }
-    }
-    mucosa_weights
 }
 
 /// Classifies every vertex into a 17-region `foreplay-skin` zone plus a
@@ -1899,6 +1677,236 @@ fn classify_skin_masks(
     out
 }
 
+/// Canonical male control-cage topology (positions, polys, bones, weights, uvs)
+/// generated once from `BaseCage::builtin_ref()` for `FastSubdStencil::builtin_male()`.
+pub(crate) fn canonical_male_cage_topology() -> (
+    usize,
+    Vec<Vec<u32>>,
+    Vec<[u8; 4]>,
+    Vec<[f32; 4]>,
+) {
+    let cage = BaseCage::builtin_ref();
+    let mut base_pos = cage.rest_positions.clone();
+    let mut base_polys = cage.polys.clone();
+    let mut base_bones = cage.bones.clone();
+    let mut base_weights = cage.weights.clone();
+    let h_base = cage.height;
+    let crotch_base = cage.crotch_y;
+    let sc_base = h_base / 1.72;
+    let mut base_uvs = compute_base_uvs(&base_pos, h_base, crotch_base, sc_base);
+    let pel_z_base = {
+        let (mut zmin, mut zmax) = (f32::MAX, f32::MIN);
+        for p in &base_pos {
+            if p.x.abs() < 0.015 && (p.y - crotch_base).abs() < 0.025 {
+                zmin = zmin.min(p.z);
+                zmax = zmax.max(p.z);
+            }
+        }
+        if zmax > zmin { 0.5 * (zmin + zmax) } else { 0.0 }
+    };
+    let _ = crate::pelvic_sculpt::extrude_male_genitalia(
+        &mut base_pos,
+        &mut base_polys,
+        &mut base_bones,
+        &mut base_weights,
+        &mut base_uvs,
+        crotch_base,
+        pel_z_base,
+        sc_base,
+        &PelvicTissueDrive::default(),
+        PelvicAnatomyParams::default(),
+    );
+    (base_pos.len(), base_polys, base_bones, base_weights)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DualQuat {
+    qr: Vec4,
+    qd: Vec4,
+    t: Vec3,
+}
+
+impl DualQuat {
+    const IDENTITY: Self = Self {
+        qr: Vec4::W,
+        qd: Vec4::ZERO,
+        t: Vec3::ZERO,
+    };
+
+    #[inline]
+    fn from_rot_trans(qr: Quat, t: Vec3) -> Self {
+        let qd = Vec4::new(
+            0.5 * (t.x * qr.w + t.y * qr.z - t.z * qr.y),
+            0.5 * (-t.x * qr.z + t.y * qr.w + t.z * qr.x),
+            0.5 * (t.x * qr.y - t.y * qr.x + t.z * qr.w),
+            0.5 * (-t.x * qr.x - t.y * qr.y - t.z * qr.z),
+        );
+        Self {
+            qr: Vec4::from(qr),
+            qd,
+            t,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HipPsdState {
+    flex_l: f32,
+    flex_r: f32,
+    abduct_l: f32,
+    abduct_r: f32,
+    pelvis_q: Quat,
+    hip_y: f32,
+    sc: f32,
+}
+
+impl HipPsdState {
+    #[inline]
+    fn from_pose(rest_heads: &[Vec3; BONE_COUNT], pose: &HumanPose) -> Self {
+        let dir_l = pose.local_rot[HumanBone::ThighL as usize] * Vec3::NEG_Y;
+        let dir_r = pose.local_rot[HumanBone::ThighR as usize] * Vec3::NEG_Y;
+        let flex_l = dir_l.z.max(0.0);
+        let flex_r = dir_r.z.max(0.0);
+        let abduct_l = dir_l.x.max(0.0);
+        let abduct_r = (-dir_r.x).max(0.0);
+        let hip_y = rest_heads[HumanBone::Pelvis as usize].y;
+        let sc = (hip_y / 0.88).clamp(0.65, 1.35);
+        Self {
+            flex_l,
+            flex_r,
+            abduct_l,
+            abduct_r,
+            pelvis_q: pose.local_rot[HumanBone::Pelvis as usize].normalize(),
+            hip_y,
+            sc,
+        }
+    }
+}
+
+#[inline]
+fn compute_bone_dqs(
+    rest_heads: &[Vec3; BONE_COUNT],
+    parents: &[Option<u8>; BONE_COUNT],
+    pose: &HumanPose,
+) -> ([DualQuat; BONE_COUNT], [Mat3; BONE_COUNT]) {
+    let mut world_q = [Quat::IDENTITY; BONE_COUNT];
+    let mut world_p = [Vec3::ZERO; BONE_COUNT];
+    let mut dqs = [DualQuat::IDENTITY; BONE_COUNT];
+    let mut mats = [Mat3::IDENTITY; BONE_COUNT];
+    for i in 0..BONE_COUNT {
+        if let Some(par) = parents[i] {
+            let p = par as usize;
+            world_q[i] = (world_q[p] * pose.local_rot[i]).normalize();
+            world_p[i] = world_p[p] + world_q[p] * (rest_heads[i] - rest_heads[p]);
+        } else {
+            world_q[i] = pose.local_rot[i].normalize();
+            world_p[i] = rest_heads[i] + pose.root_offset;
+        }
+        let m = Mat3::from_quat(world_q[i]);
+        let t = world_p[i] - m * rest_heads[i];
+        dqs[i] = DualQuat::from_rot_trans(world_q[i], t);
+        mats[i] = m;
+    }
+    (dqs, mats)
+}
+
+#[inline(always)]
+fn skin_vertex_dqs_psd(
+    p0: Vec3,
+    n0: Vec3,
+    ids: [u8; 4],
+    ws: [f32; 4],
+    dqs: &[DualQuat; BONE_COUNT],
+    mats: &[Mat3; BONE_COUNT],
+    hip_psd: &HipPsdState,
+) -> (Vec3, Vec3) {
+    // Physics-floor fast path: single-bone vertices (~65% of mesh) execute direct
+    // precomputed Mat3 FMA (`m * p0 + t`, `m * n0`) — skipping dual-quat blending,
+    // sqrt, and quaternion cross-products.
+    let bi0 = ids[0] as usize;
+    if ws[1] == 0.0 {
+        let m = mats[bi0];
+        let t = dqs[bi0].t;
+        return (m * p0 + t, m * n0);
+    }
+
+    let dq0 = dqs[bi0];
+    let ref_q = dq0.qr;
+    let w0 = ws[0];
+    let mut qr = ref_q * w0;
+    let mut qd = dq0.qd * w0;
+    let mut w_pel = if ids[0] == HumanBone::Pelvis as u8 { w0 } else { 0.0 };
+    let mut w_tl = if ids[0] == HumanBone::ThighL as u8 { w0 } else { 0.0 };
+    let mut w_tr = if ids[0] == HumanBone::ThighR as u8 { w0 } else { 0.0 };
+
+    for k in 1..4 {
+        let w = ws[k];
+        if w <= 0.0 {
+            break;
+        }
+        let bi = ids[k] as usize;
+        if bi == HumanBone::Pelvis as usize {
+            w_pel = w;
+        } else if bi == HumanBone::ThighL as usize {
+            w_tl = w;
+        } else if bi == HumanBone::ThighR as usize {
+            w_tr = w;
+        }
+        let dq = dqs[bi];
+        let s = if ref_q.dot(dq.qr) < 0.0 { -w } else { w };
+        qr += dq.qr * s;
+        qd += dq.qd * s;
+    }
+
+    let len_sq = qr.length_squared();
+    let (mut p, n) = if len_sq > 1e-12 {
+        let inv_len = len_sq.sqrt().recip();
+        qr *= inv_len;
+        qd *= inv_len;
+        // Kavan (2008) orthogonal projection: ensures exact unit dual-quaternion (`qr · qd = 0`).
+        qd -= qr * qr.dot(qd);
+        let qv = qr.truncate();
+        let qdv = qd.truncate();
+        let t = (qdv * qr.w - qv * qd.w + qv.cross(qdv)) * 2.0;
+        let q_rot = Quat::from_vec4(qr);
+        (q_rot * p0 + t, q_rot * n0)
+    } else {
+        (p0, n0)
+    };
+
+    // Analytical volume-preserving inguinal & gluteal PSD corrective:
+    // prevents deep hip flexion (>60 deg) and abduction from pinching the groin crease,
+    // while smoothly attenuating to 0 across the anterior midline/extrusion collar so
+    // the shaft/vulva collar never pulls into lateral shark-fin wings.
+    if w_pel > 0.04 && (w_tl > 0.04 || w_tr > 0.04) {
+        let blend_l = 4.0 * w_pel * w_tl;
+        let blend_r = 4.0 * w_pel * w_tr;
+        let flex_drive = blend_l * hip_psd.flex_l * hip_psd.flex_l
+            + blend_r * hip_psd.flex_r * hip_psd.flex_r;
+        let abd_drive = blend_l * hip_psd.abduct_l + blend_r * hip_psd.abduct_r;
+        let lat_gate = smoothstep(0.034 * hip_psd.sc, 0.072 * hip_psd.sc, p0.x.abs());
+        if lat_gate > 1e-4 && flex_drive > 1e-4 && p0.y < hip_psd.hip_y + 0.06 * hip_psd.sc {
+            let ant = smoothstep(-0.015 * hip_psd.sc, 0.045 * hip_psd.sc, p0.z);
+            let post = smoothstep(0.015 * hip_psd.sc, -0.055 * hip_psd.sc, p0.z);
+            let side_x = if p0.x >= 0.0 { 1.0 } else { -1.0 };
+            let local_push = vec3(
+                side_x * 0.006 * ant * flex_drive,
+                0.008 * ant * flex_drive - 0.005 * post * flex_drive,
+                0.014 * ant * flex_drive - 0.008 * post * flex_drive,
+            ) * (hip_psd.sc * lat_gate);
+            p += hip_psd.pelvis_q * local_push;
+        }
+        if lat_gate > 1e-4 && abd_drive > 1e-4 {
+            let side_x = if p0.x >= 0.0 { 1.0 } else { -1.0 };
+            let local_abd =
+                vec3(side_x * 0.004 * abd_drive, 0.004 * abd_drive, 0.0) * (hip_psd.sc * lat_gate);
+            p += hip_psd.pelvis_q * local_abd;
+        }
+    }
+
+    (p, n)
+}
+
 impl GrownHuman {
     #[must_use]
     pub fn topology_stats(&self) -> MeshTopologyStats {
@@ -1925,47 +1933,55 @@ impl GrownHuman {
         }
     }
 
+    /// Zero-allocation Dual-Quaternion Skinning + analytical hip/groin PSD into
+    /// caller-owned buffers `out_pos` and `out_nrm`.
+    ///
+    /// Performs **0 heap allocations** once `out_pos` and `out_nrm` have capacity
+    /// `>= self.positions.len()`.
+    pub fn pose_into(
+        &self,
+        pose: &HumanPose,
+        out_pos: &mut Vec<Vec3>,
+        out_nrm: &mut Vec<Vec3>,
+    ) {
+        let (dqs, mats) = compute_bone_dqs(&self.rest_heads, &self.parents, pose);
+        let hip_psd = HipPsdState::from_pose(&self.rest_heads, pose);
+        let n = self
+            .positions
+            .len()
+            .min(self.normals.len())
+            .min(self.bones.len())
+            .min(self.weights.len());
+        out_pos.resize(n, Vec3::ZERO);
+        out_nrm.resize(n, Vec3::Y);
+
+        let positions = &self.positions[..n];
+        let normals = &self.normals[..n];
+        let bones = &self.bones[..n];
+        let weights = &self.weights[..n];
+        let out_p = &mut out_pos[..n];
+        let out_n = &mut out_nrm[..n];
+
+        for i in 0..n {
+            let (p, nr) = skin_vertex_dqs_psd(
+                positions[i],
+                normals[i],
+                bones[i],
+                weights[i],
+                &dqs,
+                &mats,
+                &hip_psd,
+            );
+            out_p[i] = p;
+            out_n[i] = nr;
+        }
+    }
+
     #[must_use]
     pub fn posed(&self, pose: &HumanPose) -> (Vec<Vec3>, Vec<Vec3>) {
-        let mut world_q = [Quat::IDENTITY; BONE_COUNT];
-        let mut world_p = [Vec3::ZERO; BONE_COUNT];
-        for i in 0..BONE_COUNT {
-            if let Some(par) = self.parents[i] {
-                let p = par as usize;
-                world_q[i] = (world_q[p] * pose.local_rot[i]).normalize();
-                world_p[i] = world_p[p] + world_q[p] * (self.rest_heads[i] - self.rest_heads[p]);
-            } else {
-                world_q[i] = pose.local_rot[i].normalize();
-                world_p[i] = self.rest_heads[i] + pose.root_offset;
-            }
-        }
-        let xf: Vec<(Mat3, Vec3)> = (0..BONE_COUNT)
-            .map(|i| {
-                let m = Mat3::from_quat(world_q[i]);
-                (m, world_p[i] - m * self.rest_heads[i])
-            })
-            .collect();
-
         let mut pos = Vec::with_capacity(self.positions.len());
         let mut nrm = Vec::with_capacity(self.normals.len());
-        for i in 0..self.positions.len() {
-            let p0 = self.positions[i];
-            let n0 = self.normals[i];
-            let ids = self.bones[i];
-            let ws = self.weights[i];
-            let mut p = Vec3::ZERO;
-            let mut n = Vec3::ZERO;
-            for k in 0..4 {
-                let w = ws[k];
-                if w > 0.0 {
-                    let (m, t) = xf[ids[k] as usize];
-                    p += (m * p0 + t) * w;
-                    n += (m * n0) * w;
-                }
-            }
-            pos.push(p);
-            nrm.push(n.try_normalize().unwrap_or(n0));
-        }
+        self.pose_into(pose, &mut pos, &mut nrm);
         (pos, nrm)
     }
 

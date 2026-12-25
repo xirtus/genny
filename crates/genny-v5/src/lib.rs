@@ -19,6 +19,9 @@ pub mod glb_export;
 pub mod hair_groom;
 pub mod living;
 pub mod oral;
+pub mod pelvic_live;
+pub mod pelvic_sculpt;
+pub mod pelvis_qa;
 pub mod presets;
 pub mod retarget;
 pub mod skin_synth;
@@ -43,6 +46,8 @@ pub use glb_export::{
 pub use hair_groom::{FaceAndScalpGroom, HairColorPreset, HairMesh, HairStylePreset};
 pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
+pub use pelvic_live::{LivingPelvisRig, PelvicBusTargets, PelvicLiveDriver};
+pub use pelvis_qa::{PelvicQaReport, evaluate_pelvis_qa, standard_pelvis_stress_poses};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
 pub use retarget::{
     CoreJoint, CorePose, GennyInstinctRouter, mapped_bone_pairs, retarget_core_pose_to_human,

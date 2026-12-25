@@ -87,11 +87,36 @@ impl FastSubdStencil {
         CACHE.get_or_init(|| Self::from_cage(BaseCage::builtin_ref()))
     }
 
+    /// Returns the process-wide `OnceLock`-cached stencil for the canonical Male extruded cage.
+    #[must_use]
+    pub fn builtin_male() -> &'static Self {
+        static CACHE: OnceLock<FastSubdStencil> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let (nv, polys, bones, weights) = crate::cage::canonical_male_cage_topology();
+            Self::from_topology(nv, &polys, &bones, &weights)
+        })
+    }
+
     /// Precomputes the exact level-1 Catmull-Clark sparse CSR stencil from `cage`.
     #[must_use]
     pub fn from_cage(cage: &BaseCage) -> Self {
-        let nv = cage.rest_positions.len();
-        let nf = cage.polys.len();
+        Self::from_topology(
+            cage.rest_positions.len(),
+            &cage.polys,
+            &cage.bones,
+            &cage.weights,
+        )
+    }
+
+    /// Precomputes the exact level-1 Catmull-Clark sparse CSR stencil from raw cage topology.
+    #[must_use]
+    pub fn from_topology(
+        nv: usize,
+        in_polys: &[Vec<u32>],
+        in_bones: &[[u8; 4]],
+        in_weights: &[[f32; 4]],
+    ) -> Self {
+        let nf = in_polys.len();
 
         let mut face_ptr = Vec::with_capacity(nf + 1);
         face_ptr.push(0);
@@ -99,7 +124,7 @@ impl FastSubdStencil {
         let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nf * 2);
         let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); nv];
 
-        for (fi, f) in cage.polys.iter().enumerate() {
+        for (fi, f) in in_polys.iter().enumerate() {
             let m = f.len();
             for i in 0..m {
                 let v = f[i];
@@ -165,7 +190,7 @@ impl FastSubdStencil {
                 // (f_avg + 2 * r_avg + (n - 3) * p) / n
                 terms.push((v as u32, (nf_f - 3.0) / nf_f));
                 for &fi in inc_f {
-                    let f = &cage.polys[fi];
+                    let f = &in_polys[fi];
                     let w_f = inv_n2 / f.len() as f64;
                     for &u in f {
                         terms.push((u, w_f));
@@ -183,7 +208,7 @@ impl FastSubdStencil {
         }
 
         // Rows nv..nv+nf: face points (simple vertex centroid).
-        for f in &cage.polys {
+        for f in in_polys {
             if !f.is_empty() {
                 let w_f = 1.0 / f.len() as f64;
                 for &u in f {
@@ -201,7 +226,7 @@ impl FastSubdStencil {
                 terms.push((a, 0.25));
                 terms.push((b, 0.25));
                 for &fi in inc {
-                    let f = &cage.polys[fi];
+                    let f = &in_polys[fi];
                     let w_f = 0.25 / f.len() as f64;
                     for &u in f {
                         terms.push((u, w_f));
@@ -217,7 +242,7 @@ impl FastSubdStencil {
         // Output quad polygons and triangulation matching `subdivide_catmull_clark` + `triangulate_polys`.
         let mut polys = Vec::with_capacity(face_verts.len());
         let mut triangles = Vec::with_capacity(face_verts.len() * 6);
-        for (fi, f) in cage.polys.iter().enumerate() {
+        for (fi, f) in in_polys.iter().enumerate() {
             let m = f.len();
             let fp = fp_base + fi as u32;
             for i in 0..m {
@@ -233,13 +258,13 @@ impl FastSubdStencil {
         // matching `subdivide_catmull_clark` vertex-for-vertex.
         let mut bones = Vec::with_capacity(out_verts);
         let mut skin_weights = Vec::with_capacity(out_verts);
-        bones.extend_from_slice(&cage.bones);
-        skin_weights.extend_from_slice(&cage.weights);
+        bones.extend_from_slice(in_bones);
+        skin_weights.extend_from_slice(in_weights);
         let mut sk: Vec<([u8; 4], [f32; 4])> = Vec::with_capacity(8);
-        for f in &cage.polys {
+        for f in in_polys {
             sk.clear();
             for &v in f {
-                sk.push((cage.bones[v as usize], cage.weights[v as usize]));
+                sk.push((in_bones[v as usize], in_weights[v as usize]));
             }
             let (fb, fw) = avg_skin(&sk);
             bones.push(fb);
@@ -247,8 +272,8 @@ impl FastSubdStencil {
         }
         for &[a, b] in &edge_verts {
             let (eb, ew) = avg_skin(&[
-                (cage.bones[a as usize], cage.weights[a as usize]),
-                (cage.bones[b as usize], cage.weights[b as usize]),
+                (in_bones[a as usize], in_weights[a as usize]),
+                (in_bones[b as usize], in_weights[b as usize]),
             ]);
             bones.push(eb);
             skin_weights.push(ew);

@@ -1,0 +1,41 @@
+# Gap Ledger — `genny-v5-pelvis-audit`
+
+- **Audited:** `2026-12-25` @ `/Users/xmacbookm5/Projects/deluxeSoftware/genny` (`HEAD` = `9894702b06ac931cbe18d99f4269927d833b8530`)
+- **Target / Host:** `aarch64-apple-darwin` (macOS 27.0.1, Apple Silicon M-series, `--release`) — **Host-vs-Target Caveat:** Apple Silicon unified DRAM (`100–200 GB/s`) hides PCIe/NUMA transfer costs vs. discrete x86_64/Linux GPUs.
+- **Reference / Competitor:** High-end real-time digital humans (Unreal MetaHuman / Daz Genesis 9 + HD anatomy morphs / clinical anatomical references) & 120 Hz (`8.33 ms` total frame budget) physics floor.
+- **Overall Verdict:** `HOLD_P0`
+- **Truth Snapshot:** `4 VERIFIED · 3 PARTIAL · 0 UNVERIFIED · 3 FALSE_CLAIM`
+- **Open Counts:** `4 P0 · 6 P1 · 3 P2 · 3 SKIP_OBLIGATION`
+
+## 1. Reality & Claim Audit
+
+| Claim / Requirement | Truth State | Evidence (`file:line` / cmd / capture) | Notes |
+| --- | --- | --- | --- |
+| `genny-v5` builds watertight all-quad-derived meshes (`0` boundary, `0` non-manifold edges) across all 5 archetypes | `VERIFIED` | `cargo test --release -p genny-v5`; Female `46,082v / 92,160t / bnd=0`, Male `44,116v / 88,228t / bnd=0` | Topology watertightness holds, though geometric self-intersections & inversions are severe (`G1`, `G2`). |
+| Strict `MPL-2.0` vs `GPL-3.0-only` license boundary & `#![forbid(unsafe_code)]` | `VERIFIED` | Zero `MPL-2.0` crates depend on `genny-v5`/`genny-pelvis`/`foreplay-physiology`; `#![forbid(unsafe_code)]` in both `lib.rs` | License boundary intact. |
+| `PelvisPhysiologyPlugin` closed-loop hemodynamics (`0.0 L` blood loss, reversible pooling `<= 0.15 L`, stress suppression) | `VERIFIED` | `cargo test --release -p genny-pelvis` (`23/23` pass); `pool=0.1293L -> 0.0000L`, `lost=0.0000L` | Core ODE model clean and verified. |
+| `/rig/biped/anatomy` strict `RigClass::BipedAnatomy` cross-class isolation | `VERIFIED` | `crates/genny-pelvis/src/bus.rs:33-47`; rejects `BipedCore`, `BipedFace`, `Quadruped`, `Arachnid` with `RigError::ClassMismatch` | Not yet wired to `GrownHuman` in `genny-v5`. |
+| `genny-v5` smooth groin/inner-thigh skinning (`cage.rs:946`) | `FALSE_CLAIM` | Female `DeepSquat`: **651 inverted tris**, `165.9°` max dihedral, Cauchy-Green `[0.034..5.860]`; Male `DeepSquat`: **190 inv**, `179.6°` dihedral; knife-edge fins in `v5_pelvis_rigged_*.png` cols 4 & 6 | `pel_lock` pins inner-thigh skin below `crotch_y` (`y > crotch_y - 0.09`) to `Pelvis` + pure LBS with zero DQS/PSD. |
+| `genny-v5` clean native male anatomy extrusion (`cage.rs:1495-1630`) | `FALSE_CLAIM` | Male `Rest`: **257 tri-tri self-intersections**, **6 inverted tris**, `146.6°` max dihedral (`215–264` across all poses) | 6-vert loop extruded into oversized `1.24 * r_base` collar ring folds back into pubic skin. |
+| `genny-v5` integrated with `PelvisPhysiologyPlugin` & `/rig/biped/anatomy` bus | `PARTIAL` | `genny-pelvis` is `[dev-dependencies]` only; no `GrownHuman::apply_pelvic_drive_into()`; full rebuild `73–163 ms`; `LivingHuman::modulate_skin_masks` (`living.rs:220-260`) compounds destructively in-place | Needs zero-alloc live API + immutable rest skin masks. |
+| `genny-pelvis::PelvicBodyComposer` fold-free stretch & `0.0000mm` rim seam (`body_compose.rs:711`) | `FALSE_CLAIM` | `WideAbduction`=`322` inv (`38.95×` stretch), `DeepSquat`=`84` inv (`12.8×`); `true_rim_seam_max_mm` is algebraically `0.0`; `pelvis_integration.rs:1599` skips `== 0` check on extreme poses | Legacy patch composer is slow (`129.3 ms` p50) and visually broken on coarse MHR groins. |
+| `genny-v5` GLB export preserves rigged human, morphs, and PBR skin (`glb_export.rs`) | `PARTIAL` | Exports 21 core bones & 8 facial morphs only; `color_acc: None` strips `PelvicMucosa`/`Lips`/`Areola` (`glb_export.rs:930`) | Missing pelvic secondary joints, physiology morphs, and regional color preservation. |
+| Real-time 120 Hz performance benchmarks (`genny_v5 bench`) | `PARTIAL` | Omits `GrownHuman::posed()`, `build_human(Male)`, and `PelvicBodyComposer` (`BLIND_SPOT`) | `GrownHuman::posed()` Male p99 hits `10.64 ms` (> `8.33 ms` 120 Hz budget). |
+
+## 2. Prioritized Gap Queue
+
+| ID | Class | Sev | Gap | Impact | Unlock | Prob | Cost | EV | Route | Exact Close Proof | Status |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| `G1` | `REALITY` | `P0` | LBS groin collapse & 651 inverted tris (`cage.rs:924-985, 1922-1962`) | 5 | 5 | 4 | 2 | **50.0** | `kintsugi` | Geodesic/Laplacian hip weights + DQS + analytical groin/gluteal PSD; `0` inv tris, stretch in `[0.55..1.65]` across 6 poses + fresh renders | `OPEN` |
+| `G3` | `REALITY` | `P0` | No live pelvic physiology/bus API on `GrownHuman` & destructive `LivingHuman` mask drift (`living.rs:220-260`) | 5 | 5 | 5 | 3 | **41.7** | `kintsugi` | Zero-alloc `apply_pelvic_drive_into` (`<0.15 ms` p99), immutable `rest_skin_masks`, opt-in `PelvisPhysiologyPlugin` + `/rig/biped/anatomy` wiring in `genny-v5` | `OPEN` |
+| `G2` | `REALITY` | `P0` | Male rest-pose 257 self-intersections, 6 inv tris & `146.6°` pubic-collar fold-back (`cage.rs:1449-1630`) | 5 | 4 | 4 | 2 | **40.0** | `kintsugi` | Tangent-aligned collar & clean bilateral scrotum/glans extrusion; `0` self-intersections, `0` inv tris, `max_dihedral < 75°` across Rest + arousal | `OPEN` |
+| `G4` | `REALITY` | `P0` | `PelvicBodyComposer` `322` inv tris, `38.95×` stretch & tautological `0.0000mm` rim check (`body_compose.rs:711-731`) | 4 | 4 | 4 | 2 | **32.0** | `kintsugi` | Honest host-gap metric + fold-free damped deformation + deprecation notice in favor of watertight `genny-v5` | `OPEN` |
+| `G5` | `PERF_FLOOR` | `P1` | `GrownHuman::posed()` allocates `1.1 MB/frame` (`10.64 ms` p99 spike), Male skips `FastSubdStencil` (`BLIND_SPOT`) | 5 | 4 | 5 | 2 | **50.0** | `kintsugi` | Zero-alloc `pose_into` (`p99 <= 0.35 ms`), cached Male `FastSubdStencil`, added to `genny_v5 bench` | `OPEN` |
+| `G10` | `REALITY` | `P1` | Unwired geometry QA gate in `genny-v5` tests (`qa.rs` unused) | 5 | 4 | 5 | 2 | **50.0** | `kintsugi` | Wire ROI self-intersection, inverted-tri, dihedral & Cauchy-Green stretch gates into `v5_integration.rs` | `OPEN` |
+| `G8` | `PERF_FLOOR` | `P1` | `PelvicBodyComposer` `129.3 ms` p50 `O(V×T)` brute force & dead `binder`; `SubdCageSurfaceProvider` rebuilds `HashMap` every call | 4 | 3 | 5 | 2 | **30.0** | `kintsugi` | Precomputed rest bindings + CSR adjacency + cached CSR Catmull-Clark stencil (`<1.0 ms` / `<0.2 ms`) | `OPEN` |
+| `G6` | `PARITY` | `P1` | Female pelvic geometry (`154.7°` rest cliff) & indistinguishable 4-stage physiology sweep + global thigh glare | 5 | 4 | 4 | 3 | **26.7** | `amok` | Smooth sculpted majora/minora/hood/vestibule/perineal/anal contours (`<75°` dihedral), distinct 4-stage arousal/PF response, localized wetness + spectral SSS | `OPEN` |
+| `G7` | `PARITY` | `P1` | Male anatomical fidelity, penoscrotal web, bilateral scrotal sac, secondary rig/gravity/cremasteric + belly/thigh collision | 5 | 4 | 4 | 3 | **26.7** | `amok` | Sculpted coronal ridge/sulcus/meatus + penoscrotal web + bilateral scrotum + secondary rig/collision + `drive.perfusion` glans coupling | `OPEN` |
+| `G9` | `PARITY` | `P1` | GLB export drops pelvic secondary joints, physiology morphs & `COLOR_0` regional tints | 4 | 4 | 5 | 3 | **26.7** | `amok` | Export `COLOR_0` + pelvic physiology morph targets + optional secondary joints verified by `glb_export_s1` | `OPEN` |
+| `G13` | `MAX_POTENTIAL` | `P2` | Automated multi-angle visual + geometric ship-gate CLI (`genny-v5 qa-pelvis`) | 4 | 5 | 5 | 2 | **50.0** | `amok` | `genny_v5 qa-pelvis --out <dir>` enforcing hard geometry/perf budgets & writing labeled multi-angle contact sheets | `OPEN` |
+| `G11` | `MAX_POTENTIAL` | `P2` | 120 Hz zero-alloc unified living pelvis engine (`pose_into + apply_pelvic_drive_into + collision < 0.35 ms` p99) | 5 | 5 | 4 | 4 | **25.0** | `moonshot` | End-to-end `--release` bench + 6-pose Female/Male capture proving `<0.35 ms` p99, `0` allocs, `0` self-intersections, `0` inv tris | `OPEN` |
+| `G12` | `MAX_POTENTIAL` | `P2` | Spectral biophysical mucosa & multi-angle photorealistic studio renders across archetypes | 5 | 5 | 4 | 4 | **25.0** | `megawave` | Multi-angle close-ups with `BurleyDiffusionProfile` erythema & localized mucosal clearcoat | `OPEN` |

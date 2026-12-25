@@ -15,6 +15,7 @@
 
 use core::fmt;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use bevy_math::{Vec2, Vec3};
 
@@ -276,6 +277,658 @@ fn boundary_vertex_mask(vertex_count: usize, faces: &[Vec<u32>]) -> Vec<bool> {
         }
     }
     mask
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const SUBD_CACHE_MAX_ENTRIES: usize = 64;
+
+#[inline]
+fn fnv_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(FNV_PRIME)
+}
+
+#[inline]
+fn fnv_u32(h: u64, v: u32) -> u64 {
+    fnv_u64(h, u64::from(v))
+}
+
+fn canonicalize_creases(creases: &[(u32, u32, f32)]) -> Vec<(u32, u32, u32)> {
+    if creases.is_empty() {
+        return Vec::new();
+    }
+    let mut map: HashMap<(u32, u32), f32> = HashMap::with_capacity(creases.len());
+    for &(a, b, w) in creases {
+        if w > 0.0 && a != b {
+            map.insert(edge_key(a, b), w.clamp(0.0, 4.0));
+        }
+    }
+    let mut out: Vec<(u32, u32, u32)> = map
+        .into_iter()
+        .map(|((a, b), w)| (a, b, w.to_bits()))
+        .collect();
+    out.sort_unstable_by_key(|&(a, b, _)| (a, b));
+    out
+}
+
+fn hash_topology(
+    in_verts: usize,
+    levels: u8,
+    faces: &[Vec<u32>],
+    creases: &[(u32, u32, u32)],
+) -> u64 {
+    let mut h = FNV_OFFSET;
+    h = fnv_u64(h, in_verts as u64);
+    h = fnv_u64(h, u64::from(levels));
+    h = fnv_u64(h, faces.len() as u64);
+    for f in faces {
+        h = fnv_u64(h, f.len() as u64);
+        for &vi in f {
+            h = fnv_u32(h, vi);
+        }
+    }
+    h = fnv_u64(h, creases.len() as u64);
+    for &(a, b, wb) in creases {
+        h = fnv_u32(h, a);
+        h = fnv_u32(h, b);
+        h = fnv_u32(h, wb);
+    }
+    h
+}
+
+fn hash_uvs(uvs: &[Vec2]) -> u64 {
+    let mut h = FNV_OFFSET;
+    h = fnv_u64(h, uvs.len() as u64);
+    for &uv in uvs {
+        h = fnv_u32(h, uv.x.to_bits());
+        h = fnv_u32(h, uv.y.to_bits());
+    }
+    h
+}
+
+fn hash_weights(weights: &[RegionWeights]) -> u64 {
+    let mut h = FNV_OFFSET;
+    h = fnv_u64(h, weights.len() as u64);
+    for &w in weights {
+        h = fnv_u32(h, w.rim.to_bits());
+        h = fnv_u32(h, w.mons.to_bits());
+        h = fnv_u32(h, w.outer_fold.to_bits());
+        h = fnv_u32(h, w.inner_fold.to_bits());
+        h = fnv_u32(h, w.hood.to_bits());
+        h = fnv_u32(h, w.vestibule.to_bits());
+        h = fnv_u32(h, w.aperture_rim.to_bits());
+        h = fnv_u32(h, w.posterior_recess.to_bits());
+    }
+    h
+}
+
+fn add_sparse_scaled(dst: &mut Vec<(u32, f64)>, src: &[(u32, f64)], weight: f64) {
+    if weight == 0.0 {
+        return;
+    }
+    for &(col, val) in src {
+        let scaled = val * weight;
+        if let Some(entry) = dst.iter_mut().find(|e| e.0 == col) {
+            entry.1 += scaled;
+        } else {
+            dst.push((col, scaled));
+        }
+    }
+}
+
+fn compress_sparse_row(row: &mut Vec<(u32, f64)>) {
+    row.sort_unstable_by_key(|e| e.0);
+    let mut out: Vec<(u32, f64)> = Vec::with_capacity(row.len());
+    for &(col, val) in row.iter() {
+        if let Some(last) = out.last_mut()
+            && last.0 == col
+        {
+            last.1 += val;
+            continue;
+        }
+        if val.abs() > 1e-15 {
+            out.push((col, val));
+        }
+    }
+    out.retain(|e| e.1.abs() > 1e-15);
+    *row = out;
+}
+
+fn flatten_csr(rows: &[Vec<(u32, f64)>]) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
+    let total_nnz: usize = rows.iter().map(Vec::len).sum();
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut cols = Vec::with_capacity(total_nnz);
+    let mut weights = Vec::with_capacity(total_nnz);
+    offsets.push(0);
+    for row in rows {
+        for &(col, w) in row {
+            cols.push(col);
+            weights.push(w as f32);
+        }
+        offsets.push(cols.len() as u32);
+    }
+    (offsets, cols, weights)
+}
+
+#[derive(Clone)]
+struct CachedSubdAttrs {
+    uvs_hash: u64,
+    weights_hash: u64,
+    in_uvs: Vec<Vec2>,
+    in_weights: Vec<RegionWeights>,
+    out_uvs: Vec<Vec2>,
+    out_weights: Vec<RegionWeights>,
+}
+
+/// Precomputed contiguous CSR Catmull-Clark subdivision stencil keyed by cage
+/// topology, crease weights, and subdivision depth.
+struct SubdStencil {
+    topo_hash: u64,
+    in_verts: usize,
+    levels: u8,
+    face_offsets: Vec<u32>,
+    faces_flat: Vec<u32>,
+    creases: Vec<(u32, u32, u32)>,
+    in_boundary_mask: Vec<bool>,
+    out_verts: usize,
+    pos_row_offsets: Vec<u32>,
+    pos_col_indices: Vec<u32>,
+    pos_col_weights: Vec<f32>,
+    attr_row_offsets: Vec<u32>,
+    attr_col_indices: Vec<u32>,
+    attr_col_weights: Vec<f32>,
+    /// True when every subdivided face is a quad (always true for `levels >= 1`).
+    all_quads: bool,
+    sub_quads: Vec<[u32; 4]>,
+    sub_poly_tris: Vec<[u32; 3]>,
+    cached_attrs: RwLock<Option<CachedSubdAttrs>>,
+}
+
+impl SubdStencil {
+    fn matches(
+        &self,
+        topo_hash: u64,
+        in_verts: usize,
+        levels: u8,
+        faces: &[Vec<u32>],
+        creases: &[(u32, u32, u32)],
+    ) -> bool {
+        if self.topo_hash != topo_hash
+            || self.in_verts != in_verts
+            || self.levels != levels
+            || self.face_offsets.len() != faces.len() + 1
+            || self.creases != creases
+        {
+            return false;
+        }
+        for (fi, f) in faces.iter().enumerate() {
+            let start = self.face_offsets[fi] as usize;
+            let end = self.face_offsets[fi + 1] as usize;
+            if self.faces_flat[start..end] != f[..] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn build(
+        topo_hash: u64,
+        in_verts: usize,
+        faces_in: &[Vec<u32>],
+        canon_creases: &[(u32, u32, u32)],
+        levels: u8,
+    ) -> Self {
+        let mut face_offsets = Vec::with_capacity(faces_in.len() + 1);
+        let total_corners: usize = faces_in.iter().map(Vec::len).sum();
+        let mut faces_flat = Vec::with_capacity(total_corners);
+        face_offsets.push(0);
+        for f in faces_in {
+            faces_flat.extend_from_slice(f);
+            face_offsets.push(faces_flat.len() as u32);
+        }
+
+        let in_boundary_mask = boundary_vertex_mask(in_verts, faces_in);
+
+        let mut pos_rows: Vec<Vec<(u32, f64)>> = (0..in_verts).map(|i| vec![(i as u32, 1.0)]).collect();
+        let mut attr_rows: Vec<Vec<(u32, f64)>> =
+            (0..in_verts).map(|i| vec![(i as u32, 1.0)]).collect();
+        let mut faces: Vec<Vec<u32>> = faces_in.to_vec();
+        let mut creases: HashMap<(u32, u32), f32> = HashMap::with_capacity(canon_creases.len());
+        for &(a, b, wb) in canon_creases {
+            creases.insert((a, b), f32::from_bits(wb));
+        }
+
+        for _ in 0..levels {
+            let nv = pos_rows.len();
+            let nf = faces.len();
+            if nv == 0 || nf == 0 {
+                break;
+            }
+
+            // 1. Face points (average of each face's corners).
+            let mut face_pos_rows: Vec<Vec<(u32, f64)>> = Vec::with_capacity(nf);
+            let mut face_attr_rows: Vec<Vec<(u32, f64)>> = Vec::with_capacity(nf);
+            let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(nf * 2);
+            let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); nv];
+
+            for (fi, f) in faces.iter().enumerate() {
+                let m = f.len();
+                let inv = 1.0 / m as f64;
+                let mut fprow = Vec::new();
+                let mut farow = Vec::new();
+                for i in 0..m {
+                    let v = f[i];
+                    add_sparse_scaled(&mut fprow, &pos_rows[v as usize], inv);
+                    add_sparse_scaled(&mut farow, &attr_rows[v as usize], inv);
+                    vert_faces[v as usize].push(fi);
+                    edge_faces
+                        .entry(edge_key(v, f[(i + 1) % m]))
+                        .or_default()
+                        .push(fi);
+                }
+                compress_sparse_row(&mut fprow);
+                compress_sparse_row(&mut farow);
+                face_pos_rows.push(fprow);
+                face_attr_rows.push(farow);
+            }
+
+            // 2. Edge points (with boundary & semi-sharp crease handling).
+            let mut next_pos_rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); nv];
+            let mut next_attr_rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); nv];
+            let mut vert_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nv];
+            let mut edge_point_idx: HashMap<(u32, u32), u32> =
+                HashMap::with_capacity(edge_faces.len());
+            let mut edge_order: Vec<(u32, u32)> = edge_faces.keys().copied().collect();
+            edge_order.sort_unstable();
+
+            let face_pt_base = nv as u32;
+            let mut next_creases: HashMap<(u32, u32), f32> = HashMap::new();
+
+            next_pos_rows.extend(face_pos_rows.iter().cloned());
+            next_attr_rows.extend(face_attr_rows.into_iter());
+
+            for e in edge_order {
+                let (a, b) = e;
+                vert_edges[a as usize].push(e);
+                vert_edges[b as usize].push(e);
+                let incident = &edge_faces[&e];
+
+                let mut eprow = Vec::new();
+                if incident.len() == 2 {
+                    let t = creases
+                        .get(&e)
+                        .map_or(0.0f64, |&cw| f64::from(cw.clamp(0.0, 1.0)));
+                    let s_w = 1.0 - t;
+                    let end_w = 0.25 * s_w + 0.5 * t;
+                    let face_w_coeff = 0.25 * s_w;
+                    add_sparse_scaled(&mut eprow, &pos_rows[a as usize], end_w);
+                    add_sparse_scaled(&mut eprow, &pos_rows[b as usize], end_w);
+                    add_sparse_scaled(&mut eprow, &face_pos_rows[incident[0]], face_w_coeff);
+                    add_sparse_scaled(&mut eprow, &face_pos_rows[incident[1]], face_w_coeff);
+                } else {
+                    add_sparse_scaled(&mut eprow, &pos_rows[a as usize], 0.5);
+                    add_sparse_scaled(&mut eprow, &pos_rows[b as usize], 0.5);
+                }
+                compress_sparse_row(&mut eprow);
+
+                let mut earow = Vec::new();
+                add_sparse_scaled(&mut earow, &attr_rows[a as usize], 0.5);
+                add_sparse_scaled(&mut earow, &attr_rows[b as usize], 0.5);
+                compress_sparse_row(&mut earow);
+
+                let e_idx = next_pos_rows.len() as u32;
+                next_pos_rows.push(eprow);
+                next_attr_rows.push(earow);
+                edge_point_idx.insert(e, e_idx);
+
+                if let Some(&cw) = creases.get(&e) {
+                    let rem = cw - 1.0;
+                    if rem > 0.0 {
+                        next_creases.insert(edge_key(a, e_idx), rem);
+                        next_creases.insert(edge_key(e_idx, b), rem);
+                    }
+                }
+            }
+
+            // 3. Updated original vertex points.
+            for v in 0..nv {
+                let inc_f = &vert_faces[v];
+                let inc_e = &vert_edges[v];
+                let n = inc_f.len();
+                next_attr_rows[v] = attr_rows[v].clone();
+                if n == 0 || inc_e.is_empty() {
+                    next_pos_rows[v] = pos_rows[v].clone();
+                    continue;
+                }
+
+                let bnd_nbrs: Vec<u32> = inc_e
+                    .iter()
+                    .filter(|e| edge_faces[e].len() == 1)
+                    .map(|&(a, b)| if a as usize == v { b } else { a })
+                    .collect();
+
+                let sharp_nbrs: Vec<(u32, f32)> = inc_e
+                    .iter()
+                    .filter_map(|e| {
+                        let &cw = creases.get(e)?;
+                        if cw > 0.0 {
+                            let nbr = if e.0 as usize == v { e.1 } else { e.0 };
+                            Some((nbr, cw))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let mut vrow = Vec::new();
+                if !bnd_nbrs.is_empty() {
+                    if bnd_nbrs.len() == 2 && n >= 2 {
+                        add_sparse_scaled(&mut vrow, &pos_rows[bnd_nbrs[0] as usize], 0.125);
+                        add_sparse_scaled(&mut vrow, &pos_rows[v], 0.75);
+                        add_sparse_scaled(&mut vrow, &pos_rows[bnd_nbrs[1] as usize], 0.125);
+                    } else {
+                        vrow = pos_rows[v].clone();
+                    }
+                } else if n >= 3 && inc_e.len() == n {
+                    let nf_f = n as f64;
+                    let mut smooth_row = Vec::new();
+                    let f_coeff = 1.0 / (nf_f * nf_f);
+                    for &fi in inc_f {
+                        add_sparse_scaled(&mut smooth_row, &face_pos_rows[fi], f_coeff);
+                    }
+                    let e_coeff = 1.0 / (nf_f * nf_f);
+                    for &(a, b) in inc_e {
+                        add_sparse_scaled(&mut smooth_row, &pos_rows[a as usize], e_coeff);
+                        add_sparse_scaled(&mut smooth_row, &pos_rows[b as usize], e_coeff);
+                    }
+                    add_sparse_scaled(&mut smooth_row, &pos_rows[v], (nf_f - 3.0) / nf_f);
+                    compress_sparse_row(&mut smooth_row);
+
+                    if sharp_nbrs.len() >= 3 {
+                        vrow = pos_rows[v].clone();
+                    } else if sharp_nbrs.len() == 2 {
+                        let avg_c = f64::from((0.5 * (sharp_nbrs[0].1 + sharp_nbrs[1].1)).clamp(0.0, 1.0));
+                        add_sparse_scaled(&mut vrow, &smooth_row, 1.0 - avg_c);
+                        add_sparse_scaled(&mut vrow, &pos_rows[sharp_nbrs[0].0 as usize], 0.125 * avg_c);
+                        add_sparse_scaled(&mut vrow, &pos_rows[v], 0.75 * avg_c);
+                        add_sparse_scaled(&mut vrow, &pos_rows[sharp_nbrs[1].0 as usize], 0.125 * avg_c);
+                    } else {
+                        vrow = smooth_row;
+                    }
+                } else {
+                    vrow = pos_rows[v].clone();
+                }
+
+                compress_sparse_row(&mut vrow);
+                next_pos_rows[v] = vrow;
+            }
+
+            // 4. Emit subdivided quads (preserving face winding).
+            let mut next_faces = Vec::with_capacity(faces.iter().map(Vec::len).sum());
+            for (fi, f) in faces.iter().enumerate() {
+                let m = f.len();
+                let fp = face_pt_base + fi as u32;
+                for i in 0..m {
+                    let v = f[i];
+                    let v_next = f[(i + 1) % m];
+                    let v_prev = f[(i + m - 1) % m];
+                    let e_next = edge_point_idx[&edge_key(v, v_next)];
+                    let e_prev = edge_point_idx[&edge_key(v_prev, v)];
+                    next_faces.push(vec![v, e_next, fp, e_prev]);
+                }
+            }
+
+            pos_rows = next_pos_rows;
+            attr_rows = next_attr_rows;
+            faces = next_faces;
+            creases = next_creases;
+        }
+
+        let out_verts = pos_rows.len();
+        let (pos_row_offsets, pos_col_indices, pos_col_weights) = flatten_csr(&pos_rows);
+        let (attr_row_offsets, attr_col_indices, attr_col_weights) = flatten_csr(&attr_rows);
+
+        let mut all_quads = true;
+        let mut sub_quads = Vec::with_capacity(faces.len());
+        let mut sub_poly_tris = Vec::new();
+        for f in &faces {
+            let m = f.len();
+            if m == 4 {
+                sub_quads.push([f[0], f[1], f[2], f[3]]);
+            } else {
+                all_quads = false;
+                if m >= 3 {
+                    for i in 1..(m - 1) {
+                        sub_poly_tris.push([f[0], f[i], f[i + 1]]);
+                    }
+                }
+            }
+        }
+
+        Self {
+            topo_hash,
+            in_verts,
+            levels,
+            face_offsets,
+            faces_flat,
+            creases: canon_creases.to_vec(),
+            in_boundary_mask,
+            out_verts,
+            pos_row_offsets,
+            pos_col_indices,
+            pos_col_weights,
+            attr_row_offsets,
+            attr_col_indices,
+            attr_col_weights,
+            all_quads,
+            sub_quads,
+            sub_poly_tris,
+            cached_attrs: RwLock::new(None),
+        }
+    }
+
+    fn eval_attrs(
+        &self,
+        in_uvs: &[Vec2],
+        in_weights: &[RegionWeights],
+    ) -> (Vec<Vec2>, Vec<RegionWeights>) {
+        let offsets = &self.attr_row_offsets;
+        let cols = &self.attr_col_indices;
+        let wts = &self.attr_col_weights;
+        let mut out_uvs = Vec::with_capacity(self.out_verts);
+        let mut out_weights = Vec::with_capacity(self.out_verts);
+        let clamp_new = self.levels > 0;
+        for r in 0..self.out_verts {
+            let start = offsets[r] as usize;
+            let end = offsets[r + 1] as usize;
+            let mut su = Vec2::ZERO;
+            let mut sw = RegionWeights::default();
+            for k in start..end {
+                let col = cols[k] as usize;
+                let w = wts[k];
+                su += in_uvs[col] * w;
+                sw = sw.add(in_weights[col].scale(w));
+            }
+            out_uvs.push(su);
+            out_weights.push(if clamp_new && r >= self.in_verts {
+                sw.clamped()
+            } else {
+                sw
+            });
+        }
+        (out_uvs, out_weights)
+    }
+
+    fn evaluate(&self, cage: &ControlCage) -> SubdividedMesh {
+        // 1. Contiguous CSR SpMV for vertex positions (zero HashMap allocations).
+        let in_v = &cage.vertices;
+        let offsets = &self.pos_row_offsets;
+        let cols = &self.pos_col_indices;
+        let wts = &self.pos_col_weights;
+        let mut positions = Vec::with_capacity(self.out_verts);
+        for r in 0..self.out_verts {
+            let start = offsets[r] as usize;
+            let end = offsets[r + 1] as usize;
+            let mut acc = Vec3::ZERO;
+            for k in start..end {
+                acc += in_v[cols[k] as usize] * wts[k];
+            }
+            positions.push(acc);
+        }
+
+        // 2. Attributes (uvs & weights): fast-path cache hit when input uvs/weights match.
+        let (uvs, weights) = if cage.uvs.len() == self.in_verts && cage.weights.len() == self.in_verts
+        {
+            let uh = hash_uvs(&cage.uvs);
+            let wh = hash_weights(&cage.weights);
+            let hit = self
+                .cached_attrs
+                .read()
+                .ok()
+                .and_then(|guard| {
+                    guard.as_ref().and_then(|c| {
+                        if c.uvs_hash == uh
+                            && c.weights_hash == wh
+                            && c.in_uvs == cage.uvs
+                            && c.in_weights == cage.weights
+                        {
+                            Some((c.out_uvs.clone(), c.out_weights.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                });
+            if let Some(cached) = hit {
+                cached
+            } else {
+                let (out_uvs, out_weights) = self.eval_attrs(&cage.uvs, &cage.weights);
+                if let Ok(mut guard) = self.cached_attrs.write() {
+                    *guard = Some(CachedSubdAttrs {
+                        uvs_hash: uh,
+                        weights_hash: wh,
+                        in_uvs: cage.uvs.clone(),
+                        in_weights: cage.weights.clone(),
+                        out_uvs: out_uvs.clone(),
+                        out_weights: out_weights.clone(),
+                    });
+                }
+                (out_uvs, out_weights)
+            }
+        } else {
+            let inferred_uvs = if cage.uvs.len() == self.in_verts {
+                cage.uvs.clone()
+            } else {
+                auto_uvs(&cage.vertices)
+            };
+            let inferred_weights = if cage.weights.len() == self.in_verts {
+                cage.weights.clone()
+            } else {
+                cage.vertices
+                    .iter()
+                    .zip(&self.in_boundary_mask)
+                    .map(|(&p, &is_b)| RegionWeights::infer_from_local_pos(p, is_b))
+                    .collect()
+            };
+            self.eval_attrs(&inferred_uvs, &inferred_weights)
+        };
+
+        // 3. Triangulate quads along their shorter diagonal for balanced aspect ratios.
+        let mut indices =
+            Vec::with_capacity(self.sub_quads.len() * 6 + self.sub_poly_tris.len() * 3);
+        if self.all_quads || self.levels > 0 {
+            for &[a, b, c, d] in &self.sub_quads {
+                let d_ac = positions[a as usize].distance_squared(positions[c as usize]);
+                let d_bd = positions[b as usize].distance_squared(positions[d as usize]);
+                if d_ac <= d_bd {
+                    indices.extend_from_slice(&[a, b, c, a, c, d]);
+                } else {
+                    indices.extend_from_slice(&[a, b, d, b, c, d]);
+                }
+            }
+        } else {
+            // Preserve exact original face order when `levels == 0` has mixed polygon faces.
+            for f in &cage.faces {
+                let m = f.len();
+                if m == 4 {
+                    let (a, b, c, d) = (f[0], f[1], f[2], f[3]);
+                    let d_ac = positions[a as usize].distance_squared(positions[c as usize]);
+                    let d_bd = positions[b as usize].distance_squared(positions[d as usize]);
+                    if d_ac <= d_bd {
+                        indices.extend_from_slice(&[a, b, c, a, c, d]);
+                    } else {
+                        indices.extend_from_slice(&[a, b, d, b, c, d]);
+                    }
+                } else if m >= 3 {
+                    for i in 1..(m - 1) {
+                        indices.extend_from_slice(&[f[0], f[i], f[i + 1]]);
+                    }
+                }
+            }
+        }
+
+        // 4. Welded area-weighted smooth normals.
+        let mut normals = vec![Vec3::ZERO; positions.len()];
+        for tri in indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let p0 = positions[i0];
+            let fn_ = (positions[i1] - p0).cross(positions[i2] - p0);
+            normals[i0] += fn_;
+            normals[i1] += fn_;
+            normals[i2] += fn_;
+        }
+        for n in &mut normals {
+            *n = n.try_normalize().unwrap_or(Vec3::Y);
+        }
+
+        SubdividedMesh {
+            positions,
+            normals,
+            indices,
+            uvs,
+            weights,
+        }
+    }
+}
+
+static SUBD_STENCIL_CACHE: OnceLock<RwLock<Vec<Arc<SubdStencil>>>> = OnceLock::new();
+
+fn get_or_build_stencil(cage: &ControlCage, levels: u8) -> Arc<SubdStencil> {
+    let in_verts = cage.vertices.len();
+    let canon_creases = canonicalize_creases(&cage.creases);
+    let topo_hash = hash_topology(in_verts, levels, &cage.faces, &canon_creases);
+    let cache = SUBD_STENCIL_CACHE.get_or_init(|| RwLock::new(Vec::new()));
+
+    if let Ok(guard) = cache.read()
+        && let Some(found) = guard
+            .iter()
+            .find(|s| s.matches(topo_hash, in_verts, levels, &cage.faces, &canon_creases))
+    {
+        return Arc::clone(found);
+    }
+
+    let built = Arc::new(SubdStencil::build(
+        topo_hash,
+        in_verts,
+        &cage.faces,
+        &canon_creases,
+        levels,
+    ));
+
+    if let Ok(mut guard) = cache.write() {
+        if let Some(found) = guard
+            .iter()
+            .find(|s| s.matches(topo_hash, in_verts, levels, &cage.faces, &canon_creases))
+        {
+            return Arc::clone(found);
+        }
+        if guard.len() >= SUBD_CACHE_MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&built));
+    }
+
+    built
 }
 
 impl ControlCage {
@@ -604,251 +1257,38 @@ impl ControlCage {
     /// with semi-sharp creases and smooth linear interpolation of UVs and
     /// [`RegionWeights`], then triangulates consistently with area-weighted
     /// welded vertex normals.
+    ///
+    /// Uses a precomputed contiguous CSR subdivision stencil cached by
+    /// `(in_verts, levels, face topology, creases)` so repeated evaluations of
+    /// deformed cages execute as a pure sparse matrix-vector multiply with zero
+    /// `HashMap` allocations.
     #[must_use]
     pub fn subdivide(&self, levels: u8) -> SubdividedMesh {
         let levels = levels.min(4);
-        let mut verts = self.vertices.clone();
-        let mut faces = self.faces.clone();
-        let mut weights = if self.weights.len() == verts.len() {
-            self.weights.clone()
-        } else {
-            let b = boundary_vertex_mask(verts.len(), &faces);
-            verts
-                .iter()
-                .zip(&b)
-                .map(|(&p, &is_b)| RegionWeights::infer_from_local_pos(p, is_b))
-                .collect()
-        };
-        let mut uvs = if self.uvs.len() == verts.len() {
-            self.uvs.clone()
-        } else {
-            auto_uvs(&verts)
-        };
-        let mut creases: HashMap<(u32, u32), f32> = HashMap::new();
-        for &(a, b, w) in &self.creases {
-            if w > 0.0 && a != b {
-                creases.insert(edge_key(a, b), w.clamp(0.0, 4.0));
-            }
-        }
-
-        for _ in 0..levels {
-            let nv = verts.len();
-            let nf = faces.len();
-            if nv == 0 || nf == 0 {
-                break;
-            }
-
-            // 1. Face points (average of each face's corners).
-            let mut face_pos = Vec::with_capacity(nf);
-            let mut face_uv = Vec::with_capacity(nf);
-            let mut face_w = Vec::with_capacity(nf);
-            let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-            let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); nv];
-
-            for (fi, f) in faces.iter().enumerate() {
-                let mut sp = Vec3::ZERO;
-                let mut su = Vec2::ZERO;
-                let mut sw = RegionWeights::default();
-                let m = f.len();
-                for i in 0..m {
-                    let v = f[i];
-                    sp += verts[v as usize];
-                    su += uvs[v as usize];
-                    sw = sw.add(weights[v as usize]);
-                    vert_faces[v as usize].push(fi);
-                    edge_faces.entry(edge_key(v, f[(i + 1) % m])).or_default().push(fi);
-                }
-                let inv = 1.0 / m as f32;
-                face_pos.push(sp * inv);
-                face_uv.push(su * inv);
-                face_w.push(sw.scale(inv).clamped());
-            }
-
-            // 2. Edge points (with boundary & semi-sharp crease handling).
-            let mut next_verts = vec![Vec3::ZERO; nv];
-            let mut next_uvs = vec![Vec2::ZERO; nv];
-            let mut next_weights = vec![RegionWeights::default(); nv];
-            let mut vert_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nv];
-            let mut edge_point_idx: HashMap<(u32, u32), u32> = HashMap::with_capacity(edge_faces.len());
-            let mut edge_order: Vec<(u32, u32)> = edge_faces.keys().copied().collect();
-            edge_order.sort_unstable();
-
-            let face_pt_base = nv as u32;
-            let mut next_creases: HashMap<(u32, u32), f32> = HashMap::new();
-
-            next_verts.extend(face_pos.iter().copied());
-            next_uvs.extend(face_uv.iter().copied());
-            next_weights.extend(face_w.iter().copied());
-
-            for e in edge_order {
-                let (a, b) = e;
-                vert_edges[a as usize].push(e);
-                vert_edges[b as usize].push(e);
-                let incident = &edge_faces[&e];
-                let mid_p = 0.5 * (verts[a as usize] + verts[b as usize]);
-                let mid_u = 0.5 * (uvs[a as usize] + uvs[b as usize]);
-                let mid_w = weights[a as usize].add(weights[b as usize]).scale(0.5).clamped();
-
-                let ep = if incident.len() == 2 {
-                    let smooth_p =
-                        0.25 * (verts[a as usize] + verts[b as usize] + face_pos[incident[0]] + face_pos[incident[1]]);
-                    if let Some(&cw) = creases.get(&e) {
-                        let t = cw.clamp(0.0, 1.0);
-                        smooth_p.lerp(mid_p, t)
-                    } else {
-                        smooth_p
-                    }
-                } else {
-                    mid_p
-                };
-
-                let e_idx = next_verts.len() as u32;
-                next_verts.push(ep);
-                next_uvs.push(mid_u);
-                next_weights.push(mid_w);
-                edge_point_idx.insert(e, e_idx);
-
-                if let Some(&cw) = creases.get(&e) {
-                    let rem = cw - 1.0;
-                    if rem > 0.0 {
-                        next_creases.insert(edge_key(a, e_idx), rem);
-                        next_creases.insert(edge_key(e_idx, b), rem);
-                    }
-                }
-            }
-
-            // 3. Updated original vertex points.
-            for v in 0..nv {
-                let p = verts[v];
-                let inc_f = &vert_faces[v];
-                let inc_e = &vert_edges[v];
-                let n = inc_f.len();
-                if n == 0 || inc_e.is_empty() {
-                    next_verts[v] = p;
-                    next_uvs[v] = uvs[v];
-                    next_weights[v] = weights[v];
-                    continue;
-                }
-
-                let bnd_nbrs: Vec<u32> = inc_e
+        if self.vertices.is_empty() || self.faces.is_empty() {
+            let weights = if self.weights.len() == self.vertices.len() {
+                self.weights.clone()
+            } else {
+                self.vertices
                     .iter()
-                    .filter(|e| edge_faces[e].len() == 1)
-                    .map(|&(a, b)| if a as usize == v { b } else { a })
-                    .collect();
-
-                let sharp_nbrs: Vec<(u32, f32)> = inc_e
-                    .iter()
-                    .filter_map(|e| {
-                        let &cw = creases.get(e)?;
-                        if cw > 0.0 {
-                            let nbr = if e.0 as usize == v { e.1 } else { e.0 };
-                            Some((nbr, cw))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                let updated = if !bnd_nbrs.is_empty() {
-                    if bnd_nbrs.len() == 2 && n >= 2 {
-                        (verts[bnd_nbrs[0] as usize] + 6.0 * p + verts[bnd_nbrs[1] as usize]) / 8.0
-                    } else {
-                        // Open boundary corner stays pinned.
-                        p
-                    }
-                } else if n >= 3 && inc_e.len() == n {
-                    let mut f_avg = Vec3::ZERO;
-                    for &fi in inc_f {
-                        f_avg += face_pos[fi];
-                    }
-                    f_avg /= n as f32;
-                    let mut r_avg = Vec3::ZERO;
-                    for &(a, b) in inc_e {
-                        r_avg += 0.5 * (verts[a as usize] + verts[b as usize]);
-                    }
-                    r_avg /= inc_e.len() as f32;
-                    let nf_f = n as f32;
-                    let smooth_p = (f_avg + 2.0 * r_avg + (nf_f - 3.0) * p) / nf_f;
-                    if sharp_nbrs.len() >= 3 {
-                        p
-                    } else if sharp_nbrs.len() == 2 {
-                        let avg_c = (0.5 * (sharp_nbrs[0].1 + sharp_nbrs[1].1)).clamp(0.0, 1.0);
-                        let crease_p =
-                            (verts[sharp_nbrs[0].0 as usize] + 6.0 * p + verts[sharp_nbrs[1].0 as usize]) / 8.0;
-                        smooth_p.lerp(crease_p, avg_c)
-                    } else {
-                        smooth_p
-                    }
-                } else {
-                    p
-                };
-
-                next_verts[v] = updated;
-                next_uvs[v] = uvs[v];
-                next_weights[v] = weights[v];
-            }
-
-            // 4. Emit subdivided quads (preserving face winding).
-            let mut next_faces = Vec::with_capacity(faces.iter().map(Vec::len).sum());
-            for (fi, f) in faces.iter().enumerate() {
-                let m = f.len();
-                let fp = face_pt_base + fi as u32;
-                for i in 0..m {
-                    let v = f[i];
-                    let v_next = f[(i + 1) % m];
-                    let v_prev = f[(i + m - 1) % m];
-                    let e_next = edge_point_idx[&edge_key(v, v_next)];
-                    let e_prev = edge_point_idx[&edge_key(v_prev, v)];
-                    next_faces.push(vec![v, e_next, fp, e_prev]);
-                }
-            }
-
-            verts = next_verts;
-            faces = next_faces;
-            uvs = next_uvs;
-            weights = next_weights;
-            creases = next_creases;
+                    .map(|&p| RegionWeights::infer_from_local_pos(p, false))
+                    .collect()
+            };
+            let uvs = if self.uvs.len() == self.vertices.len() {
+                self.uvs.clone()
+            } else {
+                auto_uvs(&self.vertices)
+            };
+            return SubdividedMesh {
+                normals: vec![Vec3::Y; self.vertices.len()],
+                positions: self.vertices.clone(),
+                indices: Vec::new(),
+                uvs,
+                weights,
+            };
         }
 
-        // Triangulate quads along their shorter diagonal for balanced aspect ratios.
-        let mut indices = Vec::with_capacity(faces.len() * 6);
-        for f in &faces {
-            let m = f.len();
-            if m == 4 {
-                let (a, b, c, d) = (f[0], f[1], f[2], f[3]);
-                let d_ac = verts[a as usize].distance_squared(verts[c as usize]);
-                let d_bd = verts[b as usize].distance_squared(verts[d as usize]);
-                if d_ac <= d_bd {
-                    indices.extend_from_slice(&[a, b, c, a, c, d]);
-                } else {
-                    indices.extend_from_slice(&[a, b, d, b, c, d]);
-                }
-            } else if m >= 3 {
-                for i in 1..(m - 1) {
-                    indices.extend_from_slice(&[f[0], f[i], f[i + 1]]);
-                }
-            }
-        }
-
-        // Welded area-weighted smooth normals.
-        let mut normals = vec![Vec3::ZERO; verts.len()];
-        for tri in indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let fn_ = (verts[i1] - verts[i0]).cross(verts[i2] - verts[i0]);
-            normals[i0] += fn_;
-            normals[i1] += fn_;
-            normals[i2] += fn_;
-        }
-        for n in &mut normals {
-            *n = n.try_normalize().unwrap_or(Vec3::Y);
-        }
-
-        SubdividedMesh {
-            positions: verts,
-            normals,
-            indices,
-            uvs,
-            weights,
-        }
+        let stencil = get_or_build_stencil(self, levels);
+        stencil.evaluate(self)
     }
 }

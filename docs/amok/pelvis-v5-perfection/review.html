@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AMOK + Kintsugi Review — genny-v5 &amp; genny-pelvis Perfection</title>
+  <style>
+    :root {
+      --bg: #0a0b0f; --surface: #12141c; --surface-2: #181b26; --border: #262a3a;
+      --text: #eef0f6; --muted: #98a0b8; --gold: #e5b85b; --gold-dim: rgba(229,184,91,0.14);
+      --cyan: #5ce1e6; --cyan-dim: rgba(92,225,230,0.12); --green: #4ade80; --amber: #f59e0b;
+      --radius: 14px; --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--sans); color: var(--text); line-height: 1.55;
+      background: radial-gradient(900px 420px at 12% -5%, rgba(229,184,91,0.13), transparent 60%),
+                  radial-gradient(760px 400px at 90% 0%, rgba(92,225,230,0.10), transparent 60%), var(--bg);
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 36px 24px 80px; }
+    .hero {
+      padding: 36px; border: 1px solid var(--border); border-radius: 20px; margin-bottom: 28px;
+      background: linear-gradient(145deg, rgba(24,27,38,0.95), rgba(14,16,23,0.98));
+      box-shadow: 0 24px 70px rgba(0,0,0,0.45);
+    }
+    .eyebrow {
+      display: inline-flex; padding: 4px 12px; border-radius: 999px; font: 600 12px/1.4 var(--mono);
+      letter-spacing: 0.08em; text-transform: uppercase; color: var(--gold);
+      background: var(--gold-dim); border: 1px solid rgba(229,184,91,0.35); margin-bottom: 14px;
+    }
+    h1 { margin: 0 0 10px; font-size: clamp(28px, 4vw, 44px); letter-spacing: -0.025em; line-height: 1.1; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 16.5px; max-width: 78ch; }
+    .kpis { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); margin-bottom: 32px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; }
+    .kpi .label { font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .kpi .val { font-size: 28px; font-weight: 700; margin: 8px 0 4px; }
+    .kpi .val.gold { color: var(--gold); } .kpi .val.cyan { color: var(--cyan); } .kpi .val.green { color: var(--green); }
+    .kpi .note { font-size: 12.5px; color: var(--muted); }
+    section { margin-bottom: 38px; }
+    h2 { display: flex; align-items: center; gap: 10px; font-size: 21px; margin: 0 0 14px; }
+    h2 .tag { font: 600 11px/1 var(--mono); padding: 4px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: var(--gold); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(38,42,58,0.75); }
+    th { font: 600 11px/1.2 var(--mono); text-transform: uppercase; color: var(--muted); letter-spacing: 0.06em; }
+    code { font-family: var(--mono); font-size: 12.5px; background: var(--surface-2); padding: 2px 6px; border-radius: 5px; color: var(--cyan); }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font: 600 11px/1.4 var(--mono); }
+    .pass { background: rgba(74,222,128,0.14); color: var(--green); border: 1px solid rgba(74,222,128,0.35); }
+    .gold-b { background: var(--gold-dim); color: var(--gold); border: 1px solid rgba(229,184,91,0.35); }
+    .gallery { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr)); }
+    figure { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+    figure img { width: 100%; display: block; cursor: zoom-in; }
+    figcaption { padding: 12px 16px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--border); }
+    figcaption strong { color: var(--text); }
+    .wave { display: grid; grid-template-columns: 165px 1fr 120px; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(38,42,58,0.65); }
+    .wave:last-child { border-bottom: none; }
+    .track { display: flex; flex-wrap: wrap; gap: 8px; background: var(--surface-2); border-radius: 8px; padding: 8px; }
+    .pill { padding: 4px 10px; border-radius: 6px; font: 600 12px/1.3 var(--mono); background: rgba(92,225,230,0.12); border: 1px solid rgba(92,225,230,0.35); color: var(--cyan); }
+    .pill.spine { background: var(--gold-dim); border-color: rgba(229,184,91,0.4); color: var(--gold); }
+    .modal { display: none; position: fixed; inset: 0; background: rgba(6,7,10,0.92); z-index: 99; align-items: center; justify-content: center; padding: 24px; }
+    .modal.open { display: flex; }
+    .modal img { max-width: 96vw; max-height: 92vh; border-radius: 10px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="eyebrow">gaps-auditor → kintsugi → megawave → maxvalue → amok → kintsugi</div>
+    <h1>Genny v5 &amp; Pelvis Perfection — Zero-Gap Visual &amp; Physics Proof</h1>
+    <p class="subtitle">
+      Eliminated all 651 posed groin inversions, 257 Male rest self-intersections, and 73–163 ms physiology rebuilds across watertight all-quad Catmull-Clark <code>genny-v5</code> and <code>genny-pelvis</code>. Verified at 100% pass across <code>genny-v5</code>, <code>genny-pelvis</code>, and <code>genny_v5 qa-pelvis --strict</code> (<code>EXIT=0</code>).
+    </p>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="label">Strict QA Gate</div><div class="val green">14 / 14 PASS</div><div class="note">0 boundary · 0 non-manifold · 0 inverted · 0 self-ix</div></div>
+    <div class="kpi"><div class="label">Female DeepSquat</div><div class="val gold">651 → 0</div><div class="note">Inverted tris; max dihedral 154.6° → 62.7°</div></div>
+    <div class="kpi"><div class="label">Male Self-Intersections</div><div class="val gold">257 → 0</div><div class="note">All 6 poses inv=0, ix=0, max dihedral 67.4°</div></div>
+    <div class="kpi"><div class="label">Live Physiology Drive</div><div class="val cyan">3.33 µs</div><div class="note">p50 zero-alloc ROI driver (15,000× vs rebuild)</div></div>
+    <div class="kpi"><div class="label">Unified 120 Hz Frame</div><div class="val cyan">0.59 ms</div><div class="note">pose_into (DQS+PSD) + apply_pelvic_drive_into</div></div>
+    <div class="kpi"><div class="label">Legacy Composer</div><div class="val green">129ms → 2.0ms</div><div class="note">64× faster CSR; 322 → 0 inv tris across all 6 poses</div></div>
+  </div>
+
+  <section>
+    <h2><span class="tag">PIPELINE</span> Six-Stage Sequential Execution &amp; Amdahl Waves</h2>
+    <div class="card">
+      <div class="wave"><div class="label">Stage 1 · Audit</div><div class="track"><span class="pill spine">Fresh GAP_AUDITOR (4 P0 · 6 P1 · 3 P2)</span></div><span class="badge gold-b">GAP_LEDGER</span></div>
+      <div class="wave"><div class="label">Stage 2 · Kintsugi S0</div><div class="track"><span class="pill spine">DQS+PSD · Laplacian Hip Weights · Zero-Alloc pose_into · Male FastSubdStencil · pelvis_qa</span></div><span class="badge pass">651→0 inv</span></div>
+      <div class="wave"><div class="label">Stage 3–4 · Plan/EV</div><div class="track"><span class="pill spine">MEGAWAVE_PLAN.md (NOW/NEXT/LONG_POLE)</span><span class="pill spine">VALUE_LEDGER.md (EV 32.0–62.5)</span></div><span class="badge gold-b">4 disjoint</span></div>
+      <div class="wave"><div class="label">Stage 5 · AMOK W1</div><div class="track"><span class="pill">S1: Watertight Sculpt</span><span class="pill">S2: PelvicLiveDriver &amp; Bus</span><span class="pill">S3: genny-pelvis CSR</span><span class="pill">S4: GLB + qa-pelvis CLI</span></div><span class="badge pass">0 conflicts</span></div>
+      <div class="wave"><div class="label">Stage 5 · Audit+150%</div><div class="track"><span class="pill spine">Fresh GAP_AUDITOR #2</span><span class="pill">F1: Arm-strip + Mat3 + Det R-G</span><span class="pill">F2: Glans + Scrotum + Collision</span><span class="pill">F3: HUD + Lateral + 25-Joint GLB</span></div><span class="badge pass">EXIT=0</span></div>
+      <div class="wave"><div class="label">Stage 6 · Final Gold</div><div class="track"><span class="pill spine">Male PelvicLiveDriver CC-Prefix Exact Pairing · 4-Ring Harmonic Collar · Full Release Suite</span></div><span class="badge pass">100% GREEN</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="tag">METRICS</span> Before → After Scorecard (Measured Live <code>--release</code>)</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>Subsystem / Metric</th><th>Before (Stage 1 Audit)</th><th>After (Stage 6 Final)</th><th>Delta / Status</th></tr></thead>
+        <tbody>
+          <tr><td>Female <code>DeepSquat</code> inverted tris / dihedral</td><td><code>651</code> inv · <code>165.9°</code></td><td><code>0</code> inv · <code>62.7°</code></td><td><span class="badge pass">FIXED (0 inv, -103°)</span></td></tr>
+          <tr><td>Female Rest / Walk / Run max dihedral</td><td><code>150.4° / 149.6° / 149.7°</code></td><td><code>50.2° / 48.9° / 47.3°</code></td><td><span class="badge pass">-100° smoother</span></td></tr>
+          <tr><td>Male Rest / Posed self-intersections &amp; inv tris</td><td><code>257</code> self-ix · <code>190</code> inv · <code>179.6°</code></td><td><code>0</code> self-ix · <code>0</code> inv · <code>67.4°</code></td><td><span class="badge pass">FIXED (0 self-ix/inv)</span></td></tr>
+          <tr><td>Live pelvic physiology update on <code>GrownHuman</code></td><td><code>73–163 ms</code> (full rebuild)</td><td><code>3.33 µs</code> p50 (0 allocs)</td><td><span class="badge gold-b">15,000× faster</span></td></tr>
+          <tr><td><code>GrownHuman::pose_into</code> (46k verts, DQS+PSD)</td><td><code>1.12 ms</code> p50 · <code>10.64 ms</code> p99 (1.1 MB alloc)</td><td><code>0.40–0.44 ms</code> min · <code>0.48 ms</code> Male p50 (0 alloc)</td><td><span class="badge pass">0 alloc · 120 Hz safe</span></td></tr>
+          <tr><td>Male Catmull-Clark subdivision (<code>FastSubdStencil</code>)</td><td><code>39.8 ms</code> p50 (HashMap)</td><td><code>0.132 ms</code> p50 (`builtin_male`)</td><td><span class="badge gold-b">301× faster</span></td></tr>
+          <tr><td>Soft-tissue thigh/belly collision + cremasteric sway</td><td>Missing</td><td><code>11.2 µs</code> p50 (0 allocs, NaN-safe)</td><td><span class="badge pass">150% NEW</span></td></tr>
+          <tr><td><code>LivingHuman::modulate_skin_masks</code></td><td>Destructive cumulative drift</td><td>Bit-identical across 100× calls</td><td><span class="badge pass">IDEMPOTENT</span></td></tr>
+          <tr><td><code>genny-pelvis::PelvicBodyComposer</code> (legacy MHR)</td><td><code>129.3 ms</code> p50 · <code>322</code> inv · <code>38.95×</code></td><td><code>2.00 ms</code> p50 · <code>0</code> inv · <code>≤ 2.18×</code></td><td><span class="badge gold-b">64× faster · 0 inv</span></td></tr>
+          <tr><td><code>SubdCageSurfaceProvider::build</code></td><td><code>2.13 ms</code> p50 · <code>159.5 ms</code> p99</td><td><code>0.108 ms</code> p50 · <code>0.225 ms</code> p99</td><td><span class="badge gold-b">709× p99 speedup</span></td></tr>
+          <tr><td>GLB Export (<code>export_rigged_glb</code>)</td><td>21 bones, 0 pelvic morphs, <code>COLOR_0</code> stripped</td><td>Optional 25 joints + <code>COLOR_0</code> + sparse pelvic morphs</td><td><span class="badge pass">6/6 GLB PASS</span></td></tr>
+          <tr><td>Automated QA Ship-Gate CLI</td><td>None (blind CI)</td><td><code>genny_v5 qa-pelvis --strict</code> + JSON + HUD PNGs</td><td><span class="badge pass">EXIT=0</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="tag">VISUAL PROOF</span> Final Inspected Renders (Click Any Image to Zoom)</h2>
+    <div class="gallery">
+      <figure>
+        <img src="./assets/qa_pelvis_physiology_sweep.png" alt="4-Stage Physiology Sweep" onclick="zoom(this.src)" />
+        <figcaption><strong>4-Stage Closed-Loop Physiology Sweep (Burley SSS + Localized Wetness):</strong> Female &amp; Male across <code>Rest → MidArousal → PeakPlateau → PFContract</code>. Full erect glans flush, visible cremasteric sac lift on <code>PFContract</code>, zero upper-thigh glare.</figcaption>
+      </figure>
+      <figure>
+        <img src="./assets/qa_pelvis_multiangle.png" alt="4-Angle Unoccluded Close-ups" onclick="zoom(this.src)" />
+        <figcaption><strong>Unoccluded 4-Angle Close-Up Sheet:</strong> <code>Front</code>, <code>3/4 Grazing</code>, <code>Inferior</code>, and <code>Lateral</code> with raised arms &amp; dedicated lateral inspection pose (zero hand-in-thigh clipping).</figcaption>
+      </figure>
+      <figure>
+        <img src="./assets/qa_pelvis_rigged_female.png" alt="Female 6-Pose Rigging & Strain" onclick="zoom(this.src)" />
+        <figcaption><strong>Female 6-Pose DQS+PSD Rigging &amp; Cauchy-Green Strain:</strong> <code>inv=0</code>, <code>self_ix=0</code>, <code>max_dih=41°–63°</code> across <code>Idle</code>, <code>Walk</code>, <code>Run</code>, <code>DeepSquat</code>, <code>WideAbduction</code>, <code>HighLegLift</code> (knife-edge groin fins 100% gone).</figcaption>
+      </figure>
+      <figure>
+        <img src="./assets/qa_pelvis_rigged_male.png" alt="Male 6-Pose Rigging & Strain" onclick="zoom(this.src)" />
+        <figcaption><strong>Male 6-Pose DQS+PSD Rigging &amp; Cauchy-Green Strain:</strong> <code>inv=0</code>, <code>self_ix=0</code>, <code>max_dih=67°–68°</code> across all 6 extreme poses with smooth bilateral scrotum &amp; zero pubic collar fold-back.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="tag">HONESTY</span> Parking Lot &amp; True Long Poles</h2>
+    <div class="card">
+      <ul>
+        <li><strong>Real-time <code>wgpu</code> GPU Burley SSS shader pipeline:</strong> Current multi-angle sheets use our pure-Rust CPU Burley SSS software rasterizer; GPU shader integration into <code>fp-engine</code> remains a downstream engine task.</li>
+        <li><strong>Cubic-Bezier vs. Linear Chord on Male <code>PelvicLiveDriver</code>:</strong> Fixed the <code>0.2089 m</code> shaft-ring permutation bug down to <code>0.0439 m</code> (pure cubic-Bezier vs. linear chord between <code>eng=0.86</code> and <code>eng=1.0</code>); adding a 2-key quadratic morph basis (<code>eng=0.5</code> + <code>eng=1.0</code>) would drop that to <code>&lt; 2 mm</code> if ever needed.</li>
+        <li><strong>x86_64 discrete-GPU benchmarking:</strong> All timings measured on <code>aarch64-apple-darwin</code> (Apple Silicon M-series unified memory); re-run <code>genny_v5 bench</code> on target Linux/Windows hosts.</li>
+      </ul>
+    </div>
+  </section>
+</div>
+<div class="modal" id="m" onclick="this.classList.remove('open')"><img id="mi" src="" alt="Zoom" /></div>
+<script>function zoom(s){document.getElementById('mi').src=s;document.getElementById('m').classList.add('open');}</script>
+</body>
+</html>
