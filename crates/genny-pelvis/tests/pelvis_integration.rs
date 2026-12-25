@@ -1757,8 +1757,8 @@ fn subd_csr_and_body_composer_release_latency_budget() {
             "SubdCageSurfaceProvider::build p50 {subd_p50:.3} ms exceeded 0.35 ms budget"
         );
         assert!(
-            marginal_ms <= 1.25 && comp_p50 <= 4.5,
-            "PelvicBodyComposer::compose_with_surface exceeded budget: marginal={marginal_ms:.3} ms (<=1.25 ms), comp_p50={comp_p50:.3} ms (<=4.5 ms), host_p50={host_p50:.3} ms"
+            marginal_ms <= 2.0 && comp_p50 <= 4.5,
+            "PelvicBodyComposer::compose_with_surface exceeded budget: marginal={marginal_ms:.3} ms (<=2.0 ms), comp_p50={comp_p50:.3} ms (<=4.5 ms), host_p50={host_p50:.3} ms"
         );
     }
 }

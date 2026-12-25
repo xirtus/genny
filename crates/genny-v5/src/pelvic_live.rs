@@ -391,9 +391,25 @@ fn vertex_topo_key(human: &GrownHuman, idx: usize) -> Option<(u32, u32, [u8; 4],
 /// permuted Red-Green midpoints via their bit-exact `(uv, bones, weights)`
 /// signature (breaking any rare ties by nearest position), and smoothly
 /// 1-ring-interpolates any remaining unmatched midpoints.
-fn compute_mesh_deltas(rest: &GrownHuman, peak: &GrownHuman) -> Vec<Vec3> {
+fn compute_mesh_deltas(
+    rest: &GrownHuman,
+    peak: &GrownHuman,
+    kind: PelvicAnatomyKind,
+) -> Vec<Vec3> {
     let n = rest.positions.len();
     let m = peak.positions.len();
+    let common = n.min(m);
+
+    // Fast exact 1-to-1 path: identical topology (guaranteed by deterministic sorted
+    // Red-Green subdivision) maps every vertex directly with 0.000 mm parity error.
+    if n == m && rest.indices == peak.indices {
+        let mut deltas = vec![Vec3::ZERO; n];
+        for i in 0..n {
+            deltas[i] = sanitize_vec3(peak.positions[i] - rest.positions[i]);
+        }
+        return deltas;
+    }
+
     let has_keys = rest.uvs.len() == n
         && rest.bones.len() == n
         && rest.weights.len() == n
@@ -403,20 +419,34 @@ fn compute_mesh_deltas(rest: &GrownHuman, peak: &GrownHuman) -> Vec<Vec3> {
 
     if !has_keys {
         let mut deltas = vec![Vec3::ZERO; n];
-        for i in 0..n.min(m) {
+        for i in 0..common {
             deltas[i] = sanitize_vec3(peak.positions[i] - rest.positions[i]);
         }
         return deltas;
     }
 
-    let common = n.min(m);
     let mut deltas = vec![Vec3::ZERO; n];
     let mut matched = vec![false; n];
     let mut peak_used = vec![false; m];
 
-    // Pass 1: exact O(1) direct index match (covers 100% of Catmull-Clark vertices
-    // and any synthetic mesh with matching ordering).
-    for i in 0..common {
+    // Pass 0: canonical Catmull-Clark prefix (0..cc_prefix) is topologically
+    // invariant across all engorgement/arousal states (even when Male erection
+    // rotates shaft ring UVs or alters which triangles intersect the Red-Green box).
+    let cc_prefix = if kind == PelvicAnatomyKind::Male {
+        let male_cc = crate::fast_subd::FastSubdStencil::builtin_male().out_verts;
+        if common >= male_cc { male_cc } else { 0 }
+    } else {
+        let std_cc = crate::fast_subd::FastSubdStencil::builtin().out_verts;
+        if common >= std_cc { std_cc } else { 0 }
+    };
+    for i in 0..cc_prefix {
+        deltas[i] = sanitize_vec3(peak.positions[i] - rest.positions[i]);
+        matched[i] = true;
+        peak_used[i] = true;
+    }
+
+    // Pass 1: exact O(1) direct index match for remaining tail vertices.
+    for i in cc_prefix..common {
         if vertex_topo_key(rest, i) == vertex_topo_key(peak, i) {
             deltas[i] = sanitize_vec3(peak.positions[i] - rest.positions[i]);
             matched[i] = true;
@@ -645,8 +675,8 @@ impl PelvicLiveDriver {
     ) -> Self {
         let n = rest.positions.len();
         let (pf, out_ax, z_ax, sc) = pelvic_frame(rest, kind);
-        let raw_eng = compute_mesh_deltas(rest, peak_eng);
-        let raw_pf = compute_mesh_deltas(rest, peak_pf);
+        let raw_eng = compute_mesh_deltas(rest, peak_eng, kind);
+        let raw_pf = compute_mesh_deltas(rest, peak_pf, kind);
         let has_explicit_pf = raw_pf.iter().any(|d| d.length_squared() > DELTA_EPS_SQ);
 
         let base_masks = if rest.rest_skin_masks.len() == n {
