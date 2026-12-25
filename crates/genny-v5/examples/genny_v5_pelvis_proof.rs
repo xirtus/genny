@@ -19,8 +19,9 @@ use bevy_math::{Quat, Vec3, vec3};
 use foreplay_physiology::{Activity, Bed, Physiology, Subject};
 use genny_pelvis::{PelvisPhysiologyPlugin, PelvisStimulus};
 use genny_v5::{
-    Archetype, BaseCage, BuildOptions, GennyV5Basis, GrownHuman, HumanBone, HumanPose, MotionKind,
-    StrainSample, SurfaceStrainSolver, measure_height, pose_for_motion,
+    Archetype, BaseCage, BiophysicalChromophores, BuildOptions, BurleyDiffusionProfile,
+    GennyV5Basis, GrownHuman, HumanBone, HumanPose, SkinSurfaceMask, StrainSample,
+    SurfaceStrainSolver, measure_height, standard_pelvis_stress_poses,
 };
 use image::{Rgb, RgbImage};
 
@@ -91,13 +92,14 @@ fn render_v5_tile(
     pos: &[Vec3],
     nrm: &[Vec3],
     colors: &[[f32; 3]],
+    skin_masks: &[SkinSurfaceMask],
     indices: &[u32],
     strain_lookup: Option<&HashMap<usize, StrainSample>>,
+    burley: &BurleyDiffusionProfile,
     target: Vec3,
     span_m: f32,
     yaw_deg: f32,
     pitch_deg: f32,
-    moisture: f32,
 ) {
     let (sy, cy) = yaw_deg.to_radians().sin_cos();
     let (sp, cp) = pitch_deg.to_radians().sin_cos();
@@ -106,11 +108,17 @@ fn render_v5_tile(
     let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
     let up = right.cross(fwd).normalize_or(Vec3::Y);
     let view_dir = -fwd;
-    let key = (right * 0.42 + up * 0.62 + view_dir * 0.66).normalize();
-    let fill = (-right * 0.55 + up * 0.25 + view_dir * 0.35).normalize();
+    let key = (right * 0.42 + up * 0.58 + view_dir * 0.69).normalize();
+    let fill = (-right * 0.58 + up * 0.24 + view_dir * 0.34).normalize();
+    let rim = (-right * 0.35 + up * 0.48 - view_dir * 0.42).normalize();
     let half_key = (key + view_dir).normalize();
     let scale = size as f32 / span_m;
     let half = size as f32 * 0.5;
+    let inv_burley_albedo = [
+        1.0 / burley.albedo_rgb[0].max(0.05),
+        1.0 / burley.albedo_rgb[1].max(0.05),
+        1.0 / burley.albedo_rgb[2].max(0.05),
+    ];
 
     let proj: Vec<[f32; 3]> = pos
         .iter()
@@ -143,6 +151,9 @@ fn render_v5_tile(
             }
         };
         let (c0, c1, c2) = (color_of(i0), color_of(i1), color_of(i2));
+        let m0 = skin_masks.get(i0).copied().unwrap_or_default();
+        let m1 = skin_masks.get(i1).copied().unwrap_or_default();
+        let m2 = skin_masks.get(i2).copied().unwrap_or_default();
 
         for y in y0..=y1 {
             let py = y as f32 + 0.5;
@@ -164,16 +175,59 @@ fn render_v5_tile(
                 if n.dot(view_dir) < 0.0 {
                     n = -n;
                 }
-                let ndl = n.dot(key).max(0.0);
-                let wrap = ((n.dot(key) + 0.35) / 1.35).clamp(0.0, 1.0);
-                let spec_pow = 24.0 + 48.0 * moisture;
-                let spec = n.dot(half_key).max(0.0).powf(spec_pow) * (0.04 + 0.22 * moisture);
-                let lit = 0.20 + 0.62 * (0.65 * ndl + 0.35 * wrap) + 0.20 * n.dot(fill).max(0.0);
-                let col = [
-                    (c0[0] * w0 + c1[0] * w1 + c2[0] * w2) * lit + spec,
-                    (c0[1] * w0 + c1[1] * w1 + c2[1] * w2) * lit + spec,
-                    (c0[2] * w0 + c1[2] * w1 + c2[2] * w2) * lit + spec,
+                let base = [
+                    c0[0] * w0 + c1[0] * w1 + c2[0] * w2,
+                    c0[1] * w0 + c1[1] * w1 + c2[1] * w2,
+                    c0[2] * w0 + c1[2] * w1 + c2[2] * w2,
                 ];
+
+                let col = if strain_lookup.is_some() {
+                    let ndl = n.dot(key).max(0.0);
+                    let lit = 0.28 + 0.58 * ndl + 0.18 * n.dot(fill).max(0.0);
+                    [base[0] * lit, base[1] * lit, base[2] * lit]
+                } else {
+                    // Localized per-vertex moisture, roughness, flush & Burley spectral SSS
+                    // so wet sheen concentrates on mucosal/vestibular tissue while dry thighs stay soft matte.
+                    let v_moist = (m0.moisture * w0 + m1.moisture * w1 + m2.moisture * w2).clamp(0.0, 1.0);
+                    let v_rough = (m0.roughness * w0 + m1.roughness * w1 + m2.roughness * w2).clamp(0.12, 0.95);
+                    let v_flush = (m0.flush * w0 + m1.flush * w1 + m2.flush * w2).clamp(0.0, 1.0);
+                    let v_cav = (m0.microcavity * w0 + m1.microcavity * w1 + m2.microcavity * w2).clamp(0.0, 0.5);
+
+                    let ndl_signed = n.dot(key);
+                    let fill_ndl = n.dot(fill).max(0.0);
+                    let rim_ndl = n.dot(rim).max(0.0);
+                    let ndv = n.dot(view_dir).clamp(0.0, 1.0);
+
+                    let flush_excess = ((v_flush - 0.14) / 0.86).clamp(0.0, 1.0);
+                    let thickness = (0.76 - 0.42 * flush_excess).clamp(0.28, 0.85);
+                    let sss_wrap = burley.subsurface_wrap_rgb(ndl_signed, thickness);
+                    let ao = 1.0 - 0.18 * v_cav;
+                    let hemi = 0.15 + 0.05 * n.y.clamp(-1.0, 1.0);
+
+                    let flushed_albedo = [
+                        (base[0] * (1.0 + 0.06 * flush_excess)).clamp(0.0, 1.0),
+                        (base[1] * (1.0 - 0.14 * flush_excess)).clamp(0.0, 1.0),
+                        (base[2] * (1.0 - 0.11 * flush_excess)).clamp(0.0, 1.0),
+                    ];
+
+                    let wet = ((v_moist - 0.12) / 0.88).clamp(0.0, 1.0);
+                    let ndh = n.dot(half_key).max(0.0);
+                    let f0 = 0.02 + 0.03 * wet;
+                    let fresnel = f0 + (1.0 - f0) * (1.0 - ndv).powi(5);
+                    let dry_spec = ndh.powf(12.0) * 0.016 * (1.0 - v_rough).max(0.10);
+                    let wet_pow = 36.0 + 130.0 * wet * (1.0 - v_rough).clamp(0.15, 0.90);
+                    let wet_spec = ndh.powf(wet_pow) * (0.34 * wet * (0.40 + 0.60 * fresnel));
+                    let spec = dry_spec + wet_spec;
+
+                    let mut out = [0.0f32; 3];
+                    for ch_i in 0..3 {
+                        let sss_key = (sss_wrap[ch_i] * inv_burley_albedo[ch_i]).clamp(0.0, 1.35);
+                        let irr = (hemi + 0.72 * sss_key + 0.20 * fill_ndl + 0.06 * rim_ndl) * ao;
+                        out[ch_i] = flushed_albedo[ch_i] * irr + spec;
+                    }
+                    out
+                };
+
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
                 img.put_pixel(
                     (ox + x) as u32,
@@ -186,30 +240,7 @@ fn render_v5_tile(
 }
 
 fn make_pose_suite() -> Vec<(&'static str, HumanPose)> {
-    let mut squat = HumanPose::default();
-    squat.root_offset = vec3(0.0, -0.34, -0.06);
-    squat.local_rot[HumanBone::Pelvis as usize] = Quat::from_rotation_x(0.24);
-    squat.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_x(-1.35) * Quat::from_rotation_z(0.16);
-    squat.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_x(-1.35) * Quat::from_rotation_z(-0.16);
-    squat.local_rot[HumanBone::ShinL as usize] = Quat::from_rotation_x(1.65);
-    squat.local_rot[HumanBone::ShinR as usize] = Quat::from_rotation_x(1.65);
-
-    let mut abduct = HumanPose::default();
-    abduct.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_z(0.72) * Quat::from_rotation_x(-0.18);
-    abduct.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_z(-0.72) * Quat::from_rotation_x(-0.18);
-
-    let mut high_lift = HumanPose::default();
-    high_lift.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_x(-1.18) * Quat::from_rotation_z(0.38);
-    high_lift.local_rot[HumanBone::ShinL as usize] = Quat::from_rotation_x(0.75);
-
-    vec![
-        ("Idle", pose_for_motion(MotionKind::Idle, 0.0)),
-        ("Walk", pose_for_motion(MotionKind::Walk, 0.25)),
-        ("Run", pose_for_motion(MotionKind::Run, 0.35)),
-        ("DeepSquat", squat),
-        ("WideAbduction", abduct),
-        ("HighLegLift", high_lift),
-    ]
+    standard_pelvis_stress_poses()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -250,7 +281,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let tile = 320usize;
     let pad = 8usize;
+    let burley = BurleyDiffusionProfile::from_chromophores(&BiophysicalChromophores::fitzpatrick(2));
     let mut sweep_sheet = RgbImage::from_pixel(
+        (4 * tile + 5 * pad) as u32,
+        (2 * tile + 3 * pad) as u32,
+        Rgb([18, 20, 26]),
+    );
+    let mut multiangle_sheet = RgbImage::from_pixel(
         (4 * tile + 5 * pad) as u32,
         (2 * tile + 3 * pad) as u32,
         Rgb([18, 20, 26]),
@@ -291,19 +328,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &p_pos,
                 &p_nrm,
                 &human.colors,
+                &human.skin_masks,
                 &human.indices,
                 None,
+                &burley,
                 cen,
                 span,
                 16.0,
                 *pitch,
-                drv.moisture,
             );
+            if col == 2 {
+                // Multi-angle close-up sheet: Front, 3/4 Grazing, Inferior/Perineal, Lateral.
+                let base_span = if row == 0 { 0.24 } else { 0.30 };
+                let angles: [(f32, f32, f32); 4] = [
+                    (0.0, if row == 0 { -16.0 } else { -8.0 }, base_span),
+                    (34.0, if row == 0 { -18.0 } else { -10.0 }, base_span),
+                    (0.0, -62.0, base_span * 0.96),
+                    (82.0, -8.0, base_span * 1.05),
+                ];
+                for (ac, &(yaw, apitch, aspan)) in angles.iter().enumerate() {
+                    render_v5_tile(
+                        &mut multiangle_sheet,
+                        pad + ac * (tile + pad),
+                        pad + row * (tile + pad),
+                        tile,
+                        &p_pos,
+                        &p_nrm,
+                        &human.colors,
+                        &human.skin_masks,
+                        &human.indices,
+                        None,
+                        &burley,
+                        cen,
+                        aspan,
+                        yaw,
+                        apitch,
+                    );
+                }
+            }
             let _ = dname;
         }
     }
     let sweep_png = out_dir.join("v5_pelvis_physiology_sweep.png");
     sweep_sheet.save(&sweep_png)?;
+    let multiangle_png = out_dir.join("v5_pelvis_multiangle.png");
+    multiangle_sheet.save(&multiangle_png)?;
 
     // 2. Rigging & Extreme-Pose Cauchy-Green Stretching Proof (Female & Male).
     let poses = make_pose_suite();
@@ -359,13 +428,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &p_pos,
                 &p_nrm,
                 &human.colors,
+                &human.skin_masks,
                 &human.indices,
                 None,
+                &burley,
                 cen,
                 span,
                 cyaw,
                 cpitch,
-                d_peak.moisture,
             );
             render_v5_tile(
                 &mut sheet,
@@ -375,13 +445,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &p_pos,
                 &p_nrm,
                 &human.colors,
+                &human.skin_masks,
                 &human.indices,
                 Some(&lookup),
+                &burley,
                 cen,
                 span,
                 cyaw,
                 cpitch,
-                0.0,
             );
         }
         let path = out_dir.join(fname);
@@ -390,5 +461,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("Wrote {}", sweep_png.display());
+    println!("Wrote {}", multiangle_png.display());
     Ok(())
 }
