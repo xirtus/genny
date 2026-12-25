@@ -30,8 +30,8 @@ use genny_pelvis::bus::{ANATOMY_BUS_NAMESPACE, AnatomyBusPrediction, PelvicAnato
 use genny_pelvis::physiology::{PelvisPhysiologyConfig, PelvisPhysiologyPlugin, PelvisStimulus};
 
 use crate::cage::{
-    BaseCage, BuildOptions, GrownHuman, HumanBone, PelvicAnatomyKind, SkinChartRegion,
-    SkinSurfaceMask, measure_crotch_y, measure_height,
+    BONE_COUNT, BaseCage, BuildOptions, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind,
+    SkinChartRegion, SkinSurfaceMask, measure_crotch_y, measure_height,
 };
 use crate::presets::{Archetype, GennyV5Basis};
 use crate::retarget::{ANATOMY_NAMESPACE, GennyInstinctRouter};
@@ -610,6 +610,7 @@ fn analytical_pelvic_deltas(
 #[derive(Clone, Debug)]
 pub struct PelvicLiveDriver {
     kind: PelvicAnatomyKind,
+    scale: f32,
     total_mesh_verts: usize,
     max_roi_index: usize,
     roi_indices: Vec<u32>,
@@ -623,6 +624,12 @@ pub struct PelvicLiveDriver {
     rest_mask: Vec<SkinSurfaceMask>,
     /// Compact index list into `0..roi_indices.len()` for mucosal vertices only.
     mucosa_slots: Vec<u32>,
+    /// Direct mesh vertex indices for mobile soft-tissue collision & sway.
+    soft_vert_indices: Vec<u32>,
+    /// Precomputed collision pushout weights (`0.0..=1.0`, `1.0` on mobile shaft/sac/folds).
+    soft_push_weight: Vec<f32>,
+    /// Per-`soft_vert_indices` pendulous cremasteric/gravity sway weight (`0.0..=1.0`).
+    sway_weight: Vec<f32>,
 }
 
 impl PelvicLiveDriver {
@@ -658,6 +665,9 @@ impl PelvicLiveDriver {
         let mut mucosa_weight = Vec::new();
         let mut rest_mask = Vec::new();
         let mut mucosa_slots = Vec::new();
+        let mut soft_vert_indices = Vec::new();
+        let mut soft_push_weight = Vec::new();
+        let mut sway_weight = Vec::new();
         let mut max_roi_index = 0usize;
 
         for i in 0..n {
@@ -681,12 +691,38 @@ impl PelvicLiveDriver {
                 0.0
             };
 
+            // Determine mobile soft-tissue collision weight & pendulous sway weight (0 at rigid collar).
+            let rel = p - pf;
+            let (sw, pend_w) = match kind {
+                PelvicAnatomyKind::Male => {
+                    let eng_m = eng_d.length();
+                    let pf_m = pf_d.length();
+                    let shaft_mob = smoothstep(0.004 * sc, 0.016 * sc, eng_m);
+                    let sac_mob = smoothstep(0.003 * sc, 0.010 * sc, pf_m)
+                        * smoothstep(0.006 * sc, 0.022 * sc, pf.y - p.y);
+                    let mob = shaft_mob.max(sac_mob).clamp(0.0, 1.0);
+                    let pend = sac_mob
+                        .max(shaft_mob * smoothstep(0.012 * sc, 0.055 * sc, eng_m))
+                        .clamp(0.0, 1.0);
+                    (mob, pend)
+                }
+                PelvicAnatomyKind::Female => {
+                    let ax = rel.x.abs() / sc;
+                    let lz = rel.dot(z_ax) / sc;
+                    let env = (1.0 - smoothstep(0.022, 0.044, ax))
+                        * (1.0 - smoothstep(0.042, 0.072, lz.abs()));
+                    let mob = (env * (0.45 + 0.55 * mw)).clamp(0.0, 1.0);
+                    (mob, 0.25 * mob)
+                }
+                PelvicAnatomyKind::Neutral => (0.0, 0.0),
+            };
+
             let has_delta = eng_d.length_squared() > DELTA_EPS_SQ
                 || pf_d.length_squared() > DELTA_EPS_SQ
                 || ap_d.length_squared() > DELTA_EPS_SQ
                 || fold_d.length_squared() > DELTA_EPS_SQ;
 
-            if has_delta || is_mucosa {
+            if has_delta || is_mucosa || sw > 0.05 {
                 let slot = roi_indices.len() as u32;
                 roi_indices.push(i as u32);
                 rest_pos.push(p);
@@ -717,6 +753,16 @@ impl PelvicLiveDriver {
                 if mw > 0.0 {
                     mucosa_slots.push(slot);
                 }
+                if sw > 0.08 {
+                    soft_vert_indices.push(i as u32);
+                    let push_w = if sw >= 0.45 {
+                        1.0
+                    } else {
+                        smoothstep(0.0, 0.45, sw)
+                    };
+                    soft_push_weight.push(push_w);
+                    sway_weight.push(pend_w);
+                }
                 if i > max_roi_index {
                     max_roi_index = i;
                 }
@@ -725,6 +771,7 @@ impl PelvicLiveDriver {
 
         Self {
             kind,
+            scale: sc,
             total_mesh_verts: n,
             max_roi_index,
             roi_indices,
@@ -737,6 +784,9 @@ impl PelvicLiveDriver {
             mucosa_weight,
             rest_mask,
             mucosa_slots,
+            soft_vert_indices,
+            soft_push_weight,
+            sway_weight,
         }
     }
 
@@ -939,6 +989,181 @@ impl PelvicLiveDriver {
             &mut human.colors,
             &mut human.skin_masks,
         );
+    }
+
+    /// Computes posed world-space analytical collision capsules `[left_thigh, right_thigh, lower_belly]`
+    /// as `(seg_a, seg_b, radius_a, radius_b)` with **0 heap allocations** and strict `NaN`/`Inf` safety.
+    #[must_use]
+    pub fn collision_capsules(
+        &self,
+        pose: &HumanPose,
+        rest_heads: &[Vec3; BONE_COUNT],
+        parents: &[Option<u8>; BONE_COUNT],
+    ) -> [(Vec3, Vec3, f32, f32); 3] {
+        let mut world_q = [Quat::IDENTITY; BONE_COUNT];
+        let mut world_p = [Vec3::ZERO; BONE_COUNT];
+        let root_off = sanitize_vec3(pose.root_offset);
+        for i in 0..BONE_COUNT {
+            let local_q = sanitize_quat(pose.local_rot[i]);
+            let rh_i = sanitize_vec3(rest_heads[i]);
+            if let Some(par) = parents[i] {
+                let p = par as usize;
+                if p < i {
+                    world_q[i] = sanitize_quat(world_q[p] * local_q);
+                    let rh_p = sanitize_vec3(rest_heads[p]);
+                    world_p[i] = world_p[p] + world_q[p] * (rh_i - rh_p);
+                } else {
+                    world_q[i] = local_q;
+                    world_p[i] = rh_i + root_off;
+                }
+            } else {
+                world_q[i] = local_q;
+                world_p[i] = rh_i + root_off;
+            }
+        }
+
+        let sc = if self.scale.is_finite() && self.scale > 0.2 {
+            self.scale
+        } else {
+            1.0
+        };
+        let hip_l = world_p[HumanBone::ThighL as usize];
+        let knee_l = world_p[HumanBone::ShinL as usize];
+        let hip_r = world_p[HumanBone::ThighR as usize];
+        let knee_r = world_p[HumanBone::ShinR as usize];
+
+        let rest_hip_l = sanitize_vec3(rest_heads[HumanBone::ThighL as usize]);
+        let rest_hip_r = sanitize_vec3(rest_heads[HumanBone::ThighR as usize]);
+        let half_hip = (rest_hip_l.distance(rest_hip_r) * 0.5).clamp(0.065 * sc, 0.135 * sc);
+        let thigh_r0 = (half_hip - 0.028 * sc).clamp(0.048 * sc, 0.072 * sc);
+        let thigh_r1 = thigh_r0 * 0.76;
+
+        let cap_l = (
+            hip_l.lerp(knee_l, 0.12),
+            hip_l.lerp(knee_l, 0.85),
+            thigh_r0,
+            thigh_r1,
+        );
+        let cap_r = (
+            hip_r.lerp(knee_r, 0.12),
+            hip_r.lerp(knee_r, 0.85),
+            thigh_r0,
+            thigh_r1,
+        );
+
+        let pel_p = world_p[HumanBone::Pelvis as usize];
+        let pel_q = world_q[HumanBone::Pelvis as usize];
+        let lum_p = world_p[HumanBone::Lumbar as usize];
+        let lum_q = world_q[HumanBone::Lumbar as usize];
+        let tho_p = world_p[HumanBone::Thoracic as usize];
+
+        let belly_a = pel_p.lerp(lum_p, 0.40) + pel_q * vec3(0.0, 0.020 * sc, 0.032 * sc);
+        let belly_b = lum_p.lerp(tho_p, 0.45) + lum_q * vec3(0.0, 0.0, 0.036 * sc);
+        let cap_belly = (belly_a, belly_b, 0.072 * sc, 0.076 * sc);
+
+        [cap_l, cap_r, cap_belly]
+    }
+
+    /// Zero-allocation analytical soft-tissue thigh-cylinder & lower-belly capsule
+    /// collision pushout plus pose-aware cremasteric/gravity sway.
+    ///
+    /// Runs strictly over compact mobile soft-tissue ROI vertices (`< 0.02 ms`,
+    /// `0` heap allocations, `NaN`/`Inf`-safe), preventing erect or flaccid
+    /// anatomy from clipping into flexed thighs or the lower abdomen during
+    /// `DeepSquat`, `HighLegLift`, or extreme locomotion poses.
+    pub fn apply_soft_tissue_collision_into(
+        &self,
+        pose: &HumanPose,
+        rest_heads: &[Vec3; BONE_COUNT],
+        parents: &[Option<u8>; BONE_COUNT],
+        drive: &PelvicTissueDrive,
+        posed_pos: &mut [Vec3],
+    ) {
+        let m = self.soft_vert_indices.len();
+        if m == 0 || posed_pos.is_empty() {
+            return;
+        }
+
+        let sc = if self.scale.is_finite() && self.scale > 0.2 {
+            self.scale
+        } else {
+            1.0
+        };
+        let d = drive.sanitized();
+        let capsules = self.collision_capsules(pose, rest_heads, parents);
+
+        // Compute pelvis world frame on the stack for cremasteric/gravity sway & safe fallback normal.
+        let pel_q = sanitize_quat(pose.local_rot[HumanBone::Pelvis as usize]);
+        let pel_p = sanitize_vec3(rest_heads[HumanBone::Pelvis as usize])
+            + sanitize_vec3(pose.root_offset);
+        let pel_up = pel_q * Vec3::Y;
+        let pel_fwd = pel_q * Vec3::Z;
+
+        // Pose-aware gravity hang & cremasteric lift (suppressed by engorgement stiffness).
+        let stiffness = (1.0 - 0.68 * d.engorgement).clamp(0.20, 1.0)
+            * (1.0 - 0.58 * d.pelvic_floor_tone).clamp(0.25, 1.0);
+        let tilt_forward = (-pel_up.z).clamp(-1.0, 1.0);
+        let gravity_sway = Vec3::NEG_Y * (0.0075 * sc * stiffness * tilt_forward.abs())
+            + pel_fwd * (0.0045 * sc * stiffness * tilt_forward);
+        let cremasteric_lift = if self.kind == PelvicAnatomyKind::Male {
+            pel_up * (0.0080 * sc * d.pelvic_floor_tone)
+        } else {
+            pel_up * (0.0030 * sc * d.pelvic_floor_tone)
+        };
+        let total_sway = gravity_sway + cremasteric_lift;
+        let has_sway = total_sway.length_squared() > 1e-12;
+        let margin = 0.0025 * sc;
+        let fallback_p = pel_p + pel_fwd * (0.12 * sc);
+
+        // Precompute invariant capsule segment vectors and reciprocals once outside the vertex loop.
+        let pre_caps: [(Vec3, Vec3, f32, f32, f32); 3] = core::array::from_fn(|ci| {
+            let (a, b, r0, r1) = capsules[ci];
+            let ab = b - a;
+            let len_sq = ab.length_squared();
+            let inv_len_sq = if len_sq > 1e-10 { 1.0 / len_sq } else { 0.0 };
+            (a, ab, inv_len_sq, r0 + margin, r1 - r0)
+        });
+
+        let verts = &self.soft_vert_indices[..m];
+        let pushes = &self.soft_push_weight[..m];
+        let sways = &self.sway_weight[..m];
+        let in_bounds = posed_pos.len() > self.max_roi_index;
+
+        for idx in 0..m {
+            let vi = verts[idx] as usize;
+            if !in_bounds && vi >= posed_pos.len() {
+                continue;
+            }
+            let raw_p = posed_pos[vi];
+            let mut p = if raw_p.is_finite() { raw_p } else { fallback_p };
+
+            if has_sway {
+                p += total_sway * sways[idx];
+            }
+
+            let push_w = pushes[idx];
+            for &(a, ab, inv_len_sq, r0_m, dr) in &pre_caps {
+                let pa = p - a;
+                let t = (pa.dot(ab) * inv_len_sq).clamp(0.0, 1.0);
+                let diff = pa - ab * t;
+                let radius = r0_m + dr * t;
+                let dist_sq = diff.length_squared();
+                if dist_sq < radius * radius {
+                    let dist = dist_sq.sqrt();
+                    let dir = if dist > 1e-6 { diff / dist } else { pel_fwd };
+                    p += dir * ((radius - dist) * push_w);
+                }
+            }
+
+            posed_pos[vi] = if p.is_finite() { p } else { fallback_p };
+        }
+    }
+
+    /// Number of compact mobile soft-tissue vertices checked by [`Self::apply_soft_tissue_collision_into`].
+    #[inline]
+    #[must_use]
+    pub fn soft_tissue_vertex_count(&self) -> usize {
+        self.soft_vert_indices.len()
     }
 
     /// Pelvic anatomy variant this driver was precomputed for.

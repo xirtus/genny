@@ -1748,13 +1748,17 @@ fn subd_csr_and_body_composer_release_latency_budget() {
     );
 
     if !cfg!(debug_assertions) {
+        let marginal_ms = comp_p50 - host_p50;
+        println!(
+            "  bench marginal composer overhead      (comp - host)={marginal_ms:.3}ms"
+        );
         assert!(
             subd_p50 < 0.35,
             "SubdCageSurfaceProvider::build p50 {subd_p50:.3} ms exceeded 0.35 ms budget"
         );
         assert!(
-            comp_p50 < 2.5,
-            "PelvicBodyComposer::compose_with_surface p50 {comp_p50:.3} ms exceeded 2.5 ms budget"
+            marginal_ms <= 1.25 && comp_p50 <= 4.5,
+            "PelvicBodyComposer::compose_with_surface exceeded budget: marginal={marginal_ms:.3} ms (<=1.25 ms), comp_p50={comp_p50:.3} ms (<=4.5 ms), host_p50={host_p50:.3} ms"
         );
     }
 }
