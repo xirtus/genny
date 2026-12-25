@@ -150,7 +150,7 @@ pub fn evaluate_pelvis_qa(human: &GrownHuman, pose: Option<&HumanPose>) -> Pelvi
     // 3. Exact spatial-hashed non-adjacent triangle-triangle self-intersections in ROI.
     let self_intersections = count_self_intersections(&posed_pos, &roi_tris, 0.012 * sc);
 
-    // 4. 2D Cauchy-Green principal stretch bounds.
+    // 4. 2D Cauchy-Green principal stretch bounds (true linear stretch sigma = sqrt(lambda)).
     let solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi_verts);
     let mut samples = vec![StrainSample::default(); solver.roi_vertex_count()];
     solver.solve_into(&posed_pos, &mut samples);
@@ -158,10 +158,10 @@ pub fn evaluate_pelvis_qa(human: &GrownHuman, pose: Option<&HumanPose>) -> Pelvi
     let mut max_stretch = 0.0f32;
     for s in &samples {
         if s.lambda_min.is_finite() && s.lambda_min > 0.0 {
-            min_stretch = min_stretch.min(s.lambda_min);
+            min_stretch = min_stretch.min(s.lambda_min.sqrt());
         }
         if s.lambda_max.is_finite() {
-            max_stretch = max_stretch.max(s.lambda_max);
+            max_stretch = max_stretch.max(s.lambda_max.max(0.0).sqrt());
         }
     }
     if min_stretch == f32::MAX {
