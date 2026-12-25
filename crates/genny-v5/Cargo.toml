@@ -15,6 +15,7 @@ foreplay-physiology = { path = "../foreplay-physiology", default-features = fals
 foreplay-skin = { path = "../foreplay-skin" }
 
 [dev-dependencies]
+genny-pelvis = { path = "../genny-pelvis" }
 image.workspace = true
 
 [lints]

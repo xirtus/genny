@@ -367,3 +367,92 @@ fn kintsugi_crotch_height_and_warped_hip_pivots_are_never_clamped() {
         "expected >500 refined pelvic vertices around real crotch {crotch_y:.4}, got {refined_near_crotch}"
     );
 }
+
+#[test]
+fn pelvis_physiology_plugin_drives_watertight_female_and_male_across_extreme_poses() {
+    use bevy_math::{Quat, vec3};
+    use foreplay_physiology::{Activity, Physiology, Subject};
+    use genny_pelvis::{PelvisPhysiologyPlugin, PelvisStimulus};
+    use genny_v5::{HumanPose, StrainSample, SurfaceStrainSolver};
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+
+    let mut phys = Physiology::new(Subject::default());
+    phys.advance(10.0 * 60.0, &Activity::rest());
+    let mut plugin = PelvisPhysiologyPlugin::new();
+
+    let rest_drive = phys
+        .advance_with_plugins(30.0, &Activity::rest(), &mut [&mut plugin])
+        .expect("rest drive");
+    plugin.set_stimulus(PelvisStimulus {
+        arousal: 1.0,
+        pelvic_floor_command: 0.4,
+        thermal_delta_c: 0.4,
+    });
+    let peak_drive = phys
+        .advance_with_plugins(180.0, &Activity::rest(), &mut [&mut plugin])
+        .expect("peak drive");
+    assert_eq!(phys.blood.lost_l, 0.0);
+    assert!(peak_drive.engorgement > 0.65);
+
+    let mut abduct = HumanPose::default();
+    abduct.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_z(0.72);
+    abduct.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_z(-0.72);
+
+    let mut squat = HumanPose::default();
+    squat.root_offset = vec3(0.0, -0.34, -0.06);
+    squat.local_rot[HumanBone::Pelvis as usize] = Quat::from_rotation_x(0.24);
+    squat.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_x(-1.35);
+    squat.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_x(-1.35);
+    squat.local_rot[HumanBone::ShinL as usize] = Quat::from_rotation_x(1.65);
+    squat.local_rot[HumanBone::ShinR as usize] = Quat::from_rotation_x(1.65);
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let h_rest = basis.build_archetype(cage, arch, true, &rest_drive, &opts);
+        let h_peak = basis.build_archetype(cage, arch, true, &peak_drive, &opts);
+        assert!(h_rest.topology_stats().is_watertight());
+        assert!(h_peak.topology_stats().is_watertight());
+
+        let max_phys_disp = h_rest
+            .positions
+            .iter()
+            .zip(&h_peak.positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_phys_disp > 0.001,
+            "{arch:?}: expected measurable PelvisPhysiologyPlugin geometry response, got {max_phys_disp}"
+        );
+
+        let h_m = measure_height(&h_peak.rest_positions).unwrap_or(1.72);
+        let roi: Vec<u32> = h_peak
+            .rest_positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p.x.abs() < 0.14 && p.y > 0.36 * h_m && p.y < 0.58 * h_m).then_some(i as u32)
+            })
+            .collect();
+        let solver = SurfaceStrainSolver::build(&h_peak.rest_positions, &h_peak.indices, &roi);
+        let mut samples = vec![StrainSample::default(); solver.roi_vertex_count()];
+
+        for pose in [
+            pose_for_motion(MotionKind::Walk, 0.25),
+            pose_for_motion(MotionKind::Run, 0.35),
+            abduct.clone(),
+            squat.clone(),
+        ] {
+            let (pp, pn) = h_peak.posed(&pose);
+            assert!(pp.iter().all(|p| p.is_finite()));
+            assert!(pn.iter().all(|n| n.is_finite()));
+            solver.solve_into(&pp, &mut samples);
+            assert!(
+                samples
+                    .iter()
+                    .all(|s| s.lambda_min.is_finite() && s.lambda_max.is_finite() && s.lambda_max > 0.0)
+            );
+        }
+    }
+}

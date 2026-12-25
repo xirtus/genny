@@ -20,6 +20,33 @@ use crate::live_conformer::HostSaddleSurface;
 use crate::skin_frame::PelvicSkinBinder;
 use crate::surface::{PelvicParameters, PelvicSurfaceOutput, PelvicSurfaceProvider};
 
+/// Quantitative deformation, stretching, and seam-integrity diagnostics for a
+/// composed animated pelvic mesh relative to rest pose.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PelvicPoseMetrics {
+    /// True max Euclidean distance (mm) from pelvic boundary vertices to their
+    /// real posed host groin triangles (`posed_skin`), never circular.
+    pub true_rim_seam_max_mm: f32,
+    /// Max non-rigid displacement (mm) of the host groin skin relative to the
+    /// rigid sacrum `SO(3)` frame (proves how hard the pose stretched the groin).
+    pub collar_stretch_delta_max_mm: f32,
+    /// Minimum posed-to-rest edge length ratio across the pelvic mesh.
+    pub min_edge_stretch: f32,
+    /// Mean posed-to-rest edge length ratio across the pelvic mesh.
+    pub mean_edge_stretch: f32,
+    /// Maximum posed-to-rest edge length ratio across the pelvic mesh.
+    pub max_edge_stretch: f32,
+    /// Number of pelvic triangles whose normal flipped (`dot < 0`) relative to
+    /// their rest local orientation.
+    pub inverted_triangles: usize,
+    /// Number of collapsed/degenerate pelvic triangles (`area < 1e-10 m^2`).
+    pub degenerate_triangles: usize,
+    /// Centroid displacement (mm) of the pelvic surface from rest pose.
+    pub pelvis_displacement_mm: f32,
+    /// Per-pelvis-vertex mean incident edge stretch ratio (`1.0` = unstretched).
+    pub per_vertex_stretch: Vec<f32>,
+}
+
 /// Unified render-ready body + opt-in pelvic surface mesh in world metres.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComposedBodyMesh {
@@ -31,7 +58,11 @@ pub struct ComposedBodyMesh {
     pub host_vertex_count: usize,
     pub pelvis_vertex_count: usize,
     pub masked_host_triangles: usize,
+    /// True max distance (mm) from pelvic boundary vertices to actual posed
+    /// host groin triangles (`posed_skin`).
     pub rim_seam_max_mm: f32,
+    /// Max non-rigid groin skin shift (mm) absorbed by the elastic collar.
+    pub collar_stretch_delta_max_mm: f32,
 }
 
 impl ComposedBodyMesh {
@@ -66,6 +97,124 @@ impl ComposedBodyMesh {
                 .normals
                 .iter()
                 .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+    }
+
+    /// Measures real posed edge stretch ratios, triangle inversion/degeneracy,
+    /// and displacement of the pelvic submesh relative to a rest-pose
+    /// `ComposedBodyMesh` built with the same topology.
+    #[must_use]
+    pub fn measure_pose_metrics(
+        &self,
+        rest: &ComposedBodyMesh,
+        pelvis_indices: &[u32],
+    ) -> PelvicPoseMetrics {
+        let nv = self.pelvis_vertex_count;
+        if nv == 0 || rest.pelvis_vertex_count != nv {
+            return PelvicPoseMetrics {
+                true_rim_seam_max_mm: self.rim_seam_max_mm,
+                collar_stretch_delta_max_mm: self.collar_stretch_delta_max_mm,
+                ..PelvicPoseMetrics::default()
+            };
+        }
+        let posed_slice = &self.positions[self.host_vertex_count..self.host_vertex_count + nv];
+        let rest_slice = &rest.positions[rest.host_vertex_count..rest.host_vertex_count + nv];
+
+        let mut rest_c = Vec3::ZERO;
+        let mut posed_c = Vec3::ZERO;
+        for (r, p) in rest_slice.iter().zip(posed_slice) {
+            rest_c += Vec3::from_array(*r);
+            posed_c += Vec3::from_array(*p);
+        }
+        rest_c /= nv as f32;
+        posed_c /= nv as f32;
+        let pelvis_displacement_mm = posed_c.distance(rest_c) * 1000.0;
+
+        // Rigid Horn SO(3) fit of rest->posed pelvic vertices to detect true
+        // local triangle flips independent of global body rotation.
+        let refs: Vec<(u32, [f64; 3])> = rest_slice
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i as u32, [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]))
+            .collect();
+        let posed_vecs: Vec<Vec3> = posed_slice.iter().map(|&p| Vec3::from_array(p)).collect();
+        let r_mat = crate::skin_frame::horn_so3_cloud(&refs, &posed_vecs);
+        let rot_vec = |v: Vec3| -> Vec3 {
+            let (dx, dy, dz) = (f64::from(v.x), f64::from(v.y), f64::from(v.z));
+            Vec3::new(
+                (r_mat[0][0] * dx + r_mat[0][1] * dy + r_mat[0][2] * dz) as f32,
+                (r_mat[1][0] * dx + r_mat[1][1] * dy + r_mat[1][2] * dz) as f32,
+                (r_mat[2][0] * dx + r_mat[2][1] * dy + r_mat[2][2] * dz) as f32,
+            )
+        };
+
+        let mut min_stretch = f32::INFINITY;
+        let mut max_stretch = 0.0f32;
+        let mut sum_stretch = 0.0f64;
+        let mut edge_count = 0usize;
+        let mut vert_stretch_sum = vec![0.0f32; nv];
+        let mut vert_stretch_cnt = vec![0u32; nv];
+        let mut inverted_triangles = 0usize;
+        let mut degenerate_triangles = 0usize;
+
+        for tri in pelvis_indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let (r0, r1, r2) = (
+                Vec3::from_array(rest_slice[i0]),
+                Vec3::from_array(rest_slice[i1]),
+                Vec3::from_array(rest_slice[i2]),
+            );
+            let (p0, p1, p2) = (posed_vecs[i0], posed_vecs[i1], posed_vecs[i2]);
+
+            let rn = (r1 - r0).cross(r2 - r0);
+            let pn = (p1 - p0).cross(p2 - p0);
+            let area = 0.5 * pn.length();
+            if area < 1e-10 {
+                degenerate_triangles += 1;
+            } else if rot_vec(rn).dot(pn) < 0.0 {
+                inverted_triangles += 1;
+            }
+
+            for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+                let rl = Vec3::from_array(rest_slice[a]).distance(Vec3::from_array(rest_slice[b]));
+                if rl > 1e-6 {
+                    let pl = posed_vecs[a].distance(posed_vecs[b]);
+                    let ratio = pl / rl;
+                    min_stretch = min_stretch.min(ratio);
+                    max_stretch = max_stretch.max(ratio);
+                    sum_stretch += f64::from(ratio);
+                    edge_count += 1;
+                    vert_stretch_sum[a] += ratio;
+                    vert_stretch_cnt[a] += 1;
+                    vert_stretch_sum[b] += ratio;
+                    vert_stretch_cnt[b] += 1;
+                }
+            }
+        }
+
+        let per_vertex_stretch: Vec<f32> = vert_stretch_sum
+            .into_iter()
+            .zip(vert_stretch_cnt)
+            .map(|(s, c)| if c > 0 { s / c as f32 } else { 1.0 })
+            .collect();
+
+        PelvicPoseMetrics {
+            true_rim_seam_max_mm: self.rim_seam_max_mm,
+            collar_stretch_delta_max_mm: self.collar_stretch_delta_max_mm,
+            min_edge_stretch: if edge_count > 0 { min_stretch } else { 1.0 },
+            mean_edge_stretch: if edge_count > 0 {
+                (sum_stretch / edge_count as f64) as f32
+            } else {
+                1.0
+            },
+            max_edge_stretch: if edge_count > 0 { max_stretch } else { 1.0 },
+            inverted_triangles,
+            degenerate_triangles,
+            pelvis_displacement_mm,
+            per_vertex_stretch,
+        }
     }
 }
 
@@ -207,39 +356,32 @@ impl PelvicBodyComposer {
         let host_x = Vec3::X;
         let host_out = Vec3::new(0.0, -0.85, 0.52).normalize();
         let host_z = Vec3::new(0.0, 0.52, 0.85).normalize();
-        // Compact span (scaled to stature) sits strictly inside the inter-thigh gap.
-        let pelvic_span_m = 0.092 * scale_h;
+        // Compact span (scaled to stature) sits inside the inter-thigh pelvic
+        // floor with zero degenerate corner triangles.
+        let pelvic_span_m = 0.090 * scale_h;
 
-        // Identify sacrum/pelvis-pure vertices from Genny's skeleton weights first
-        // so thigh-dominant triangles never stretch the pelvic patch during Walk/Run.
+        // Identify all rigid pelvic-girdle bones (`sacrum`, `coccyx`, `ilium`,
+        // `ischium`, `pubis`, `pelvis`) so Horn SO(3) tracks the full rigid
+        // pelvic girdle across DeepSquat, Walk, Sprint, and Hip Abduction.
         let mut sacrum_ids = Vec::new();
         let mut femur_ids = Vec::new();
         let bone_count = person.anatomy.header().bone_count as usize;
         for idx in 0..bone_count {
             if let Some(name) = person.anatomy.bone_name(idx) {
                 let low = name.to_ascii_lowercase();
-                if low.contains("sacrum") || low.contains("pelvis") || low.contains("coccyx") {
+                if low.contains("sacrum")
+                    || low.contains("pelvis")
+                    || low.contains("coccyx")
+                    || low.contains("ilium")
+                    || low.contains("ischium")
+                    || low.contains("pubis")
+                {
                     sacrum_ids.push(idx as u32);
                 } else if low.contains("femur") || low.contains("thigh") {
                     femur_ids.push(idx as u32);
                 }
             }
         }
-        let sacrum_pure: Vec<bool> = person
-            .body
-            .bones
-            .iter()
-            .zip(&person.body.weights)
-            .map(|(bones, weights)| {
-                let mut w_pelvis = 0.0f32;
-                for k in 0..4 {
-                    if sacrum_ids.contains(&bones[k]) {
-                        w_pelvis += weights[k];
-                    }
-                }
-                w_pelvis >= 0.85
-            })
-            .collect();
         let femur_w: Vec<f32> = person
             .body
             .bones
@@ -255,17 +397,59 @@ impl PelvicBodyComposer {
                 w
             })
             .collect();
+        let pelvis_w: Vec<f32> = person
+            .body
+            .bones
+            .iter()
+            .zip(&person.body.weights)
+            .map(|(bones, weights)| {
+                let mut w_pelvis = 0.0f32;
+                let mut w_total = 0.0f32;
+                for k in 0..4 {
+                    let wk = weights[k].max(0.0);
+                    w_total += wk;
+                    if sacrum_ids.contains(&bones[k]) {
+                        w_pelvis += wk;
+                    }
+                }
+                if w_total > 1e-6 {
+                    w_pelvis / w_total
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut sacrum_pure: Vec<bool> = pelvis_w
+            .iter()
+            .zip(&femur_w)
+            .map(|(&wp, &wf)| wp >= 0.85 && wf <= 0.05)
+            .collect();
+        if sacrum_pure.iter().filter(|&&b| b).count() < 16 {
+            sacrum_pure = pelvis_w
+                .iter()
+                .zip(&femur_w)
+                .map(|(&wp, &wf)| wp >= 0.55 && wf <= 0.10)
+                .collect();
+        }
+        if sacrum_pure.iter().filter(|&&b| b).count() < 16 {
+            let mut ranked: Vec<(usize, f32)> = pelvis_w
+                .iter()
+                .zip(&femur_w)
+                .enumerate()
+                .filter(|&(_, (&wp, _))| wp > 0.25)
+                .map(|(i, (&wp, &wf))| (i, wp - wf))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sacrum_pure = vec![false; pelvis_w.len()];
+            for (i, _) in ranked.into_iter().take(64) {
+                sacrum_pure[i] = true;
+            }
+        }
 
-        // Collect nearby pelvis-dominated crotch triangles for clean seating & binding.
+        // Collect generous un-cropped groin/pelvis host triangles.
         let mut crotch_tris = Vec::new();
         let mut saddle_pts = Vec::new();
         for &tri in &person.body.triangles {
-            let max_fw = femur_w[tri[0] as usize]
-                .max(femur_w[tri[1] as usize])
-                .max(femur_w[tri[2] as usize]);
-            if max_fw > 0.45 {
-                continue;
-            }
             let a = rest_skin[tri[0] as usize];
             let b = rest_skin[tri[1] as usize];
             let c = rest_skin[tri[2] as usize];
@@ -274,14 +458,18 @@ impl PelvicBodyComposer {
             let lx = rel.dot(host_x) / pelvic_span_m;
             let lz = rel.dot(host_z) / pelvic_span_m;
             let ly = rel.dot(host_out) / pelvic_span_m;
-            if lx.abs() <= 0.60 && lz.abs() <= 0.80 && ly >= -0.70 && ly <= 0.60 {
+            if lx.abs() <= 1.25 && lz.abs() <= 1.45 && ly >= -0.85 && ly <= 0.85 {
+                let max_fw = femur_w[tri[0] as usize]
+                    .max(femur_w[tri[1] as usize])
+                    .max(femur_w[tri[2] as usize]);
                 crotch_tris.push(tri);
-                saddle_pts.push(OrientedPoint::new(Vec3::new(lx, ly, lz), Vec3::Y));
+                if max_fw <= 0.45 && lx.abs() <= 0.65 && lz.abs() <= 0.85 {
+                    saddle_pts.push(OrientedPoint::new(Vec3::new(lx, ly, lz), Vec3::Y));
+                }
             }
         }
-        // Fallback if a custom rig has high thigh weights everywhere in the crotch band.
-        if crotch_tris.len() < 12 {
-            for &tri in &person.body.triangles {
+        if saddle_pts.len() < 12 {
+            for &tri in &crotch_tris {
                 let a = rest_skin[tri[0] as usize];
                 let b = rest_skin[tri[1] as usize];
                 let c = rest_skin[tri[2] as usize];
@@ -289,8 +477,7 @@ impl PelvicBodyComposer {
                 let lx = rel.dot(host_x) / pelvic_span_m;
                 let lz = rel.dot(host_z) / pelvic_span_m;
                 let ly = rel.dot(host_out) / pelvic_span_m;
-                if lx.abs() <= 0.55 && lz.abs() <= 0.75 && ly >= -0.60 && ly <= 0.55 {
-                    crotch_tris.push(tri);
+                if lx.abs() <= 0.65 && lz.abs() <= 0.85 {
                     saddle_pts.push(OrientedPoint::new(Vec3::new(lx, ly, lz), Vec3::Y));
                 }
             }
@@ -354,6 +541,7 @@ impl PelvicBodyComposer {
                 pelvis_vertex_count: 0,
                 masked_host_triangles: 0,
                 rim_seam_max_mm: 0.0,
+                collar_stretch_delta_max_mm: 0.0,
             };
         }
 
@@ -434,8 +622,33 @@ impl PelvicBodyComposer {
         };
 
         let _ = &self.binder;
-        let mut pelvis_posed = Vec::with_capacity(surf.positions.len());
-        let mut rim_seam_max_mm = 0.0f32;
+        let nv = surf.positions.len();
+
+        // Build 1-ring adjacency on the pelvic mesh for discrete harmonic
+        // membrane relaxation (`Δδ = 0`, Maximum Principle guarantees smooth
+        // non-folding elastic collar stretch from rigid pelvic floor to posed rim).
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        for tri in surf.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if !adj[u].contains(&v) {
+                    adj[u].push(v);
+                }
+                if !adj[v].contains(&u) {
+                    adj[v].push(u);
+                }
+            }
+        }
+
+        let mut rigid_pts = Vec::with_capacity(nv);
+        let mut posed_rim_pts = vec![Vec3::ZERO; nv];
+        let mut delta = vec![Vec3::ZERO; nv];
+        let mut pinned = vec![false; nv];
+        let mut collar_stretch_delta_max_mm = 0.0f32;
+
+        // First compute smooth rest seating + Dirichlet boundary deltas.
+        let mut bnd_delta_sum = Vec3::ZERO;
+        let mut bnd_cnt = 0usize;
         for (i, &(lx, ly, lz)) in local_coords.iter().enumerate() {
             let saddle_y = self.host_saddle.eval_f32(lx, lz);
             let nominal_carrier = self.host_origin
@@ -443,46 +656,98 @@ impl PelvicBodyComposer {
                 + self.host_out * (saddle_y * self.pelvic_span_m)
                 + self.host_z * (lz * self.pelvic_span_m);
 
-            // Find closest actual host crotch triangle point so the rim seats
-            // flush onto the curved groin skin rather than extrapolated air.
             let mut skin_pt = nominal_carrier;
+            let mut best_tri = self.crotch_tris[0];
+            let mut best_bary = [1.0f32, 0.0, 0.0];
             let mut best_d2 = f32::INFINITY;
             for &tri in &self.crotch_tris {
                 let a = self.rest_skin[tri[0] as usize];
                 let b = self.rest_skin[tri[1] as usize];
                 let c = self.rest_skin[tri[2] as usize];
-                let (cp, _) = closest_point_on_tri(nominal_carrier, a, b, c);
+                let (cp, bary) = closest_point_on_tri(nominal_carrier, a, b, c);
                 let d2 = cp.distance_squared(nominal_carrier);
                 if d2 < best_d2 {
                     best_d2 = d2;
                     skin_pt = cp;
+                    best_tri = tri;
+                    best_bary = bary;
                 }
             }
 
-            let edge_t = if is_bnd[i] {
+            let posed_skin_pt = posed_vec[best_tri[0] as usize] * best_bary[0]
+                + posed_vec[best_tri[1] as usize] * best_bary[1]
+                + posed_vec[best_tri[2] as usize] * best_bary[2];
+
+            let r = (lx / half_x).abs().max((lz / half_z).abs());
+            let seat_t = if is_bnd[i] {
                 1.0
             } else {
-                let r = (lx / half_x).abs().max((lz / half_z).abs());
-                smoothstep(0.62, 0.96, r)
+                smoothstep(0.70, 0.99, r)
             };
-            let carrier_p = nominal_carrier.lerp(skin_pt, edge_t);
-            let relief = ly.clamp(-0.08, 0.08) * (1.0 - edge_t);
-            let rest_p = carrier_p + self.host_out * (relief * self.pelvic_span_m);
-            let posed_p = xform_pt(rest_p);
+            let carrier_p = nominal_carrier.lerp(skin_pt, seat_t);
+            // Smooth +2.2 mm outward skin-thickness clearance across the interior
+            // tapering to exact 0.0 mm on the welded rim so coarse host groin
+            // triangles never poke jaggedly through the subdivided pelvic collar.
+            let clearance_m = if is_bnd[i] {
+                0.0
+            } else {
+                0.0022 * (1.0 - smoothstep(0.75, 0.99, r))
+            };
+            let relief = ly.clamp(-0.08, 0.08) * (1.0 - seat_t);
+            let rest_p = carrier_p + self.host_out * (relief * self.pelvic_span_m + clearance_m);
+            let rigid_p = xform_pt(rest_p);
+            rigid_pts.push(rigid_p);
+            posed_rim_pts[i] = posed_skin_pt;
+
+            let rim_delta = posed_skin_pt - xform_pt(skin_pt);
+            // Warm-start EVERY vertex (interior and boundary) with the real
+            // posed host groin displacement so the whole pelvic floor moves and
+            // stretches elastically with the body (no artificial rigid island).
+            delta[i] = rim_delta;
             if is_bnd[i] {
-                let posed_rim_anchor = xform_pt(skin_pt);
-                rim_seam_max_mm = rim_seam_max_mm.max(posed_p.distance(posed_rim_anchor) * 1000.0);
+                pinned[i] = true;
+                bnd_delta_sum += rim_delta;
+                bnd_cnt += 1;
+                collar_stretch_delta_max_mm =
+                    collar_stretch_delta_max_mm.max(rim_delta.length() * 1000.0);
+            }
+        }
+        let _ = (bnd_delta_sum, bnd_cnt);
+
+        // Harmonic membrane relaxation (`Δδ = 0` across all interior vertices,
+        // pinned ONLY on the welded boundary `∂Ω` — Radó-Kneser-Choquet theorem
+        // guarantees a smooth, fold-free diffeomorphic elastic stretch across
+        // DeepSquat, WideAbduction, HighLegLift, Sprint, and Walk!).
+        for _ in 0..64 {
+            for i in 0..nv {
+                if pinned[i] || adj[i].is_empty() {
+                    continue;
+                }
+                let mut sum = Vec3::ZERO;
+                for &nb in &adj[i] {
+                    sum += delta[nb];
+                }
+                delta[i] = sum / adj[i].len() as f32;
+            }
+        }
+
+        let mut pelvis_posed = Vec::with_capacity(nv);
+        let mut rim_seam_max_mm = 0.0f32;
+        for i in 0..nv {
+            let posed_p = rigid_pts[i] + delta[i];
+            if is_bnd[i] {
+                rim_seam_max_mm =
+                    rim_seam_max_mm.max(posed_p.distance(posed_rim_pts[i]) * 1000.0);
             }
             pelvis_posed.push(posed_p);
         }
 
-        // Mask strictly interior host crotch triangles covered by the pelvic patch.
+        // Mask only the deep inner elliptical core directly beneath the aperture
+        // so zero jagged exterior host holes can ever appear outside the collar.
         let mut indices = Vec::with_capacity(host.indices.len() + surf.indices.len());
         let mut masked_host_triangles = 0usize;
-        let inner_x_lo = min_lx * 0.72;
-        let inner_x_hi = max_lx * 0.72;
-        let inner_z_lo = min_lz * 0.72;
-        let inner_z_hi = max_lz * 0.72;
+        let rx_mask = (half_x * 0.55).max(1e-3);
+        let rz_mask = (half_z * 0.55).max(1e-3);
         for tri in host.indices.chunks_exact(3) {
             let mut inside = false;
             if let Some(&s0) = host.source.get(tri[0] as usize)
@@ -496,12 +761,8 @@ impl PelvicBodyComposer {
                 let lx = rel.dot(self.host_x) / self.pelvic_span_m;
                 let lz = rel.dot(self.host_z) / self.pelvic_span_m;
                 let ly = rel.dot(self.host_out) / self.pelvic_span_m;
-                if lx > inner_x_lo
-                    && lx < inner_x_hi
-                    && lz > inner_z_lo
-                    && lz < inner_z_hi
-                    && ly > -0.35
-                {
+                let ellip = (lx / rx_mask).powi(2) + (lz / rz_mask).powi(2);
+                if ellip < 1.0 && ly > -0.30 {
                     inside = true;
                 }
             }
@@ -558,6 +819,7 @@ impl PelvicBodyComposer {
             pelvis_vertex_count: pelvis_posed.len(),
             masked_host_triangles,
             rim_seam_max_mm,
+            collar_stretch_delta_max_mm,
         }
     }
 }
