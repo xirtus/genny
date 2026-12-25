@@ -18,14 +18,20 @@
 //! - Pure-Rust PNG-encoded MatSynth PBR textures (`baseColorTexture`,
 //!   `normalTexture`, `metallicRoughnessTexture`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use bevy_math::Vec3;
+use bevy_math::{Vec3, vec3};
 use foreplay_motion::face_instinct::FaceMuscleState;
+use foreplay_physiology::plugin::PelvicTissueDrive;
 
-use crate::cage::{BONE_COUNT, GrownHuman, SkinChartRegion, compute_smooth_normals};
+use crate::cage::{
+    BONE_COUNT, BaseCage, BuildOptions, GrownHuman, PelvicAnatomyKind, SkinChartRegion,
+    compute_smooth_normals, measure_crotch_y, measure_height,
+};
 use crate::face_muscles::{DEFAULT_IRIS_RGB, FacialMuscleRig, MUSCLE_COUNT, PosedFace, ch};
+use crate::fast_subd::FastSubdStencil;
+use crate::presets::{Archetype, GennyV5Basis};
 use crate::skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // b"glTF"
@@ -86,14 +92,21 @@ const SPARSE_DELTA_EPS_SQ: f32 = 1e-12; // 1e-6 m threshold
 const MAX_JSON_DEPTH: usize = 64;
 
 /// Configuration for [`export_rigged_glb`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GlbExportOptions {
     pub include_eyeballs: bool,
     pub include_morph_targets: bool,
+    /// When `true` and [`Self::pelvic_morph_targets`] is non-empty, appends those
+    /// sparse pelvic physiology morph targets (`pelvis_engorgement`,
+    /// `pelvis_floor_tone`, etc.) to the Body primitive.
+    pub include_pelvic_morphs: bool,
     pub embed_matsynth_textures: bool,
     pub texture_size: u32,
     pub iris_rgb: [f32; 3],
     pub seed: u64,
+    /// Optional sparse pelvic physiology morph target deltas `(name, per_vertex_delta)`
+    /// matching `human.positions.len()` (see [`compute_pelvic_morph_targets`]).
+    pub pelvic_morph_targets: Vec<(String, Vec<Vec3>)>,
 }
 
 impl Default for GlbExportOptions {
@@ -101,10 +114,12 @@ impl Default for GlbExportOptions {
         Self {
             include_eyeballs: true,
             include_morph_targets: true,
+            include_pelvic_morphs: true,
             embed_matsynth_textures: true,
             texture_size: 256,
             iris_rgb: DEFAULT_IRIS_RGB,
             seed: 0x51A7_0001,
+            pelvic_morph_targets: Vec::new(),
         }
     }
 }
@@ -501,14 +516,23 @@ impl BinBuilder {
         if posed.len() != nv {
             return Err("morph target vertex count mismatch".to_string());
         }
+        let deltas: Vec<Vec3> = rest
+            .iter()
+            .zip(posed)
+            .map(|(&r, &p)| p - r)
+            .collect();
+        self.push_sparse_morph_deltas(&deltas)
+    }
+
+    fn push_sparse_morph_deltas(&mut self, deltas: &[Vec3]) -> Result<usize, String> {
+        let nv = deltas.len();
         let mut idx_bytes = Vec::new();
         let mut val_bytes = Vec::new();
         let mut sparse_count = 0usize;
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
 
-        for i in 0..nv {
-            let d = posed[i] - rest[i];
+        for (i, &d) in deltas.iter().enumerate() {
             if !d.is_finite() {
                 return Err(format!("non-finite morph delta at vertex {i}: {d:?}"));
             }
@@ -793,7 +817,405 @@ struct MeshPrimMeta {
 struct MeshMeta {
     name: String,
     prim: MeshPrimMeta,
-    target_names: Vec<&'static str>,
+    target_names: Vec<String>,
+}
+
+/// Computes per-vertex linear `COLOR_0` attributes for the Body primitive so
+/// `PelvicMucosa`, `Lips`, and `Areola` coloration is preserved on `.glb` export.
+///
+/// When `embed_matsynth_textures` is enabled, `baseColorTexture` already carries
+/// the base body skin albedo, so `COLOR_0` encodes the glTF 2.0 relative linear
+/// tint (`Body ≈ [1, 1, 1]`, rosy/melanin regions cleanly modulated without
+/// double-darkening). When untextured, `COLOR_0` carries direct linear vertex RGB.
+fn build_body_vertex_colors(human: &GrownHuman, nv: usize, embed_matsynth_textures: bool) -> Vec<[f32; 3]> {
+    let swatch = infer_skin_swatch(human);
+    let body_mean = [
+        swatch.base_linear_rgb[0].clamp(0.05, 1.0),
+        swatch.base_linear_rgb[1].clamp(0.05, 1.0),
+        swatch.base_linear_rgb[2].clamp(0.05, 1.0),
+    ];
+
+    let mut out = Vec::with_capacity(nv);
+    for i in 0..nv {
+        let mut rgb = human.colors.get(i).copied().unwrap_or(body_mean);
+        for c in &mut rgb {
+            *c = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 };
+        }
+
+        if let Some(mask) = human.skin_masks.get(i) {
+            let l1_diff = (rgb[0] - body_mean[0]).abs()
+                + (rgb[1] - body_mean[1]).abs()
+                + (rgb[2] - body_mean[2]).abs();
+            let already_tinted = l1_diff > 0.015;
+            if !already_tinted {
+                match mask.chart {
+                    SkinChartRegion::Lips => {
+                        let f = mask.flush.clamp(0.25, 1.0);
+                        rgb = [
+                            (rgb[0] * (1.0 - 0.05 * f) + 0.10 * f).clamp(0.0, 1.0),
+                            (rgb[1] * (1.0 - 0.36 * f)).clamp(0.0, 1.0),
+                            (rgb[2] * (1.0 - 0.28 * f)).clamp(0.0, 1.0),
+                        ];
+                    }
+                    SkinChartRegion::Areola => {
+                        let m = mask.melanin.clamp(0.20, 1.0);
+                        let f = mask.flush.clamp(0.15, 1.0);
+                        rgb = [
+                            (rgb[0] * (1.0 - 0.24 * m) + 0.03 * f).clamp(0.0, 1.0),
+                            (rgb[1] * (1.0 - 0.42 * m - 0.14 * f)).clamp(0.0, 1.0),
+                            (rgb[2] * (1.0 - 0.44 * m - 0.10 * f)).clamp(0.0, 1.0),
+                        ];
+                    }
+                    SkinChartRegion::PelvicMucosa => {
+                        let f = mask.flush.clamp(0.30, 1.0);
+                        rgb = [
+                            (rgb[0] * (1.0 - 0.05 * f) + 0.09 * f).clamp(0.0, 1.0),
+                            (rgb[1] * (1.0 - 0.34 * f)).clamp(0.0, 1.0),
+                            (rgb[2] * (1.0 - 0.26 * f)).clamp(0.0, 1.0),
+                        ];
+                    }
+                    SkinChartRegion::Body | SkinChartRegion::Face | SkinChartRegion::Nails => {}
+                }
+            }
+        }
+
+        if embed_matsynth_textures {
+            rgb = [
+                (rgb[0] / body_mean[0]).clamp(0.0, 1.0),
+                (rgb[1] / body_mean[1]).clamp(0.0, 1.0),
+                (rgb[2] / body_mean[2]).clamp(0.0, 1.0),
+            ];
+        }
+        out.push(rgb);
+    }
+    out
+}
+
+#[inline]
+fn sorted_edge_key(a: usize, b: usize) -> (usize, usize) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Recovers the exact pass-by-pass Red-Green midpoint parent edges `(u, v)` for
+/// every refined vertex `m >= n_cc` (immune to `HashSet` vertex insertion order).
+///
+/// Returns `(pass_of, parent_of, pass_order)` where:
+/// - `pass_of[i] == 0` for canonical Catmull-Clark vertices `0..n_cc`
+/// - `parent_of[m] == Some((u, v))` (`u < v`) for every resolved refined vertex
+/// - `pass_order` lists resolved vertices in strictly ascending pass order.
+fn recover_red_green_parents(
+    positions: &[Vec3],
+    indices: &[u32],
+    n_cc: usize,
+) -> (Vec<u8>, Vec<Option<(usize, usize)>>, Vec<usize>) {
+    let nv = positions.len();
+    let mut pass_of = vec![u8::MAX; nv];
+    for p in pass_of.iter_mut().take(n_cc.min(nv)) {
+        *p = 0;
+    }
+    let mut parent_of: Vec<Option<(usize, usize)>> = vec![None; nv];
+    let mut pass_order = Vec::with_capacity(nv.saturating_sub(n_cc));
+    if nv <= n_cc {
+        return (pass_of, parent_of, pass_order);
+    }
+
+    // Build adjacency and refined edge lookup.
+    let mut nbrs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut refined_edges: HashSet<(usize, usize)> = HashSet::with_capacity(indices.len());
+    for tri in indices.chunks_exact(3) {
+        let vs = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        for k in 0..3 {
+            let u = vs[k];
+            let v = vs[(k + 1) % 3];
+            refined_edges.insert(sorted_edge_key(u, v));
+            if u >= n_cc && !nbrs[u].contains(&v) {
+                nbrs[u].push(v);
+            }
+            if v >= n_cc && !nbrs[v].contains(&u) {
+                nbrs[v].push(u);
+            }
+        }
+    }
+
+    // Resolve refined vertices pass-by-pass (Pass 1, Pass 2, ...).
+    // A midpoint of edge (u, v) has BOTH endpoints in earlier passes and u, v are
+    // NOT directly connected in the refined mesh (their edge was split by m).
+    for cur_pass in 1u8..=4u8 {
+        let mut newly_resolved: Vec<(usize, (usize, usize))> = Vec::new();
+        for m in n_cc..nv {
+            if pass_of[m] != u8::MAX {
+                continue;
+            }
+            let pm = positions[m];
+            let adj = &nbrs[m];
+            let mut best_pair: Option<(usize, usize)> = None;
+            let mut best_err = f32::INFINITY;
+            for a in 0..adj.len() {
+                let u = adj[a];
+                if pass_of[u] >= cur_pass {
+                    continue;
+                }
+                let pu = positions[u];
+                for &v in &adj[a + 1..] {
+                    if pass_of[v] >= cur_pass {
+                        continue;
+                    }
+                    // In Red-Green refinement, the split endpoints (u, v) are never
+                    // directly connected after the split.
+                    if refined_edges.contains(&sorted_edge_key(u, v)) {
+                        continue;
+                    }
+                    let mid = (pu + positions[v]) * 0.5;
+                    let err = mid.distance_squared(pm);
+                    if err < best_err {
+                        best_err = err;
+                        best_pair = Some(sorted_edge_key(u, v));
+                    }
+                }
+            }
+            if let Some(pair) = best_pair {
+                newly_resolved.push((m, pair));
+            }
+        }
+        if newly_resolved.is_empty() {
+            break;
+        }
+        for (m, pair) in newly_resolved {
+            pass_of[m] = cur_pass;
+            parent_of[m] = Some(pair);
+            pass_order.push(m);
+        }
+    }
+    (pass_of, parent_of, pass_order)
+}
+
+/// Computes exact per-vertex morph deltas `target - rest` across Catmull-Clark
+/// vertices `0..n_cc` (aligning any cyclically rotated extruded ring vertices via
+/// their engorgement-invariant `(u, v)` coordinates) AND topologically matched
+/// Red-Green refined vertices `n_cc..nv` (completely immune to `HashSet` vertex
+/// ordering).
+fn compute_topologically_matched_deltas(
+    rest_human: &GrownHuman,
+    target_human: &GrownHuman,
+    n_cc: usize,
+) -> (Vec<Vec3>, usize) {
+    let nv = rest_human.rest_positions.len();
+    let nv_t = target_human.rest_positions.len();
+    let base_n = n_cc.min(nv).min(nv_t);
+    let mut deltas = vec![Vec3::ZERO; nv];
+
+    // Step 1: Exact 1:1 bijection on `0..base_n`, repairing any cyclic ring
+    // rotation in extruded male shaft/scrotum rings using invariant UVs.
+    let mut rest_to_target: Vec<Option<usize>> = vec![None; nv];
+    let mut unmatched_rest = Vec::new();
+    let mut unmatched_target = Vec::new();
+    for i in 0..base_n {
+        let ru = rest_human.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+        let tu = target_human.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+        if (ru[0] - tu[0]).abs() < 1e-5 && (ru[1] - tu[1]).abs() < 1e-5 {
+            rest_to_target[i] = Some(i);
+            deltas[i] = target_human.rest_positions[i] - rest_human.rest_positions[i];
+        } else {
+            unmatched_rest.push(i);
+            unmatched_target.push(i);
+        }
+    }
+    let unmatched_base_count = unmatched_rest.len();
+    if !unmatched_rest.is_empty() {
+        let mut target_used = vec![false; unmatched_target.len()];
+        for &ri in &unmatched_rest {
+            let ru = rest_human.uvs[ri];
+            let mut best_k: Option<usize> = None;
+            let mut best_d2 = f32::INFINITY;
+            for (k, &ti) in unmatched_target.iter().enumerate() {
+                if target_used[k] {
+                    continue;
+                }
+                let tu = target_human.uvs[ti];
+                let d2 = (ru[0] - tu[0]).powi(2) + (ru[1] - tu[1]).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_k = Some(k);
+                    if d2 < 1e-10 {
+                        // First ascending-order exact UV match preserves shaft-before-scrotum order.
+                        break;
+                    }
+                }
+            }
+            if let Some(k) = best_k {
+                if best_d2 < 1e-6 {
+                    target_used[k] = true;
+                    let ti = unmatched_target[k];
+                    rest_to_target[ri] = Some(ti);
+                    deltas[ri] = target_human.rest_positions[ti] - rest_human.rest_positions[ri];
+                    continue;
+                }
+            }
+            // Fallback to identity index if UV match is unavailable.
+            rest_to_target[ri] = Some(ri);
+            deltas[ri] = target_human.rest_positions[ri] - rest_human.rest_positions[ri];
+        }
+    }
+    if nv <= base_n {
+        return (deltas, unmatched_base_count);
+    }
+
+    // Step 2: Propagate exact bijective vertex map across Red-Green refined vertices.
+    let (_, rest_parents, rest_order) =
+        recover_red_green_parents(&rest_human.rest_positions, &rest_human.indices, base_n);
+    let (_, target_parents, target_order) =
+        recover_red_green_parents(&target_human.rest_positions, &target_human.indices, base_n);
+
+    // Index target refined vertices by their canonical parent edge `(u_t, v_t)`.
+    let mut target_by_edge: HashMap<(usize, usize), usize> =
+        HashMap::with_capacity(target_order.len());
+    for &mt in &target_order {
+        if let Some(edge) = target_parents[mt] {
+            target_by_edge.insert(edge, mt);
+        }
+    }
+
+    for &m in &rest_order {
+        if let Some((u, v)) = rest_parents[m] {
+            if let (Some(ut), Some(vt)) = (rest_to_target[u], rest_to_target[v]) {
+                if let Some(&mt) = target_by_edge.get(&sorted_edge_key(ut, vt)) {
+                    rest_to_target[m] = Some(mt);
+                    deltas[m] = target_human.rest_positions[mt] - rest_human.rest_positions[m];
+                    continue;
+                }
+            }
+            // Clean midpoint interpolation fallback if a triangle entered/left the
+            // Red-Green spatial box (e.g. extruded male shaft under full engorgement).
+            deltas[m] = (deltas[u] + deltas[v]) * 0.5;
+        }
+    }
+    (deltas, unmatched_base_count)
+}
+
+/// Computes the anatomically calibrated levator-ani / perineal-body pelvic-floor
+/// contraction delta (`pelvic_floor_tone = 1.0`) directly on `rest_human`.
+fn compute_levator_tone_deltas(rest_human: &GrownHuman) -> Vec<Vec3> {
+    let nv = rest_human.rest_positions.len();
+    let h = measure_height(&rest_human.rest_positions).unwrap_or(1.72).max(1.2);
+    let sc = h / 1.72;
+    let crotch_y = measure_crotch_y(&rest_human.rest_positions, h).unwrap_or(0.46 * h);
+
+    // Locate pelvic floor center (midline around crotch_y).
+    let mut z_sum = 0.0f32;
+    let mut z_cnt = 0usize;
+    for p in &rest_human.rest_positions {
+        if p.x.abs() < 0.02 * sc && (p.y - crotch_y).abs() < 0.03 * sc {
+            z_sum += p.z;
+            z_cnt += 1;
+        }
+    }
+    let pf_z = if z_cnt > 0 { z_sum / z_cnt as f32 } else { 0.0 } + 0.010 * sc;
+    let pf = vec3(0.0, crotch_y, pf_z);
+    let g2 = |u: f32, s: f32| (-(u * u) / (2.0 * s * s).max(1e-6)).exp();
+
+    let mut deltas = vec![Vec3::ZERO; nv];
+    for (i, &p) in rest_human.rest_positions.iter().enumerate() {
+        let rel = p - pf;
+        let ax = rel.x.abs() / sc;
+        let ly = rel.y / sc;
+        let lz = rel.z / sc;
+        if ax > 0.068 || ly.abs() > 0.085 || lz < -0.090 || lz > 0.110 {
+            continue;
+        }
+        let env = g2(ax, 0.024) * g2(ly, 0.032) * g2(lz + 0.008, 0.038);
+        if env < 1e-4 {
+            continue;
+        }
+        let mucosa_boost = rest_human
+            .skin_masks
+            .get(i)
+            .filter(|m| m.chart == SkinChartRegion::PelvicMucosa)
+            .map_or(1.0, |_| 1.25);
+        let w = (env * mucosa_boost).min(1.0);
+        // Levator ani / pubococcygeus contraction: superior (+Y) elevation,
+        // subtle anterior (+Z) draw, and gentle medial (-sign(x)) tightening.
+        let sign_x = if rel.x >= 0.0 { 1.0 } else { -1.0 };
+        let lat = (ax / 0.024).clamp(0.0, 1.0);
+        deltas[i] = vec3(
+            -sign_x * 0.0022 * lat * w,
+            0.0048 * w,
+            0.0018 * w,
+        ) * sc;
+    }
+    deltas
+}
+
+/// Computes sparse pelvic physiology morph targets (`pelvis_engorgement` and
+/// `pelvis_floor_tone`) for `arch` with exact vertex alignment to
+/// `basis.build_archetype(cage, arch, true, &PelvicTissueDrive::default(), build_opts)`.
+/// Computes sparse pelvic physiology morph targets (`pelvis_engorgement` and
+/// `pelvis_floor_tone`) for `arch` aligned directly to `rest_human`'s exact
+/// vertex ordering (immune to Red-Green refinement vertex ordering).
+#[must_use]
+pub fn compute_pelvic_morph_targets_for_human(
+    rest_human: &GrownHuman,
+    cage: &BaseCage,
+    basis: &GennyV5Basis,
+    arch: Archetype,
+    build_opts: &BuildOptions,
+) -> Vec<(String, Vec<Vec3>)> {
+    let n_cc = if build_opts.subd_levels == 1 {
+        match arch.default_pelvic_kind() {
+            PelvicAnatomyKind::Male => FastSubdStencil::builtin_male().out_verts,
+            PelvicAnatomyKind::Female | PelvicAnatomyKind::Neutral => {
+                FastSubdStencil::builtin().out_verts
+            }
+        }
+    } else {
+        rest_human.rest_positions.len()
+    };
+
+    let eng_drive = PelvicTissueDrive {
+        perfusion: 0.95,
+        engorgement: 1.0,
+        compliance_scale: 0.72,
+        moisture: 0.90,
+        temp_delta_c: 0.8,
+        color_shift: 0.92,
+        pelvic_floor_tone: 0.0,
+    };
+    let eng_human = basis.build_archetype(cage, arch, true, &eng_drive, build_opts);
+    let (eng_deltas, _) = compute_topologically_matched_deltas(rest_human, &eng_human, n_cc);
+
+    let pf_drive = PelvicTissueDrive {
+        pelvic_floor_tone: 1.0,
+        ..PelvicTissueDrive::default()
+    };
+    let pf_human = basis.build_archetype(cage, arch, true, &pf_drive, build_opts);
+    let (mut pf_deltas, pf_uv_unmatched) =
+        compute_topologically_matched_deltas(rest_human, &pf_human, n_cc);
+    let max_pf_sq = pf_deltas
+        .iter()
+        .map(|d| d.length_squared())
+        .fold(0.0f32, f32::max);
+    if pf_uv_unmatched > 0 || max_pf_sq <= 2.5e-7 {
+        pf_deltas = compute_levator_tone_deltas(rest_human);
+    }
+
+    vec![
+        ("pelvis_engorgement".to_string(), eng_deltas),
+        ("pelvis_floor_tone".to_string(), pf_deltas),
+    ]
+}
+
+/// Computes sparse pelvic physiology morph targets (`pelvis_engorgement` and
+/// `pelvis_floor_tone`) for `arch` with exact topological alignment to
+/// `basis.build_archetype(cage, arch, true, &PelvicTissueDrive::default(), build_opts)`.
+#[must_use]
+pub fn compute_pelvic_morph_targets(
+    cage: &BaseCage,
+    basis: &GennyV5Basis,
+    arch: Archetype,
+    build_opts: &BuildOptions,
+) -> Vec<(String, Vec<Vec3>)> {
+    let rest_drive = PelvicTissueDrive::default();
+    let rest_human = basis.build_archetype(cage, arch, true, &rest_drive, build_opts);
+    compute_pelvic_morph_targets_for_human(&rest_human, cage, basis, arch, build_opts)
 }
 
 struct MaterialMeta {
@@ -879,13 +1301,15 @@ pub fn export_rigged_glb(
         &uv_fallback
     };
     let uv_acc = bin.push_vec2_f32(uvs, Some(TARGET_ARRAY_BUFFER));
+    let body_colors = build_body_vertex_colors(human, nv, opts.embed_matsynth_textures);
+    let body_color_acc = bin.push_rgb_f32(&body_colors, Some(TARGET_ARRAY_BUFFER))?;
     let (joints_acc, weights_acc) =
         bin.push_joints_u8_and_weights_f32(&human.bones, &human.weights, nv);
     let body_indices_acc = bin.push_indices_u32(&human.indices, nv)?;
 
-    // 8 FACS sparse morph targets.
+    // 8 FACS sparse morph targets + optional sparse pelvic physiology morph targets.
     let mut morph_pos_accs = Vec::new();
-    let mut morph_names = Vec::new();
+    let mut morph_names: Vec<String> = Vec::new();
     if opts.include_morph_targets {
         if let Some(rig_ref) = rig {
             let mut posed = PosedFace::for_rig(human, rig_ref);
@@ -896,8 +1320,23 @@ pub fn export_rigged_glb(
                 rig_ref.apply_into(human, &muscles, opts.iris_rgb, &mut posed);
                 let delta_acc = bin.push_sparse_morph_delta(base_pos, &posed.positions)?;
                 morph_pos_accs.push(delta_acc);
-                morph_names.push(name);
+                morph_names.push(name.to_string());
             }
+        }
+    }
+    if opts.include_pelvic_morphs && !opts.pelvic_morph_targets.is_empty() {
+        morph_pos_accs.reserve(opts.pelvic_morph_targets.len());
+        morph_names.reserve(opts.pelvic_morph_targets.len());
+        for (name, deltas) in &opts.pelvic_morph_targets {
+            if deltas.len() != nv {
+                return Err(format!(
+                    "pelvic morph target '{name}' length {} does not match body vertex count {nv}",
+                    deltas.len()
+                ));
+            }
+            let delta_acc = bin.push_sparse_morph_deltas(deltas)?;
+            morph_pos_accs.push(delta_acc);
+            morph_names.push(name.clone());
         }
     }
 
@@ -949,7 +1388,7 @@ pub fn export_rigged_glb(
             pos_acc,
             norm_acc,
             uv_acc: Some(uv_acc),
-            color_acc: None,
+            color_acc: Some(body_color_acc),
             joints_acc: Some(joints_acc),
             weights_acc: Some(weights_acc),
             indices_acc: body_indices_acc,
@@ -1203,7 +1642,7 @@ pub fn export_rigged_glb(
         json.push_str("}]");
         if !mesh.target_names.is_empty() {
             json.push_str(r#","extras":{"targetNames":["#);
-            for (ti, &tname) in mesh.target_names.iter().enumerate() {
+            for (ti, tname) in mesh.target_names.iter().enumerate() {
                 if ti > 0 {
                     json.push(',');
                 }
@@ -2053,6 +2492,26 @@ pub fn validate_glb_bytes(bytes: &[u8]) -> Result<GlbSummary, String> {
             }
         }
         body_triangle_count = icount / 3;
+    }
+
+    // Validate optional COLOR_0 on Body primitive.
+    if let Some(c_idx) = attrs.get("COLOR_0").and_then(JsonVal::as_usize) {
+        let c_acc = accessors
+            .get(c_idx)
+            .ok_or_else(|| "COLOR_0 accessor out of bounds".to_string())?;
+        let (ccomp, cty, ccount, cslice) = check_accessor_slice(c_acc, &views)?;
+        if ccomp != COMP_FLOAT || (cty != "VEC3" && cty != "VEC4") || ccount != body_vertex_count {
+            return Err("COLOR_0 must be VEC3/VEC4 FLOAT matching body vertex count".to_string());
+        }
+        let cbytes = cslice.ok_or_else(|| "COLOR_0 missing bufferView".to_string())?;
+        check_all_finite_f32(cbytes, "COLOR_0")?;
+        let nfloats = cbytes.len() / 4;
+        for k in 0..nfloats {
+            let v = read_f32_le(cbytes, k * 4).ok_or_else(|| "truncated COLOR_0".to_string())?;
+            if !(0.0..=1.0).contains(&v) {
+                return Err(format!("COLOR_0 component {v} outside [0, 1] at float {k}"));
+            }
+        }
     }
 
     // Validate JOINTS_0 bounds.
