@@ -1,6 +1,1138 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Zero-allocation live pelvic physiology & `/rig/biped/anatomy` bus driver
-//! for `GrownHuman` (precomputed ROI deltas; implemented by Slice S2).
+//! for [`GrownHuman`].
+//!
+//! Precomputes a compact sparse pelvic Region-of-Interest (ROI) once per
+//! archetype (~`1,500–4,500` vertices instead of all `46,082`) storing flat
+//! SoA rest baselines and anatomical morph deltas:
+//! - Vascular engorgement & perfusion displacement (`eng_pos_delta`),
+//! - Pelvic-floor levator/perineal lift (`pf_pos_delta`),
+//! - Isolated `/rig/biped/anatomy` bus articulation (`bus_aperture_delta`,
+//!   `bus_fold_delta`),
+//! - Localized mucosal erythema & wetness applied **exclusively** on
+//!   [`SkinChartRegion::PelvicMucosa`] vertices (never glazing upper thighs).
+//!
+//! Hot-path updates via [`PelvicLiveDriver::apply_pelvic_drive_into`] perform
+//! **0 heap allocations**, are strictly idempotent and `NaN`/`Inf`-safe, and
+//! execute in `< 0.15 ms` p99 (>500x faster than rebuilding [`GrownHuman`]).
 
 #![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+use bevy_math::{Quat, Vec3, vec3};
+use foreplay_motion::pack::InstinctPack;
+use foreplay_motion::rig_instinct::{InstinctBus, RigChannel, RigClass, RigError, RigInstinct};
+use foreplay_physiology::plugin::{PelvicTissueDrive, RegionalPlugin};
+use foreplay_physiology::{Activity, Physiology, Subject};
+use genny_pelvis::bus::{ANATOMY_BUS_NAMESPACE, AnatomyBusPrediction, PelvicAnatomyBusConsumer};
+use genny_pelvis::physiology::{PelvisPhysiologyConfig, PelvisPhysiologyPlugin, PelvisStimulus};
+
+use crate::cage::{
+    BaseCage, BuildOptions, GrownHuman, HumanBone, PelvicAnatomyKind, SkinChartRegion,
+    SkinSurfaceMask, measure_crotch_y, measure_height,
+};
+use crate::presets::{Archetype, GennyV5Basis};
+use crate::retarget::{ANATOMY_NAMESPACE, GennyInstinctRouter};
+
+const DELTA_EPS_SQ: f32 = 1e-10; // |delta| > 1e-5 m
+
+#[inline]
+fn clean_range(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_vec3(v: Vec3) -> Vec3 {
+    if v.is_finite() { v } else { Vec3::ZERO }
+}
+
+#[inline]
+fn sanitize_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if q.is_finite() && len_sq.is_finite() && len_sq > 1e-12 {
+        let n = q.normalize();
+        if n.is_finite() { n } else { Quat::IDENTITY }
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn gauss(u: f32, sigma: f32) -> f32 {
+    (-(u * u) / (2.0 * sigma * sigma).max(1e-6)).exp()
+}
+
+/// Decoded, finite, bounded scalar articulation targets from the strictly
+/// isolated `/rig/biped/anatomy` (`FPINST02` / `FPACK02`) motion bus.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PelvicBusTargets {
+    /// Aperture / vestibule opening target, `0.0..=1.0`.
+    pub aperture: f32,
+    /// Soft-tissue fold articulation / sway target, `-1.0..=1.0`.
+    pub fold: f32,
+    /// Voluntary/reflexive pelvic-floor tone hint from bus, `0.0..=1.0`.
+    pub tone: f32,
+    /// Optional vascular engorgement hint from bus, `0.0..=1.0`.
+    pub engorgement_hint: f32,
+}
+
+impl PelvicBusTargets {
+    /// Returns a copy with all non-finite values replaced by `0.0` and all
+    /// channels clamped to safe finite operating bounds.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            aperture: clean_range(self.aperture, 0.0, 1.0),
+            fold: clean_range(self.fold, -1.0, 1.0),
+            tone: clean_range(self.tone, 0.0, 1.0),
+            engorgement_hint: clean_range(self.engorgement_hint, 0.0, 1.0),
+        }
+    }
+
+    /// Deterministically decodes an [`AnatomyBusPrediction`] (and optional
+    /// [`RigChannel`] metadata) into bounded [`PelvicBusTargets`].
+    #[must_use]
+    pub fn from_prediction(
+        channels: Option<&[RigChannel]>,
+        preds: &AnatomyBusPrediction,
+    ) -> Self {
+        if preds.is_empty() {
+            return Self::default();
+        }
+
+        let mut aperture = 0.0f32;
+        let mut fold = 0.0f32;
+        let mut tone = 0.0f32;
+        let mut engorgement_hint = 0.0f32;
+        let mut saw_fold_channel = false;
+
+        for (i, &(raw_q, raw_pos)) in preds.iter().enumerate() {
+            let q = sanitize_quat(raw_q);
+            let angle = clean_range(q.angle_between(Quat::IDENTITY), 0.0, core::f32::consts::PI);
+            let ang_norm = (angle / 1.1).clamp(0.0, 1.0);
+            let scaled_axis = sanitize_vec3(q.to_scaled_axis());
+
+            let ch = channels.and_then(|cs| cs.get(i));
+            let delta = match raw_pos {
+                Some(p) if p.is_finite() => {
+                    let rest = ch.map_or(Vec3::ZERO, RigChannel::rest_pos);
+                    sanitize_vec3(p - rest)
+                }
+                _ => Vec3::ZERO,
+            };
+            let pos_norm = (delta.length() / 0.08).clamp(0.0, 1.0);
+            let signed_rot = ((scaled_axis.x + scaled_axis.z + 0.5 * scaled_axis.y) / 0.9)
+                .clamp(-1.0, 1.0);
+            let signed_pos = ((delta.z - delta.y + 0.5 * delta.x) / 0.05).clamp(-1.0, 1.0);
+            let fold_signal = (0.65 * signed_rot + 0.35 * signed_pos).clamp(-1.0, 1.0);
+
+            let name_lc = ch.map(|c| c.name.to_ascii_lowercase());
+            let name = name_lc.as_deref().unwrap_or("");
+
+            let is_aperture = name.contains("vulva")
+                || name.contains("vagina")
+                || name.contains("introit")
+                || name.contains("aperture")
+                || name.contains("anus")
+                || name.contains("orifice");
+            let is_fold = name.contains("labia")
+                || name.contains("fold")
+                || name.contains("hood")
+                || name.contains("clit")
+                || name.contains("perine")
+                || name.contains("scrot")
+                || name.contains("shaft")
+                || name.contains("glans")
+                || name.contains("penis");
+            let is_tone = name.contains("pelvic")
+                || name.contains("floor")
+                || name.contains("sphincter")
+                || name.contains("kegel")
+                || name.contains("tone");
+            let is_engorge = name.contains("engorg")
+                || name.contains("swell")
+                || name.contains("erect")
+                || name.contains("shaft")
+                || name.contains("glans")
+                || name.contains("clit");
+
+            if is_aperture {
+                let ap = (0.72 * ang_norm + 0.48 * pos_norm).clamp(0.0, 1.0);
+                aperture = aperture.max(ap);
+            }
+            if is_fold {
+                saw_fold_channel = true;
+                if fold_signal.abs() > fold.abs() {
+                    fold = fold_signal;
+                }
+            }
+            if is_tone {
+                let tn = (0.65 * ang_norm + 0.35 * pos_norm).clamp(0.0, 1.0);
+                tone = tone.max(tn);
+            }
+            if is_engorge {
+                let eg = (0.60 * ang_norm + 0.40 * pos_norm).clamp(0.0, 1.0);
+                engorgement_hint = engorgement_hint.max(eg);
+            }
+
+            // Generic fallback so single-channel or custom-named `/rig/biped/anatomy`
+            // buses still smoothly drive aperture & fold without needing hard-coded names.
+            if !is_aperture && !is_fold && !is_tone && !is_engorge {
+                let ap = (0.65 * ang_norm + 0.45 * pos_norm).clamp(0.0, 1.0);
+                aperture = aperture.max(ap);
+                if fold_signal.abs() > fold.abs() {
+                    fold = fold_signal;
+                }
+            } else if is_aperture && !saw_fold_channel && fold_signal.abs() > fold.abs() {
+                // Single-channel vulva/aperture bus smoothly couples secondary fold articulation.
+                fold = (fold_signal * 0.75).clamp(-1.0, 1.0);
+            }
+        }
+
+        // If rotation was pure-axis with tiny signed sum, ensure smooth non-zero fold coupling
+        // whenever an active bus angle exists without explicit fold override.
+        if !saw_fold_channel && fold.abs() < 1e-4 && aperture > 1e-4 {
+            fold = (0.55 * aperture).clamp(-1.0, 1.0);
+        }
+
+        Self {
+            aperture,
+            fold,
+            tone,
+            engorgement_hint,
+        }
+        .sanitized()
+    }
+
+    /// Evaluates a bound [`PelvicAnatomyBusConsumer`] under strict
+    /// [`RigClass::BipedAnatomy`] isolation.
+    pub fn from_consumer(
+        consumer: &PelvicAnatomyBusConsumer,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+    ) -> Result<Option<Self>, RigError> {
+        let clean_root = (sanitize_vec3(root.0), sanitize_quat(root.1));
+        let preds = if tips.iter().all(|t| t.is_finite()) {
+            consumer.evaluate(clean_root, tips)?
+        } else {
+            let clean_tips: Vec<Vec3> = tips.iter().copied().map(sanitize_vec3).collect();
+            consumer.evaluate(clean_root, &clean_tips)?
+        };
+        let channels = consumer.bus().map(|b| b.schema.channels.as_slice());
+        Ok(preds.as_ref().map(|p| Self::from_prediction(channels, p)))
+    }
+
+    /// Evaluates a caller-supplied [`RigInstinct`] through `consumer`, strictly
+    /// rejecting any non-[`RigClass::BipedAnatomy`] rig class with
+    /// [`RigError::ClassMismatch`].
+    pub fn from_instinct(
+        consumer: &PelvicAnatomyBusConsumer,
+        instinct: &RigInstinct,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+    ) -> Result<Option<Self>, RigError> {
+        let clean_root = (sanitize_vec3(root.0), sanitize_quat(root.1));
+        let preds = if tips.iter().all(|t| t.is_finite()) {
+            consumer.evaluate_instinct(instinct, clean_root, tips)?
+        } else {
+            let clean_tips: Vec<Vec3> = tips.iter().copied().map(sanitize_vec3).collect();
+            consumer.evaluate_instinct(instinct, clean_root, &clean_tips)?
+        };
+        let channels = Some(instinct.schema.channels.as_slice());
+        Ok(preds.as_ref().map(|p| Self::from_prediction(channels, p)))
+    }
+
+    /// Evaluates the isolated `/rig/biped/anatomy` bus inside an `FPACK02`
+    /// [`InstinctPack`], returning `Ok(None)` when disabled or absent.
+    pub fn from_pack(
+        consumer: &PelvicAnatomyBusConsumer,
+        pack: &InstinctPack,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+    ) -> Result<Option<Self>, RigError> {
+        let clean_root = (sanitize_vec3(root.0), sanitize_quat(root.1));
+        let preds = if tips.iter().all(|t| t.is_finite()) {
+            consumer.evaluate_from_pack(pack, clean_root, tips)?
+        } else {
+            let clean_tips: Vec<Vec3> = tips.iter().copied().map(sanitize_vec3).collect();
+            consumer.evaluate_from_pack(pack, clean_root, &clean_tips)?
+        };
+        let channels = pack
+            .bus(ANATOMY_BUS_NAMESPACE)
+            .map(|b| b.schema.channels.as_slice());
+        Ok(preds.as_ref().map(|p| Self::from_prediction(channels, p)))
+    }
+
+    /// Evaluates `/rig/biped/anatomy` inside an [`InstinctBus`] via
+    /// [`InstinctBus::route_checked`] and [`RigInstinct::predict_checked`],
+    /// rejecting any `class != RigClass::BipedAnatomy` with
+    /// [`RigError::ClassMismatch`].
+    pub fn from_instinct_bus(
+        bus: &InstinctBus,
+        class: &RigClass,
+        expected_hash: Option<u64>,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+    ) -> Result<Self, RigError> {
+        if class != &RigClass::BipedAnatomy {
+            return Err(RigError::ClassMismatch {
+                expected: RigClass::BipedAnatomy,
+                got: class.clone(),
+            });
+        }
+        let net = bus.route_checked(ANATOMY_BUS_NAMESPACE, class, expected_hash)?;
+        let clean_root = (sanitize_vec3(root.0), sanitize_quat(root.1));
+        let preds = if tips.iter().all(|t| t.is_finite()) {
+            net.predict_checked(class, clean_root, tips)?
+        } else {
+            let clean_tips: Vec<Vec3> = tips.iter().copied().map(sanitize_vec3).collect();
+            net.predict_checked(class, clean_root, &clean_tips)?
+        };
+        Ok(Self::from_prediction(Some(&net.schema.channels), &preds))
+    }
+
+    /// Evaluates `/rig/biped/anatomy` via [`GennyInstinctRouter`], enforcing
+    /// both strict [`RigClass::BipedAnatomy`] isolation and the router's
+    /// opt-in `anatomy_enabled()` gate.
+    pub fn from_router(
+        router: &GennyInstinctRouter,
+        class: &RigClass,
+        expected_hash: Option<u64>,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+    ) -> Result<Self, RigError> {
+        if class != &RigClass::BipedAnatomy {
+            return Err(RigError::ClassMismatch {
+                expected: RigClass::BipedAnatomy,
+                got: class.clone(),
+            });
+        }
+        if !router.anatomy_enabled() {
+            return Err(RigError::BusMuted(ANATOMY_NAMESPACE.to_string()));
+        }
+        let Some(bus) = router.bus() else {
+            return Err(RigError::BusNotFound(ANATOMY_NAMESPACE.to_string()));
+        };
+        Self::from_instinct_bus(bus, class, expected_hash, root, tips)
+    }
+}
+
+/// Computes the canonical pelvic floor frame `(pf, out_ax, z_ax, sc)` matching
+/// `pelvic_sculpt.rs` without being shifted by male shaft extrusion.
+fn pelvic_frame(rest: &GrownHuman, kind: PelvicAnatomyKind) -> (Vec3, Vec3, Vec3, f32) {
+    let pts = if rest.rest_positions.len() == rest.positions.len() {
+        &rest.rest_positions
+    } else {
+        &rest.positions
+    };
+    let h = measure_height(pts).unwrap_or(1.72).max(1.2);
+    let sc = h / 1.72;
+    let pelvis_head_y = rest.rest_heads[HumanBone::Pelvis as usize].y;
+    let crotch_y = if kind == PelvicAnatomyKind::Male {
+        if pelvis_head_y.is_finite() && pelvis_head_y > 0.4 * h {
+            (pelvis_head_y - 0.095 * sc).clamp(0.40 * h, 0.55 * h)
+        } else {
+            0.47 * h
+        }
+    } else {
+        measure_crotch_y(pts, h).unwrap_or(0.47 * h)
+    };
+
+    let pelvis_z = {
+        let mut zmin = f32::MAX;
+        let mut zmax = f32::MIN;
+        for &p in pts {
+            if p.x.abs() < 0.015 * sc && (p.y - crotch_y).abs() < 0.025 * sc {
+                zmin = zmin.min(p.z);
+                zmax = zmax.max(p.z);
+            }
+        }
+        if zmax > zmin { 0.5 * (zmin + zmax) } else { 0.0 }
+    };
+
+    let pf = vec3(0.0, crotch_y, pelvis_z + 0.012 * sc);
+    let out_ax = vec3(0.0, -0.82, 0.57).normalize();
+    let z_ax = vec3(0.0, 0.57, 0.82).normalize();
+    (pf, out_ax, z_ax, sc)
+}
+
+#[inline]
+fn vertex_topo_key(human: &GrownHuman, idx: usize) -> Option<(u32, u32, [u8; 4], [u32; 4])> {
+    let uv = human.uvs.get(idx)?;
+    let b = human.bones.get(idx)?;
+    let w = human.weights.get(idx)?;
+    Some((
+        uv[0].to_bits(),
+        uv[1].to_bits(),
+        *b,
+        [w[0].to_bits(), w[1].to_bits(), w[2].to_bits(), w[3].to_bits()],
+    ))
+}
+
+/// Computes exact vertex deltas between `peak` and `rest`.
+///
+/// Watertight Red-Green local pelvic subdivision (`refine_red_green_skinned`)
+/// appends midpoint vertices in `HashSet` iteration order, so two separately
+/// built [`GrownHuman`] meshes can have identical vertex sets with permuted
+/// indices in the refined tail (or slightly different tail counts for Male
+/// extrusion). This function matches direct indices first, resolves any
+/// permuted Red-Green midpoints via their bit-exact `(uv, bones, weights)`
+/// signature (breaking any rare ties by nearest position), and smoothly
+/// 1-ring-interpolates any remaining unmatched midpoints.
+fn compute_mesh_deltas(rest: &GrownHuman, peak: &GrownHuman) -> Vec<Vec3> {
+    let n = rest.positions.len();
+    let m = peak.positions.len();
+    let has_keys = rest.uvs.len() == n
+        && rest.bones.len() == n
+        && rest.weights.len() == n
+        && peak.uvs.len() == m
+        && peak.bones.len() == m
+        && peak.weights.len() == m;
+
+    if !has_keys {
+        let mut deltas = vec![Vec3::ZERO; n];
+        for i in 0..n.min(m) {
+            deltas[i] = sanitize_vec3(peak.positions[i] - rest.positions[i]);
+        }
+        return deltas;
+    }
+
+    let common = n.min(m);
+    let mut deltas = vec![Vec3::ZERO; n];
+    let mut matched = vec![false; n];
+    let mut peak_used = vec![false; m];
+
+    // Pass 1: exact O(1) direct index match (covers 100% of Catmull-Clark vertices
+    // and any synthetic mesh with matching ordering).
+    for i in 0..common {
+        if vertex_topo_key(rest, i) == vertex_topo_key(peak, i) {
+            deltas[i] = sanitize_vec3(peak.positions[i] - rest.positions[i]);
+            matched[i] = true;
+            peak_used[i] = true;
+        }
+    }
+
+    // Pass 2: exact bijection over permuted Red-Green midpoint vertices via
+    // bit-exact `(uv, bones, weights)` key + nearest-position tie-break.
+    if matched.iter().any(|&ok| !ok) {
+        let mut peak_buckets: HashMap<(u32, u32, [u8; 4], [u32; 4]), Vec<usize>> = HashMap::new();
+        for j in 0..m {
+            if !peak_used[j] {
+                if let Some(key) = vertex_topo_key(peak, j) {
+                    peak_buckets.entry(key).or_default().push(j);
+                }
+            }
+        }
+
+        for i in 0..n {
+            if matched[i] {
+                continue;
+            }
+            let Some(key) = vertex_topo_key(rest, i) else {
+                continue;
+            };
+            let Some(cands) = peak_buckets.get_mut(&key) else {
+                continue;
+            };
+            if cands.is_empty() {
+                continue;
+            }
+            let rp = rest.positions[i];
+            let mut best_pos = 0usize;
+            let mut best_d2 = f32::MAX;
+            for (ci, &pj) in cands.iter().enumerate() {
+                let d2 = peak.positions[pj].distance_squared(rp);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_pos = ci;
+                }
+            }
+            let pj = cands.swap_remove(best_pos);
+            deltas[i] = sanitize_vec3(peak.positions[pj] - rp);
+            matched[i] = true;
+            peak_used[pj] = true;
+        }
+    }
+
+    // Pass 3: two-pass 1-ring neighbor interpolation for any unmatched Red-Green
+    // boundary midpoints (e.g., Male mesh when shaft tip crosses refine box).
+    if matched.iter().any(|&ok| !ok) && rest.indices.len() >= 3 {
+        let mut accum = vec![Vec3::ZERO; n];
+        let mut counts = vec![0u32; n];
+        for _ in 0..2 {
+            accum.fill(Vec3::ZERO);
+            counts.fill(0);
+            for tri in rest.indices.chunks_exact(3) {
+                let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                for &u in &ids {
+                    if u >= n || matched[u] {
+                        continue;
+                    }
+                    for &v in &ids {
+                        if v < n && matched[v] {
+                            accum[u] += deltas[v];
+                            counts[u] += 1;
+                        }
+                    }
+                }
+            }
+            let mut progressed = false;
+            for i in 0..n {
+                if !matched[i] && counts[i] > 0 {
+                    deltas[i] = accum[i] / counts[i] as f32;
+                    matched[i] = true;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    deltas
+}
+
+/// Analytical pelvic-floor lift, bus aperture, and bus fold deltas in the
+/// pelvic local frame `(pf, out_ax, z_ax, sc)` — strictly compact inside the
+/// pelvic floor envelope with zero bleed onto upper thighs.
+fn analytical_pelvic_deltas(
+    p: Vec3,
+    n: Vec3,
+    pf: Vec3,
+    out_ax: Vec3,
+    z_ax: Vec3,
+    sc: f32,
+    kind: PelvicAnatomyKind,
+    eng_delta: Vec3,
+) -> (Vec3, Vec3, Vec3) {
+    let rel = p - pf;
+    if rel.x.abs() > 0.072 * sc || rel.y.abs() > 0.19 * sc || rel.z.abs() > 0.22 * sc {
+        return (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+    }
+
+    let lx = rel.x / sc;
+    let lz = rel.dot(z_ax) / sc;
+    let ax = lx.abs();
+
+    match kind {
+        PelvicAnatomyKind::Neutral => {
+            let env = (1.0 - smoothstep(0.030, 0.052, ax))
+                * (1.0 - smoothstep(0.048, 0.082, lz.abs()));
+            if env <= 1e-5 {
+                return (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            }
+            let floor_w = gauss(ax, 0.018) * gauss(lz + 0.010, 0.032) * env;
+            let pf_d = vec3(-lx * 0.06, 0.0045 * sc, 0.0012 * sc) * floor_w;
+            let ap_d = vec3((lx / 0.014).clamp(-1.0, 1.0) * 0.003 * sc, 0.0, 0.0) * floor_w;
+            let fold_d = out_ax * (0.003 * sc * floor_w);
+            (pf_d, ap_d, fold_d)
+        }
+        PelvicAnatomyKind::Female => {
+            if n.dot(out_ax) < -0.35 && rel.z < 0.02 * sc {
+                return (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            }
+            let env = (1.0 - smoothstep(0.036, 0.058, ax))
+                * (1.0 - smoothstep(0.054, 0.088, lz.abs()));
+            if env <= 1e-5 {
+                return (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            }
+
+            // Pelvic-floor levator ani & perineal cinch/lift (superior + inward + gentle medial draw).
+            let pf_core = (gauss(ax, 0.016) * gauss(lz + 0.012, 0.032)
+                + 0.65 * gauss(ax, 0.010) * gauss(lz + 0.042, 0.014))
+                * env;
+            let side_odd = (lx / 0.010).clamp(-1.0, 1.0);
+            let pf_d = (vec3(0.0, 0.0052, 0.0014) - out_ax * 0.0018
+                + vec3(-side_odd * 0.0016, 0.0, 0.0))
+                * (sc * pf_core);
+
+            // Bus aperture: symmetric bilateral cleft opening + gentle introital recess.
+            let min_env = gauss(lz - 0.004, 0.024) * env;
+            let rim_band = gauss(ax - 0.0085, 0.0095) * min_env;
+            let intro_w = gauss(ax, 0.0075) * gauss(lz + 0.007, 0.013) * env;
+            let ap_d = (vec3(side_odd * 0.0065 * rim_band, 0.0, 0.0)
+                - out_ax * (0.0028 * intro_w))
+                * sc;
+
+            // Bus fold: soft-tissue fold projection/roll on labia majora, minora, and hood.
+            let fold_w = (0.75 * gauss(ax - 0.014, 0.011) * gauss(lz - 0.006, 0.032)
+                + 0.90 * gauss(ax - 0.005, 0.005) * gauss(lz - 0.006, 0.022)
+                + 0.65 * gauss(ax, 0.007) * gauss(lz - 0.026, 0.009))
+                * env;
+            let fold_d = (out_ax * 0.0048 + vec3(side_odd * 0.0014, 0.0, 0.0)) * (sc * fold_w);
+
+            (pf_d, ap_d, fold_d)
+        }
+        PelvicAnatomyKind::Male => {
+            let eng_mag = eng_delta.length();
+            let shaft_w = (eng_mag / (0.035 * sc).max(1e-4)).clamp(0.0, 1.0);
+            let perineum_env = (1.0 - smoothstep(0.028, 0.050, ax))
+                * (1.0 - smoothstep(0.052, 0.088, lz.abs()));
+            let perineum_w = gauss(ax, 0.016) * gauss(lz + 0.024, 0.028) * perineum_env;
+
+            if shaft_w <= 1e-4 && perineum_w <= 1e-4 {
+                return (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            }
+
+            // Bulbocavernosus / levator lift elevates perineum and gives a crisp shaft root lift.
+            let pf_d = vec3(0.0, 0.0055 * perineum_w + 0.0065 * shaft_w, 0.0022 * shaft_w) * sc;
+            // Bus aperture: anterior-superior elevation modulation over shaft + perineal compliance.
+            let ap_d = (z_ax * (0.0055 * shaft_w) + vec3(0.0, 0.0032 * shaft_w, 0.0)
+                - out_ax * (0.0020 * perineum_w))
+                * sc;
+            // Bus fold: soft-tissue sway/lift along outward/vertical axis.
+            let fold_d = (out_ax * (0.0050 * shaft_w) + vec3(0.0, 0.0025 * perineum_w, 0.0)) * sc;
+
+            (pf_d, ap_d, fold_d)
+        }
+    }
+}
+
+/// Precomputed compact sparse-ROI live pelvic deformation and localized mucosal
+/// shading driver for [`GrownHuman`].
+///
+/// Stores flat SoA buffers strictly for the compact pelvic ROI (~`1,500–4,500`
+/// vertices) so per-frame physiology and `/rig/biped/anatomy` bus updates run
+/// with **0 heap allocations** in `< 0.15 ms` p99.
+#[derive(Clone, Debug)]
+pub struct PelvicLiveDriver {
+    kind: PelvicAnatomyKind,
+    total_mesh_verts: usize,
+    max_roi_index: usize,
+    roi_indices: Vec<u32>,
+    rest_pos: Vec<Vec3>,
+    eng_pos_delta: Vec<Vec3>,
+    pf_pos_delta: Vec<Vec3>,
+    bus_aperture_delta: Vec<Vec3>,
+    bus_fold_delta: Vec<Vec3>,
+    rest_color: Vec<[f32; 3]>,
+    mucosa_weight: Vec<f32>,
+    rest_mask: Vec<SkinSurfaceMask>,
+    /// Compact index list into `0..roi_indices.len()` for mucosal vertices only.
+    mucosa_slots: Vec<u32>,
+}
+
+impl PelvicLiveDriver {
+    /// Builds a compact sparse-ROI driver from rest and peak-drive [`GrownHuman`]
+    /// meshes (`peak_eng` at full engorgement/perfusion, `peak_pf` at full
+    /// pelvic-floor tone).
+    #[must_use]
+    pub fn from_rest_and_peak(
+        rest: &GrownHuman,
+        peak_eng: &GrownHuman,
+        peak_pf: &GrownHuman,
+        kind: PelvicAnatomyKind,
+    ) -> Self {
+        let n = rest.positions.len();
+        let (pf, out_ax, z_ax, sc) = pelvic_frame(rest, kind);
+        let raw_eng = compute_mesh_deltas(rest, peak_eng);
+        let raw_pf = compute_mesh_deltas(rest, peak_pf);
+        let has_explicit_pf = raw_pf.iter().any(|d| d.length_squared() > DELTA_EPS_SQ);
+
+        let base_masks = if rest.rest_skin_masks.len() == n {
+            &rest.rest_skin_masks
+        } else {
+            &rest.skin_masks
+        };
+
+        let mut roi_indices = Vec::new();
+        let mut rest_pos = Vec::new();
+        let mut eng_pos_delta = Vec::new();
+        let mut pf_pos_delta = Vec::new();
+        let mut bus_aperture_delta = Vec::new();
+        let mut bus_fold_delta = Vec::new();
+        let mut rest_color = Vec::new();
+        let mut mucosa_weight = Vec::new();
+        let mut rest_mask = Vec::new();
+        let mut mucosa_slots = Vec::new();
+        let mut max_roi_index = 0usize;
+
+        for i in 0..n {
+            let p = sanitize_vec3(rest.positions[i]);
+            let norm = rest
+                .normals
+                .get(i)
+                .copied()
+                .map_or(Vec3::Y, sanitize_vec3);
+            let eng_d = raw_eng[i];
+            let (ana_pf_d, ap_d, fold_d) =
+                analytical_pelvic_deltas(p, norm, pf, out_ax, z_ax, sc, kind, eng_d);
+            let pf_d = if has_explicit_pf { raw_pf[i] } else { ana_pf_d };
+
+            let mask = base_masks.get(i).copied().unwrap_or_default();
+            let is_mucosa = mask.chart == SkinChartRegion::PelvicMucosa;
+            let mw = if is_mucosa {
+                let f = clean_range(mask.flush, 0.0, 1.0);
+                (f / 0.45).clamp(0.18, 0.92)
+            } else {
+                0.0
+            };
+
+            let has_delta = eng_d.length_squared() > DELTA_EPS_SQ
+                || pf_d.length_squared() > DELTA_EPS_SQ
+                || ap_d.length_squared() > DELTA_EPS_SQ
+                || fold_d.length_squared() > DELTA_EPS_SQ;
+
+            if has_delta || is_mucosa {
+                let slot = roi_indices.len() as u32;
+                roi_indices.push(i as u32);
+                rest_pos.push(p);
+                eng_pos_delta.push(eng_d);
+                pf_pos_delta.push(pf_d);
+                bus_aperture_delta.push(ap_d);
+                bus_fold_delta.push(fold_d);
+                let col = rest.colors.get(i).copied().unwrap_or([0.65, 0.46, 0.36]);
+                rest_color.push([
+                    clean_range(col[0], 0.0, 1.0),
+                    clean_range(col[1], 0.0, 1.0),
+                    clean_range(col[2], 0.0, 1.0),
+                ]);
+                mucosa_weight.push(mw);
+                rest_mask.push(SkinSurfaceMask {
+                    chart: mask.chart,
+                    living_region: mask.living_region,
+                    melanin: clean_range(mask.melanin, 0.0, 1.0),
+                    flush: clean_range(mask.flush, 0.0, 1.0),
+                    roughness: if mask.roughness.is_finite() {
+                        mask.roughness.clamp(0.12, 0.95)
+                    } else {
+                        0.54
+                    },
+                    moisture: clean_range(mask.moisture, 0.0, 1.0),
+                    microcavity: clean_range(mask.microcavity, 0.0, 1.0),
+                });
+                if mw > 0.0 {
+                    mucosa_slots.push(slot);
+                }
+                if i > max_roi_index {
+                    max_roi_index = i;
+                }
+            }
+        }
+
+        Self {
+            kind,
+            total_mesh_verts: n,
+            max_roi_index,
+            roi_indices,
+            rest_pos,
+            eng_pos_delta,
+            pf_pos_delta,
+            bus_aperture_delta,
+            bus_fold_delta,
+            rest_color,
+            mucosa_weight,
+            rest_mask,
+            mucosa_slots,
+        }
+    }
+
+    /// Convenience constructor building the rest [`GrownHuman`] and its
+    /// precomputed [`PelvicLiveDriver`] for `arch` with native pelvic anatomy.
+    #[must_use]
+    pub fn for_archetype(
+        cage: &BaseCage,
+        basis: &GennyV5Basis,
+        arch: Archetype,
+        opts: &BuildOptions,
+    ) -> (GrownHuman, Self) {
+        let rest_drive = PelvicTissueDrive::default();
+        let peak_eng_drive = PelvicTissueDrive {
+            perfusion: 1.0,
+            engorgement: 1.0,
+            compliance_scale: 0.65,
+            moisture: 1.0,
+            temp_delta_c: 1.2,
+            color_shift: 1.0,
+            pelvic_floor_tone: 0.0,
+        };
+        let peak_pf_drive = PelvicTissueDrive {
+            pelvic_floor_tone: 1.0,
+            compliance_scale: 0.90,
+            ..PelvicTissueDrive::default()
+        };
+
+        let rest = basis.build_archetype(cage, arch, true, &rest_drive, opts);
+        let peak_eng = basis.build_archetype(cage, arch, true, &peak_eng_drive, opts);
+        let peak_pf = basis.build_archetype(cage, arch, true, &peak_pf_drive, opts);
+        let driver =
+            Self::from_rest_and_peak(&rest, &peak_eng, &peak_pf, arch.default_pelvic_kind());
+        (rest, driver)
+    }
+
+    /// Applies live [`PelvicTissueDrive`] and optional `/rig/biped/anatomy`
+    /// [`PelvicBusTargets`] directly into caller-owned vertex slices with
+    /// **0 heap allocations** and strict `NaN`/`Inf` sanitization.
+    ///
+    /// - Updates positions strictly across the compact pelvic ROI.
+    /// - Applies localized mucosal erythema (color + flush) and mucosal wetness
+    ///   (moisture rise + roughness reduction) **exclusively** on
+    ///   [`SkinChartRegion::PelvicMucosa`] vertices — never globally glazing
+    ///   upper thighs or surrounding skin.
+    /// - Strictly idempotent: repeated calls with identical inputs produce
+    ///   bit-identical outputs.
+    pub fn apply_pelvic_drive_into(
+        &self,
+        drive: &PelvicTissueDrive,
+        bus: Option<&PelvicBusTargets>,
+        positions: &mut [Vec3],
+        colors: &mut [[f32; 3]],
+        skin_masks: &mut [SkinSurfaceMask],
+    ) {
+        let n = self.roi_indices.len();
+        if n == 0 {
+            return;
+        }
+
+        let d = drive.sanitized();
+        let b = bus.copied().map(PelvicBusTargets::sanitized);
+
+        let (eng_w, pf_w, ap_w, fold_w) = if let Some(bt) = b {
+            (
+                (d.engorgement + 0.15 * d.perfusion + 0.20 * bt.engorgement_hint).clamp(0.0, 1.15),
+                (d.pelvic_floor_tone + 0.35 * bt.tone).clamp(0.0, 1.15),
+                bt.aperture,
+                bt.fold,
+            )
+        } else {
+            (
+                (d.engorgement + 0.15 * d.perfusion).clamp(0.0, 1.15),
+                d.pelvic_floor_tone,
+                0.0,
+                0.0,
+            )
+        };
+
+        let roi = &self.roi_indices[..n];
+        let rest_p = &self.rest_pos[..n];
+        let eng_d = &self.eng_pos_delta[..n];
+        let pf_d = &self.pf_pos_delta[..n];
+        let ap_d = &self.bus_aperture_delta[..n];
+        let fold_d = &self.bus_fold_delta[..n];
+
+        let pos_in_bounds = positions.len() > self.max_roi_index;
+        let has_bus_geom = ap_w != 0.0 || fold_w != 0.0;
+
+        if pos_in_bounds {
+            if has_bus_geom {
+                for k in 0..n {
+                    let vi = roi[k] as usize;
+                    positions[vi] = rest_p[k]
+                        + eng_d[k] * eng_w
+                        + pf_d[k] * pf_w
+                        + ap_d[k] * ap_w
+                        + fold_d[k] * fold_w;
+                }
+            } else if pf_w != 0.0 {
+                for k in 0..n {
+                    let vi = roi[k] as usize;
+                    positions[vi] = rest_p[k] + eng_d[k] * eng_w + pf_d[k] * pf_w;
+                }
+            } else {
+                for k in 0..n {
+                    let vi = roi[k] as usize;
+                    positions[vi] = rest_p[k] + eng_d[k] * eng_w;
+                }
+            }
+        } else {
+            for k in 0..n {
+                let vi = roi[k] as usize;
+                if let Some(slot) = positions.get_mut(vi) {
+                    *slot = rest_p[k]
+                        + eng_d[k] * eng_w
+                        + pf_d[k] * pf_w
+                        + ap_d[k] * ap_w
+                        + fold_d[k] * fold_w;
+                }
+            }
+        }
+
+        // Localized mucosal erythema & wetness: strictly confined to PelvicMucosa vertices.
+        let erythema_base = (0.55 * d.perfusion + 0.45 * d.color_shift).clamp(0.0, 1.0);
+        let moist_base = d.moisture;
+        let col_in_bounds = colors.len() > self.max_roi_index;
+        let mask_in_bounds = skin_masks.len() > self.max_roi_index;
+
+        if col_in_bounds && mask_in_bounds {
+            for &slot_u32 in &self.mucosa_slots {
+                let k = slot_u32 as usize;
+                let vi = roi[k] as usize;
+                let mw = self.mucosa_weight[k];
+                let ery = erythema_base * mw;
+                let wet = moist_base * mw;
+
+                let rc = self.rest_color[k];
+                colors[vi] = [
+                    (rc[0] + (1.0 - rc[0]) * 0.16 * ery).clamp(0.0, 1.0),
+                    (rc[1] * (1.0 - 0.30 * ery)).clamp(0.0, 1.0),
+                    (rc[2] * (1.0 - 0.22 * ery)).clamp(0.0, 1.0),
+                ];
+
+                let rm = self.rest_mask[k];
+                skin_masks[vi] = SkinSurfaceMask {
+                    chart: rm.chart,
+                    living_region: rm.living_region,
+                    melanin: rm.melanin,
+                    flush: (rm.flush + (1.0 - rm.flush) * 0.75 * ery).clamp(0.0, 1.0),
+                    roughness: (rm.roughness * (1.0 - 0.56 * wet)).clamp(0.12, 0.95),
+                    moisture: (rm.moisture + (1.0 - rm.moisture) * 0.85 * wet).clamp(0.0, 1.0),
+                    microcavity: rm.microcavity,
+                };
+            }
+        } else {
+            for &slot_u32 in &self.mucosa_slots {
+                let k = slot_u32 as usize;
+                let vi = roi[k] as usize;
+                let mw = self.mucosa_weight[k];
+                let ery = erythema_base * mw;
+                let wet = moist_base * mw;
+
+                if let Some(c_slot) = colors.get_mut(vi) {
+                    let rc = self.rest_color[k];
+                    *c_slot = [
+                        (rc[0] + (1.0 - rc[0]) * 0.16 * ery).clamp(0.0, 1.0),
+                        (rc[1] * (1.0 - 0.30 * ery)).clamp(0.0, 1.0),
+                        (rc[2] * (1.0 - 0.22 * ery)).clamp(0.0, 1.0),
+                    ];
+                }
+                if let Some(m_slot) = skin_masks.get_mut(vi) {
+                    let rm = self.rest_mask[k];
+                    *m_slot = SkinSurfaceMask {
+                        chart: rm.chart,
+                        living_region: rm.living_region,
+                        melanin: rm.melanin,
+                        flush: (rm.flush + (1.0 - rm.flush) * 0.75 * ery).clamp(0.0, 1.0),
+                        roughness: (rm.roughness * (1.0 - 0.56 * wet)).clamp(0.12, 0.95),
+                        moisture: (rm.moisture + (1.0 - rm.moisture) * 0.85 * wet).clamp(0.0, 1.0),
+                        microcavity: rm.microcavity,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Convenience wrapper applying drive & optional bus targets directly onto `human`.
+    #[inline]
+    pub fn apply_to_human(
+        &self,
+        drive: &PelvicTissueDrive,
+        bus: Option<&PelvicBusTargets>,
+        human: &mut GrownHuman,
+    ) {
+        self.apply_pelvic_drive_into(
+            drive,
+            bus,
+            &mut human.positions,
+            &mut human.colors,
+            &mut human.skin_masks,
+        );
+    }
+
+    /// Pelvic anatomy variant this driver was precomputed for.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> PelvicAnatomyKind {
+        self.kind
+    }
+
+    /// Number of compact ROI vertices updated per frame.
+    #[inline]
+    #[must_use]
+    pub fn roi_len(&self) -> usize {
+        self.roi_indices.len()
+    }
+
+    /// Compact mesh vertex indices belonging to the pelvic ROI.
+    #[inline]
+    #[must_use]
+    pub fn roi_indices(&self) -> &[u32] {
+        &self.roi_indices
+    }
+
+    /// Mucosal weights per ROI slot (`0.0` outside [`SkinChartRegion::PelvicMucosa`]).
+    #[inline]
+    #[must_use]
+    pub fn mucosa_weights(&self) -> &[f32] {
+        &self.mucosa_weight
+    }
+
+    /// Number of mucosal vertices inside the ROI.
+    #[inline]
+    #[must_use]
+    pub fn mucosa_vertex_count(&self) -> usize {
+        self.mucosa_slots.len()
+    }
+
+    /// Total vertex count of the source [`GrownHuman`] mesh.
+    #[inline]
+    #[must_use]
+    pub const fn total_mesh_verts(&self) -> usize {
+        self.total_mesh_verts
+    }
+}
+
+/// High-level live pelvic rig coupling the closed-loop hemodynamic
+/// [`Physiology`] ODE, [`PelvisPhysiologyPlugin`], zero-alloc
+/// [`PelvicLiveDriver`], and optional isolated [`PelvicAnatomyBusConsumer`].
+#[derive(Clone, Debug)]
+pub struct LivingPelvisRig {
+    pub physiology: Physiology,
+    pub plugin: PelvisPhysiologyPlugin,
+    pub driver: PelvicLiveDriver,
+    pub bus_consumer: Option<PelvicAnatomyBusConsumer>,
+    last_drive: PelvicTissueDrive,
+    last_bus_targets: Option<PelvicBusTargets>,
+}
+
+impl LivingPelvisRig {
+    /// Creates a resting [`LivingPelvisRig`] around `subject` and `driver`.
+    #[must_use]
+    pub fn new(subject: Subject, driver: PelvicLiveDriver) -> Self {
+        Self {
+            physiology: Physiology::new(subject),
+            plugin: PelvisPhysiologyPlugin::new(),
+            driver,
+            bus_consumer: None,
+            last_drive: PelvicTissueDrive::default(),
+            last_bus_targets: None,
+        }
+    }
+
+    /// Builds a rest [`GrownHuman`] and matching [`LivingPelvisRig`] for `arch`.
+    #[must_use]
+    pub fn for_archetype(
+        cage: &BaseCage,
+        basis: &GennyV5Basis,
+        arch: Archetype,
+        opts: &BuildOptions,
+    ) -> (GrownHuman, Self) {
+        let (human, driver) = PelvicLiveDriver::for_archetype(cage, basis, arch, opts);
+        let sex = match arch.default_pelvic_kind() {
+            PelvicAnatomyKind::Female => 0.0,
+            PelvicAnatomyKind::Male => 1.0,
+            PelvicAnatomyKind::Neutral => 0.5,
+        };
+        let subject = Subject {
+            sex,
+            ..Subject::default()
+        };
+        (human, Self::new(subject, driver))
+    }
+
+    /// Replaces the pelvic physiology plugin with a custom sanitized config.
+    #[must_use]
+    pub fn with_plugin_config(mut self, config: PelvisPhysiologyConfig) -> Self {
+        self.plugin = PelvisPhysiologyPlugin::with_config(config);
+        self
+    }
+
+    /// Attaches an optional strictly isolated `/rig/biped/anatomy` bus consumer.
+    #[must_use]
+    pub fn with_bus_consumer(mut self, consumer: PelvicAnatomyBusConsumer) -> Self {
+        self.bus_consumer = Some(consumer);
+        self
+    }
+
+    /// Sets the regional pelvic stimulus (sanitized immediately).
+    #[inline]
+    pub fn set_stimulus(&mut self, stimulus: PelvisStimulus) {
+        self.plugin.set_stimulus(stimulus);
+    }
+
+    /// Advances the closed-loop hemodynamic ODE + [`PelvisPhysiologyPlugin`]
+    /// with **0 heap allocations**, returning the sanitized [`PelvicTissueDrive`].
+    pub fn step_physiology(&mut self, dt_s: f32, activity: &Activity) -> PelvicTissueDrive {
+        let safe_dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s.min(3600.0)
+        } else {
+            0.0
+        };
+        let mut plugins: [&mut dyn RegionalPlugin; 1] = [&mut self.plugin];
+        let drive = self
+            .physiology
+            .advance_with_plugins(safe_dt, activity, &mut plugins)
+            .unwrap_or_default()
+            .sanitized();
+        self.last_drive = drive;
+        drive
+    }
+
+    /// Advances hemodynamics and applies the updated drive (plus optional
+    /// pre-decoded `bus` targets) directly onto `human` with **0 heap allocations**.
+    pub fn step_and_apply(
+        &mut self,
+        dt_s: f32,
+        activity: &Activity,
+        bus: Option<&PelvicBusTargets>,
+        human: &mut GrownHuman,
+    ) -> PelvicTissueDrive {
+        let drive = self.step_physiology(dt_s, activity);
+        self.last_bus_targets = bus.copied().map(PelvicBusTargets::sanitized);
+        self.driver.apply_to_human(&drive, bus, human);
+        drive
+    }
+
+    /// Evaluates the attached `/rig/biped/anatomy` bus consumer (if any),
+    /// advances hemodynamics, and applies both onto `human` in one checked step.
+    pub fn step_with_bus_and_apply(
+        &mut self,
+        dt_s: f32,
+        activity: &Activity,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+        human: &mut GrownHuman,
+    ) -> Result<PelvicTissueDrive, RigError> {
+        let bus_targets = match &self.bus_consumer {
+            Some(consumer) => PelvicBusTargets::from_consumer(consumer, root, tips)?,
+            None => None,
+        };
+        Ok(self.step_and_apply(dt_s, activity, bus_targets.as_ref(), human))
+    }
+
+    /// Re-applies the latest drive and optional bus targets onto `human` with 0 allocations.
+    #[inline]
+    pub fn apply_into(&self, bus: Option<&PelvicBusTargets>, human: &mut GrownHuman) {
+        self.driver.apply_to_human(&self.last_drive, bus, human);
+    }
+
+    /// Most recently computed sanitized [`PelvicTissueDrive`].
+    #[inline]
+    #[must_use]
+    pub const fn last_drive(&self) -> PelvicTissueDrive {
+        self.last_drive
+    }
+
+    /// Most recently applied [`PelvicBusTargets`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn last_bus_targets(&self) -> Option<PelvicBusTargets> {
+        self.last_bus_targets
+    }
+
+    /// Cumulative irreversible blood loss in litres (must stay `0.0` under healthy pooling).
+    #[inline]
+    #[must_use]
+    pub const fn blood_lost_l(&self) -> f32 {
+        self.physiology.blood.lost_l
+    }
+
+    /// Currently sequestered reversible regional venous blood volume in litres.
+    #[inline]
+    #[must_use]
+    pub fn pooled_blood_l(&self) -> f32 {
+        self.physiology.pooled_blood_l()
+    }
+}

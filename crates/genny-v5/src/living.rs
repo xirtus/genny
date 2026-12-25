@@ -5,9 +5,12 @@
 
 #![forbid(unsafe_code)]
 
-use foreplay_physiology::plugin::PelvicTissueDrive;
+use foreplay_physiology::plugin::{PelvicTissueDrive, RegionalPlugin};
+use foreplay_physiology::{Activity, Physiology, Subject};
 use foreplay_skin::vitals::DRIP_G_M2;
 use foreplay_skin::{Drive, Physique, REGIONS, SkinRegion, Surroundings, Vitals};
+use genny_pelvis::PelvisPhysiologyPlugin;
+
 use crate::{GrownHuman, SkinChartRegion};
 
 const REST_VO2: f32 = 3.5;
@@ -97,6 +100,19 @@ impl LivingFaceDrive {
     }
 }
 
+#[inline]
+fn subject_from_physique(p: Physique) -> Subject {
+    Subject {
+        mass_kg: clean_range(p.mass_kg, 35.0, 220.0),
+        height_m: clean_range(p.height_m, 1.20, 2.30),
+        body_fat: clean_range(p.body_fat, 0.04, 0.55),
+        sex: clean_range(p.sex, 0.0, 1.0),
+        age_years: clean_range(p.age_years, 18.0, 95.0),
+        fitness: clean_range(p.fitness, 0.0, 1.0),
+        haemoglobin: None,
+    }
+}
+
 /// Live 17-region `foreplay-skin` physiology state with optional pelvic coupling.
 #[derive(Clone, Debug)]
 pub struct LivingHuman {
@@ -104,6 +120,7 @@ pub struct LivingHuman {
     pub physique: Physique,
     pub surroundings: Surroundings,
     pub drive: Drive,
+    physiology: Physiology,
     pelvic_drive: PelvicTissueDrive,
     breath_phase: f32,
     fatigue: f32,
@@ -116,6 +133,7 @@ impl LivingHuman {
     #[must_use]
     pub fn new(physique: Physique, surroundings: Surroundings) -> Self {
         let vitals = Vitals::new(physique);
+        let physiology = Physiology::new(subject_from_physique(physique));
         let heart_norm = clean_range((vitals.heart_bpm - 60.0) / 130.0, 0.0, 1.0);
         let last_face_drive = LivingFaceDrive {
             heart_norm,
@@ -126,6 +144,7 @@ impl LivingHuman {
             physique,
             surroundings,
             drive: Drive::REST,
+            physiology,
             pelvic_drive: PelvicTissueDrive::default(),
             breath_phase: 0.0,
             fatigue: 0.0,
@@ -198,12 +217,18 @@ impl LivingHuman {
     }
 
     /// Applies live 17-region `vitals.skin.flush` and sweat `vitals.skin.water`
-    /// onto `human.skin_masks` without allocating.
+    /// idempotently from immutable `human.rest_skin_masks` onto `human.skin_masks`.
     ///
-    /// Intended to be applied against baseline (rest) skin masks; all output
-    /// channels remain finite and clamped to `[0.0, 1.0]` (with roughness in
-    /// `[0.12, 0.95]`).
+    /// Performs **0 heap allocations** whenever `human.rest_skin_masks.len() == human.skin_masks.len()`
+    /// (the default invariant for every [`GrownHuman`] built by `genny-v5`). If a manually
+    /// constructed mesh lacks `rest_skin_masks`, snapshots `human.skin_masks` once as baseline
+    /// without panicking. Calling this repeatedly at identical vitals produces bit-identical
+    /// `human.skin_masks` with zero saturation drift.
     pub fn modulate_skin_masks(&self, human: &mut GrownHuman) {
+        if human.rest_skin_masks.len() != human.skin_masks.len() {
+            human.rest_skin_masks.clone_from(&human.skin_masks);
+        }
+
         let mut flush_lut = [0.0f32; REGIONS];
         let mut sweat_lut = [0.0f32; REGIONS];
         for r in SkinRegion::ALL {
@@ -213,12 +238,12 @@ impl LivingHuman {
         }
         let pd = self.pelvic_drive.sanitized();
 
-        for m in &mut human.skin_masks {
-            let ri = m.living_region as usize;
+        for (base, out) in human.rest_skin_masks.iter().zip(human.skin_masks.iter_mut()) {
+            let ri = base.living_region as usize;
             let mut flush_d = flush_lut[ri];
             let mut sweat_n = sweat_lut[ri];
 
-            match m.chart {
+            match base.chart {
                 SkinChartRegion::Nails => {
                     flush_d *= 0.15;
                     sweat_n *= 0.15;
@@ -230,23 +255,66 @@ impl LivingHuman {
                 _ => {}
             }
 
-            let base_flush = clean_range(m.flush, 0.0, 1.0);
-            m.flush = if flush_d >= 0.0 {
+            out.chart = base.chart;
+            out.living_region = base.living_region;
+            out.melanin = clean_range(base.melanin, 0.0, 1.0);
+            out.microcavity = clean_range(base.microcavity, 0.0, 1.0);
+
+            let base_flush = clean_range(base.flush, 0.0, 1.0);
+            out.flush = if flush_d >= 0.0 {
                 (base_flush + (1.0 - base_flush) * flush_d * 0.72).clamp(0.0, 1.0)
             } else {
                 (base_flush * (1.0 + flush_d * 0.65)).clamp(0.0, 1.0)
             };
 
-            let base_moisture = clean_range(m.moisture, 0.0, 1.0);
-            m.moisture = (base_moisture + (1.0 - base_moisture) * sweat_n * 0.85).clamp(0.0, 1.0);
+            let base_moisture = clean_range(base.moisture, 0.0, 1.0);
+            out.moisture = (base_moisture + (1.0 - base_moisture) * sweat_n * 0.85).clamp(0.0, 1.0);
 
-            let base_rough = if m.roughness.is_finite() {
-                m.roughness.clamp(0.12, 0.95)
+            let base_rough = if base.roughness.is_finite() {
+                base.roughness.clamp(0.12, 0.95)
             } else {
                 0.54
             };
-            m.roughness = (base_rough * (1.0 - 0.58 * sweat_n)).clamp(0.12, 0.95);
+            out.roughness = (base_rough * (1.0 - 0.58 * sweat_n)).clamp(0.12, 0.95);
         }
+    }
+
+    /// Advances the coupled closed-loop hemodynamic [`Physiology`] ODE together with
+    /// an attached [`PelvisPhysiologyPlugin`] for `dt_s` seconds, updating `self.pelvic_drive`
+    /// and returning the new sanitized [`PelvicTissueDrive`].
+    ///
+    /// Non-finite or non-positive `dt_s` values safely leave hemodynamic state unchanged
+    /// and return the plugin's current sanitized tissue drive.
+    pub fn step_with_pelvis_plugin(
+        &mut self,
+        dt_s: f32,
+        activity: &Activity,
+        plugin: &mut PelvisPhysiologyPlugin,
+    ) -> PelvicTissueDrive {
+        let safe_dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s.min(3600.0)
+        } else {
+            0.0
+        };
+        let mut plugins: [&mut dyn RegionalPlugin; 1] = [plugin];
+        let drive = self
+            .physiology
+            .advance_with_plugins(safe_dt, activity, &mut plugins)
+            .unwrap_or_default()
+            .sanitized();
+        self.pelvic_drive = drive;
+        drive
+    }
+
+    /// Shared reference to the coupled closed-loop whole-body [`Physiology`] ODE.
+    #[must_use]
+    pub const fn physiology(&self) -> &Physiology {
+        &self.physiology
+    }
+
+    /// Mutable reference to the coupled closed-loop whole-body [`Physiology`] ODE.
+    pub fn physiology_mut(&mut self) -> &mut Physiology {
+        &mut self.physiology
     }
 
     /// Current heart rate in beats per minute.
