@@ -493,6 +493,7 @@ dependencies = [
  "foreplay-motion",
  "foreplay-physiology",
  "foreplay-skin",
+ "genny-pelvis",
  "image",
 ]
 

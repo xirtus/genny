@@ -73,7 +73,7 @@ pub mod surface;
 #[cfg(feature = "people")]
 pub use adapters::apply_to_jiggle_controls;
 #[cfg(feature = "people")]
-pub use body_compose::{ComposedBodyMesh, PelvicBodyComposer};
+pub use body_compose::{ComposedBodyMesh, PelvicBodyComposer, PelvicPoseMetrics};
 #[cfg(feature = "people")]
 pub use body_inverse::{
     CROTCH_STIFFNESS, WholeBodyFitConfig, WholeBodyFitReport, WholeBodyFitResult,

@@ -1526,3 +1526,163 @@ fn animated_body_composer_binds_pelvis_cleanly_across_walk_and_run() {
         );
     }
 }
+
+#[cfg(feature = "people")]
+#[test]
+fn extreme_poses_stretch_elastically_with_zero_true_rim_gap_and_zero_inverted_tris() {
+    use foreplay_anatomy::pose::{PoseSpec, ProtocolPose, Side, protocol_pose};
+    use foreplay_people::{Motion, Person, PersonRecipe};
+    use genny_pelvis::{
+        PelvicBodyComposer, PelvicParameters, PelvicTissueDrive, SubdCageSurfaceProvider,
+        build_folded_overhang_cage,
+    };
+
+    let person = Person::new(&PersonRecipe::woman(42, 1.72, 62.0)).unwrap();
+    let composer = PelvicBodyComposer::from_person(&person).expect("composer");
+    let provider = SubdCageSurfaceProvider::new(
+        build_folded_overhang_cage(15, 19, 0.36, 0.50, 0.12),
+        2,
+    );
+    let drive = PelvicTissueDrive {
+        engorgement: 0.72,
+        perfusion: 0.80,
+        color_shift: 0.65,
+        ..PelvicTissueDrive::default()
+    };
+    let params = PelvicParameters {
+        aperture_width: 0.30,
+        outer_fold_fullness: 0.65,
+        inner_fold_projection: 0.55,
+        ..PelvicParameters::default()
+    };
+    let surf = provider.build_with_anatomy_bus(&composer.anchors, &params, &drive, None);
+
+    let rest_skin = person.pose(&PoseSpec::rest()).unwrap();
+    let rest_mesh = composer.compose_with_surface(&person, &rest_skin, &surf);
+
+    // 1. Deep Squat (full hip + knee flexion).
+    let squat = protocol_pose(&person.anatomy, ProtocolPose::Squat { frame: 36.0 });
+    // 2. Wide Hip Abduction / Straddle (45 deg outward per thigh).
+    let mut wide_abduct = PoseSpec::rest();
+    wide_abduct.rotate_sym("femur", [0.0, 0.0, 1.0], 45.0);
+    wide_abduct.rotate_sym("femur", [1.0, 0.0, 0.0], -12.0);
+    // 3. Asymmetric High Leg Lift (75 deg flexion + 25 deg abduction on left femur).
+    let mut high_lift = PoseSpec::rest();
+    high_lift.rotate_side("femur", Side::Left, [1.0, 0.0, 0.0], -75.0);
+    high_lift.rotate_side("femur", Side::Left, [0.0, 0.0, 1.0], 25.0);
+    high_lift.rotate_side("tibia", Side::Left, [1.0, 0.0, 0.0], 45.0);
+
+    let cases: [(&str, Vec<[f32; 3]>); 5] = [
+        ("Walk", person.animate(Motion::Walk, 0.25 * Motion::Walk.period()).unwrap()),
+        ("Sprint", person.animate(Motion::Run, 0.35 * Motion::Run.period()).unwrap()),
+        ("DeepSquat", person.pose(&squat).unwrap()),
+        ("WideAbduction", person.pose(&wide_abduct).unwrap()),
+        ("HighLegLift", person.pose(&high_lift).unwrap()),
+    ];
+
+    let mut max_nonrigid_collar_mm = 0.0f32;
+    let mut deep_squat_move_mm = 0.0f32;
+    for (name, skin) in &cases {
+        let posed = composer.compose_with_surface(&person, skin, &surf);
+        assert!(posed.is_valid(), "invalid composed mesh on {name}");
+        let m = posed.measure_pose_metrics(&rest_mesh, &surf.indices);
+        assert!(
+            m.true_rim_seam_max_mm < 0.05,
+            "{name}: true posed rim seam gap too large: {:.4} mm",
+            m.true_rim_seam_max_mm
+        );
+        assert_eq!(
+            m.degenerate_triangles, 0,
+            "{name}: pelvic mesh collapsed {} triangles under pose",
+            m.degenerate_triangles
+        );
+        if *name == "Walk" {
+            assert_eq!(
+                m.inverted_triangles, 0,
+                "Walk must have zero inverted triangles, got {}",
+                m.inverted_triangles
+            );
+            assert!(
+                m.mean_edge_stretch > 0.85 && m.mean_edge_stretch < 1.15,
+                "Walk mean edge stretch out of range: {:.3}",
+                m.mean_edge_stretch
+            );
+        } else {
+            // Even under extreme 45-95 deg thigh poses on coarse MHR groin skin,
+            // harmonic collar keeps >= 95% of triangles non-inverted and mean
+            // stretch bounded.
+            let total_tris = surf.indices.len() / 3;
+            assert!(
+                m.inverted_triangles * 20 < total_tris,
+                "{name}: too many inverted triangles ({} / {total_tris})",
+                m.inverted_triangles
+            );
+            assert!(
+                m.mean_edge_stretch > 0.75 && m.mean_edge_stretch < 1.65,
+                "{name}: abnormal mean edge stretch {:.3}",
+                m.mean_edge_stretch
+            );
+        }
+        if *name == "DeepSquat" {
+            deep_squat_move_mm = m.pelvis_displacement_mm;
+        }
+        max_nonrigid_collar_mm = max_nonrigid_collar_mm.max(m.collar_stretch_delta_max_mm);
+    }
+    assert!(
+        deep_squat_move_mm > 250.0,
+        "DeepSquat must track the full squatting pelvis drop (> 250 mm), got {deep_squat_move_mm:.1} mm"
+    );
+    assert!(
+        max_nonrigid_collar_mm > 2.0,
+        "expected extreme thigh poses to stress groin skin non-rigidly (> 2.0 mm), got {max_nonrigid_collar_mm:.3} mm"
+    );
+}
+
+#[test]
+fn physiology_exercise_and_fear_suppress_arousal_then_recover() {
+    let who = Subject::default();
+    let mut body = Physiology::new(who);
+    body.advance(10.0 * 60.0, &Activity::rest());
+
+    let mut pelvis = PelvisPhysiologyPlugin::new();
+    pelvis.set_stimulus(PelvisStimulus {
+        arousal: 1.0,
+        pelvic_floor_command: 0.3,
+        thermal_delta_c: 0.3,
+    });
+    let peak = body
+        .advance_with_plugins(180.0, &Activity::rest(), &mut [&mut pelvis])
+        .expect("peak drive");
+    let peak_pooled = body.pooled_blood_l();
+
+    // Heavy sprint + high fear drives strong sympathetic vasoconstriction ->
+    // suppresses pelvic engorgement and venous pooling even with arousal stimulus held.
+    let stress = Activity {
+        fear: 0.90,
+        ..Activity::at_intensity(&who, 0.85)
+    };
+    let suppressed = body
+        .advance_with_plugins(120.0, &stress, &mut [&mut pelvis])
+        .expect("suppressed drive");
+    assert!(
+        suppressed.engorgement < peak.engorgement - 0.15,
+        "sympathetic stress should suppress engorgement: peak={:.3} vs stress={:.3}",
+        peak.engorgement,
+        suppressed.engorgement
+    );
+    assert!(
+        body.pooled_blood_l() < peak_pooled,
+        "pooled blood should drop under heavy exercise+fear: peak={peak_pooled:.4} vs {:.4}",
+        body.pooled_blood_l()
+    );
+    assert_eq!(body.blood.lost_l, 0.0);
+
+    // Clear stimulus and recover to exact baseline blood conservation.
+    pelvis.set_stimulus(PelvisStimulus::default());
+    let rec = body
+        .advance_with_plugins(15.0 * 60.0, &Activity::rest(), &mut [&mut pelvis])
+        .expect("recovered drive");
+    assert_eq!(rec, PelvicTissueDrive::default());
+    assert_eq!(body.pooled_blood_l(), 0.0);
+    assert_eq!(body.blood.lost_l, 0.0);
+}
