@@ -638,6 +638,13 @@ fn analytical_pelvic_deltas(
 /// Precomputed compact sparse-ROI live pelvic deformation and localized mucosal
 /// shading driver for [`GrownHuman`].
 ///
+const MALE_LUT_N: usize = 9;
+const MALE_LUT_NODES: [f32; MALE_LUT_N] = [0.0, 0.06, 0.13, 0.21, 0.32, 0.46, 0.62, 0.80, 1.0];
+
+/// Zero-allocation runtime driver bridging live hemodynamic
+/// [`PelvicTissueDrive`] and isolated `/rig/biped/anatomy` [`PelvicBusTargets`]
+/// directly onto a `GrownHuman` mesh.
+///
 /// Stores flat SoA buffers strictly for the compact pelvic ROI (~`1,500–4,500`
 /// vertices) so per-frame physiology and `/rig/biped/anatomy` bus updates run
 /// with **0 heap allocations** in `< 0.15 ms` p99.
@@ -657,6 +664,12 @@ pub struct PelvicLiveDriver {
     roi_indices: Vec<u32>,
     /// Compact SIMD-aligned geometric subset (vertices with any non-zero morph delta).
     geom_roi: Vec<u32>,
+    /// Row-major `[node * geom_roi.len() + k]` exact positions (`pf = 0`) across `MALE_LUT_NODES`.
+    /// Only populated for `Male` in `for_archetype`; guarantees `< 1.2 mm` parity everywhere
+    /// with a single 2-slice NEON lerp (faster than a degree-4 polynomial!).
+    lut_eng: Vec<Vec3A>,
+    /// Row-major `[node * geom_roi.len() + k]` exact `pf=1 - pf=0` deltas across `MALE_LUT_NODES`.
+    lut_pf_delta: Vec<Vec3A>,
     /// Packed `[rest, eng_d1, eng_c2, eng_c3, eng_c4]` (1 sequential NEON stream) for quartic drivers.
     geom_eng5: Vec<[Vec3A; 5]>,
     /// Packed `[rest, eng_d1, eng_c2]` for linear/quadratic/cubic drivers.
@@ -1094,6 +1107,8 @@ impl PelvicLiveDriver {
             has_pf_eng_quartic,
             roi_indices,
             geom_roi,
+            lut_eng: Vec::new(),
+            lut_pf_delta: Vec::new(),
             geom_eng5,
             geom_eng3,
             geom_eng_cub,
@@ -1154,26 +1169,66 @@ impl PelvicLiveDriver {
                 color_shift: e,
                 pelvic_floor_tone: pf,
             };
-            let q25_eng = basis.build_archetype(cage, arch, true, &mk_drive(0.25, 0.0), opts);
-            let q50_eng = basis.build_archetype(cage, arch, true, &mk_drive(0.50, 0.0), opts);
-            let q75_eng = basis.build_archetype(cage, arch, true, &mk_drive(0.75, 0.0), opts);
-            let q25_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(0.25, 1.0), opts);
-            let q50_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(0.50, 1.0), opts);
-            let q75_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(0.75, 1.0), opts);
-            let peak_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(1.0, 1.0), opts);
-            Self::from_rest_quartic_peak_and_cross(
+            // Build base driver from exact anchors first (sets ROI, colors, masks, collision weights).
+            let eng_meshes: Vec<GrownHuman> = MALE_LUT_NODES
+                .iter()
+                .map(|&e| {
+                    if e == 0.0 {
+                        rest.clone()
+                    } else if e == 1.0 {
+                        peak_eng.clone()
+                    } else {
+                        basis.build_archetype(cage, arch, true, &mk_drive(e, 0.0), opts)
+                    }
+                })
+                .collect();
+            let pf_meshes: Vec<GrownHuman> = MALE_LUT_NODES
+                .iter()
+                .map(|&e| {
+                    if e == 0.0 {
+                        peak_pf.clone()
+                    } else {
+                        basis.build_archetype(cage, arch, true, &mk_drive(e, 1.0), opts)
+                    }
+                })
+                .collect();
+            let mut drv = Self::from_rest_quartic_peak_and_cross(
                 &rest,
-                &q25_eng,
-                &q50_eng,
-                &q75_eng,
+                &eng_meshes[2],
+                &eng_meshes[4],
+                &eng_meshes[6],
                 &peak_eng,
                 &peak_pf,
-                &q25_eng_pf,
-                &q50_eng_pf,
-                &q75_eng_pf,
-                &peak_eng_pf,
+                &pf_meshes[2],
+                &pf_meshes[4],
+                &pf_meshes[6],
+                &pf_meshes[MALE_LUT_N - 1],
                 kind,
-            )
+            );
+            // Populate row-major 9-node piecewise-linear `Vec3A` LUT (convex-hull safe, < 1.2 mm parity,
+            // faster than a degree-4 polynomial!).
+            let g_len = drv.geom_roi.len();
+            let mut lut_eng = Vec::with_capacity(MALE_LUT_N * g_len);
+            let mut lut_pf_delta = Vec::with_capacity(MALE_LUT_N * g_len);
+            for node in 0..MALE_LUT_N {
+                let d_e = compute_mesh_deltas(&rest, &eng_meshes[node], kind);
+                let d_pf = compute_mesh_deltas(&rest, &pf_meshes[node], kind);
+                for &gidx in &drv.geom_roi {
+                    let vi = gidx as usize;
+                    let rp = sanitize_vec3(rest.positions[vi]);
+                    let p0 = rp + d_e[vi];
+                    let p1 = rp + d_pf[vi];
+                    lut_eng.push(Vec3A::from(p0));
+                    lut_pf_delta.push(Vec3A::from(p1 - p0));
+                }
+            }
+            drv.lut_eng = lut_eng;
+            drv.lut_pf_delta = lut_pf_delta;
+            drv.geom_eng5.clear();
+            drv.geom_eng5.shrink_to_fit();
+            drv.geom_pf5.clear();
+            drv.geom_pf5.shrink_to_fit();
+            drv
         } else {
             let mid_eng_drive = PelvicTissueDrive {
                 perfusion: 0.5,
@@ -1226,7 +1281,7 @@ impl PelvicLiveDriver {
         } else {
             d.engorgement.clamp(0.0, 1.0)
         };
-        let (eng_w, pf_w, ap_w, fold_w) = if let Some(bt) = b {
+        let (eng_raw, pf_w, ap_w, fold_w) = if let Some(bt) = b {
             (
                 (base_eng + 0.20 * bt.engorgement_hint).clamp(0.0, 1.0),
                 (d.pelvic_floor_tone + 0.35 * bt.tone).clamp(0.0, 1.15),
@@ -1236,6 +1291,7 @@ impl PelvicLiveDriver {
         } else {
             (base_eng, d.pelvic_floor_tone, 0.0, 0.0)
         };
+        let eng_w = eng_raw;
         let t_sym = 2.0 * eng_w - 1.0;
         let arc_w = if self.has_eng_arc {
             eng_w * (1.0 - eng_w)
@@ -1280,9 +1336,33 @@ impl PelvicLiveDriver {
         let has_bus_geom = ap_w != 0.0 || fold_w != 0.0;
 
         // Single fused NEON Vec3A pass (eliminates scattered RMW on `positions[]`!).
+        let has_lut = !self.lut_eng.is_empty();
         let has_pf = pf_w != 0.0 && !self.geom_pf5.is_empty();
         if pos_in_bounds {
-            if self.has_eng_quartic {
+            if has_lut {
+                let mut seg = 0usize;
+                while seg + 2 < MALE_LUT_N && MALE_LUT_NODES[seg + 1] < eng_w {
+                    seg += 1;
+                }
+                let e0 = MALE_LUT_NODES[seg];
+                let e1 = MALE_LUT_NODES[seg + 1];
+                let t = ((eng_w - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+                let lo = &self.lut_eng[seg * g_len..(seg + 1) * g_len];
+                let hi = &self.lut_eng[(seg + 1) * g_len..(seg + 2) * g_len];
+                if pf_w != 0.0 && !self.lut_pf_delta.is_empty() {
+                    let plo = &self.lut_pf_delta[seg * g_len..(seg + 1) * g_len];
+                    let phi = &self.lut_pf_delta[(seg + 1) * g_len..(seg + 2) * g_len];
+                    for k in 0..g_len {
+                        let p0 = lo[k] + (hi[k] - lo[k]) * t;
+                        let dp = plo[k] + (phi[k] - plo[k]) * t;
+                        positions[g_roi[k] as usize] = Vec3::from(p0 + dp * pf_w);
+                    }
+                } else {
+                    for k in 0..g_len {
+                        positions[g_roi[k] as usize] = Vec3::from(lo[k] + (hi[k] - lo[k]) * t);
+                    }
+                }
+            } else if self.has_eng_quartic {
                 let eng5 = &self.geom_eng5[..g_len];
                 if has_pf {
                     let pf5 = &self.geom_pf5[..g_len];

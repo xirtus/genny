@@ -590,11 +590,43 @@ impl PelvicMicroRig {
                     {
                         continue;
                     }
+                    let pel_w = {
+                        let ob = human.bones.get(i).copied().unwrap_or([0, 0, 0, 0]);
+                        let ow = human.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                        let mut s = 0.0f32;
+                        for k in 0..4 {
+                            if ob[k] == HumanBone::Pelvis as u8 {
+                                s += ow[k].max(0.0);
+                            }
+                        }
+                        s
+                    };
+                    if pel_w < 0.70 {
+                        continue;
+                    }
                     let uv = if has_uvs { human.uvs[i] } else { [0.0, 0.0] };
-                    let is_shaft_uv = uv[0] >= 0.50 && (0.461..=0.5245).contains(&uv[1]);
-                    let is_scro_uv = uv[0] >= 0.50 && uv[1] > 0.5245 && uv[1] <= 0.586;
+                    let is_mucosa =
+                        has_masks && human.skin_masks[i].chart == SkinChartRegion::PelvicMucosa;
+                    // Body UVs overlap `[0.52..0.98] x [0.46..0.586]` (`compute_base_uvs` legs &
+                    // pelvis quadrants), AND Catmull-Clark averages shaft root (`0.464`) with
+                    // body (`0.565`) to `~0.5146`! Cap `is_shaft_uv` at `0.5125` (`ri=11` is `0.5108`).
+                    let is_shaft_uv = uv[0] >= 0.51
+                        && (0.461..=0.5125).contains(&uv[1])
+                        && p.x.abs() < 0.042 * sc
+                        && p.z > pelvis_z + 0.040 * sc
+                        && p.y > crotch_y - 0.16 * sc;
+                    let is_scro_uv = !is_shaft_uv
+                        && !is_mucosa
+                        && uv[0] >= 0.51
+                        && uv[1] > 0.5245
+                        && uv[1] <= 0.566
+                        && p.x.abs() < 0.044 * sc
+                        && p.y < crotch_y + 0.015 * sc
+                        && p.y > crotch_y - 0.12 * sc
+                        && p.z > pelvis_z - 0.015 * sc
+                        && p.z < pelvis_z + 0.105 * sc;
                     if is_shaft_uv {
-                        let t_uv = ((uv[1] - 0.461) / 0.062).clamp(0.0, 1.0);
+                        let t_uv = ((uv[1] - 0.461) / 0.0515).clamp(0.0, 1.0);
                         shaft_pts.push((p, t_uv));
                     } else if is_scro_uv {
                         scro_pts.push(p);
@@ -927,28 +959,50 @@ impl PelvicMicroRig {
 
             match kind {
                 PelvicAnatomyKind::Male => {
-                    let is_shaft_uv = uv[0] >= 0.50 && (0.460..=0.5245).contains(&uv[1]);
-                    let is_scro_uv = uv[0] >= 0.50 && uv[1] > 0.5245 && uv[1] <= 0.586;
+                    // Body UVs overlap `[0.52..0.98] x [0.46..0.586]`, AND Catmull-Clark
+                    // averages shaft root (`0.464`) with body (`0.565`) to `~0.5146`. Gate
+                    // `is_shaft_uv` at `0.5125` and cross-check `s_uv` against 3D `t_proj` so
+                    // collar midpoints can NEVER snap onto `Shaft4` (`+51 mm` thorn spike)!
+                    let is_shaft_uv = uv[0] >= 0.51
+                        && (0.460..=0.5125).contains(&uv[1])
+                        && p.x.abs() < 0.042 * sc
+                        && p.z > pelvis_z + 0.040 * sc
+                        && p.y > crotch_y - 0.16 * sc;
+                    let is_scro_uv = !is_shaft_uv
+                        && !is_mucosa
+                        && uv[0] >= 0.51
+                        && uv[1] > 0.5245
+                        && uv[1] <= 0.566
+                        && p.x.abs() < 0.044 * sc
+                        && p.y < crotch_y + 0.015 * sc
+                        && p.y > crotch_y - 0.12 * sc
+                        && p.z > pelvis_z - 0.015 * sc
+                        && p.z < pelvis_z + 0.105 * sc;
                     let (t_proj, closest_s, d_shaft) = project_polyline6(p, &shaft_world_ctrl);
                     let shaft_r_lim = shaft_rest_radius * 1.95;
 
-                    let is_shaft = is_shaft_uv
-                        || (!is_scro_uv
-                            && d_shaft < shaft_r_lim
-                            && p.z > pelvis_z + 0.042 * sc
-                            && p.y > crotch_y - 0.16 * sc);
+                    let is_shaft = (pel_w >= 0.70 || is_mucosa)
+                        && p.x.abs() < 0.042 * sc
+                        && p.z > pelvis_z + 0.038 * sc
+                        && p.y > crotch_y - 0.16 * sc
+                        && ((is_shaft_uv && d_shaft < shaft_r_lim * 1.25)
+                            || (!is_scro_uv && d_shaft < shaft_r_lim));
 
                     if is_shaft {
-                        // Map monotonic canonical UV coordinate through the exact `uv -> arc_length`
-                        // LUT so `prepuce_spline_t` is both strictly monotonic along every quad
-                        // ring AND constant-speed in physical arc length!
+                        // Prefer UV->arc_length LUT ONLY when it agrees with 3D geometric `t_proj`
+                        // (guards against Catmull-Clark averaged collar UVs teleporting base -> tip).
                         let s = if is_shaft_uv {
-                            let t_uv = ((uv[1] - 0.461) / 0.062).clamp(0.0, 1.0) * 5.0;
+                            let t_uv = ((uv[1] - 0.461) / 0.0515).clamp(0.0, 1.0) * 5.0;
                             let bi = (t_uv.floor() as usize).min(4);
                             let bf = t_uv - bi as f32;
-                            (shaft_uv_to_arc[bi]
+                            let s_uv = (shaft_uv_to_arc[bi]
                                 + (shaft_uv_to_arc[bi + 1] - shaft_uv_to_arc[bi]) * bf)
-                                .clamp(0.0, 1.0)
+                                .clamp(0.0, 1.0);
+                            if (s_uv - t_proj).abs() < 0.22 {
+                                s_uv
+                            } else {
+                                t_proj
+                            }
                         } else {
                             t_proj
                         };
@@ -979,11 +1033,14 @@ impl PelvicMicroRig {
 
                         let d_l = p.distance(h_tl);
                         let d_r = p.distance(h_tr);
-                        let is_scro = is_scro_uv
-                            || (p.y < crotch_y - 0.002 * sc
-                                && p.z > pelvis_z - 0.022 * sc
-                                && p.x.abs() < 0.048 * sc
-                                && d_l.min(d_r) < 0.055 * sc);
+                        let is_scro = pel_w >= 0.70
+                            && !is_mucosa
+                            && p.x.abs() < 0.044 * sc
+                            && p.y < crotch_y + 0.008 * sc
+                            && p.y > crotch_y - 0.12 * sc
+                            && p.z > pelvis_z - 0.015 * sc
+                            && p.z < pelvis_z + 0.095 * sc
+                            && (is_scro_uv || d_l.min(d_r) < 0.048 * sc);
 
                         if is_scro {
                             // Smooth bilateral sigmoid across midline raphe (no crease tears!).

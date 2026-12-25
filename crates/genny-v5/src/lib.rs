@@ -35,6 +35,11 @@ pub mod spectral_skin;
 pub mod tissue_physics;
 pub mod wiggy_xpbd;
 
+pub use anatomy_action::{
+    ANATOMY_CHANNEL_COUNT, ANATOMY_CHANNEL_NAMES, AnatomyActionController, AnatomyBusChannels,
+    AnatomyChannelId, MAX_POOLED_BLOOD_L, build_anatomy_instinct_schema,
+    build_default_anatomy_instinct_schema,
+};
 pub use anatomy_contracts::{
     AnatomyActionId, AnatomyActionInputs, AnatomyActionOutputs, AnatomyPhysicsConfig,
     AnatomyTelemetry, FidelityDefectMetrics, HydrostaticPressures,
@@ -59,6 +64,10 @@ pub use hair_groom::{FaceAndScalpGroom, HairColorPreset, HairMesh, HairStylePres
 pub use hip_muscles::{
     HIP_MUSCLE_COUNT, HIP_MUSCLE_NAMES, HipMuscleCoupling, HipMuscleId, HipPelvisMuscleRig,
 };
+pub use hydrostatic_tissue::{
+    HydrostaticCrossSection, HydrostaticTube, MAX_AREA_RATIO, MAX_DORSAL_VEIN_RELIEF_M,
+    MAX_WX_HZ_RATIO, MIN_AREA_RATIO, MIN_WX_HZ_RATIO, apply_hydrostatic_shaft_profile,
+};
 pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
 pub use pelvic_live::{LivingPelvisRig, PelvicBusTargets, PelvicLiveDriver};
@@ -69,12 +78,18 @@ pub use pelvic_micro_rig::{
 pub use pelvic_shading::{
     CavityAoGraph, DualLobeGgxSample, EPIDERMAL_F0, MAX_CAVITY_AO, MUCOSA_CLEARCOAT_F0,
     PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
-    PelvicShadeBreakdown, PelvicZonalMaterial, classify_pelvic_micro_zone, compute_cavity_ao,
-    eval_dual_lobe_ggx, grade_pelvic_chromophores, grade_pelvic_chromophores_from_base,
-    modulate_cavity_live_into, multi_bounce_crease_ao_rgb, perturb_pelvic_micro_normal,
+    PelvicShadeBreakdown, PelvicZonalMaterial, aces_filmic_tonemap_exposed,
+    aces_filmic_tonemap_rgb, blend_collar_host_normals, blend_pelvic_zonal_material,
+    classify_pelvic_micro_zone, compute_cavity_ao, eval_dual_lobe_ggx, grade_pelvic_chromophores,
+    grade_pelvic_chromophores_from_base, modulate_cavity_live_into, multi_bounce_crease_ao_rgb,
+    perturb_dorsal_vein_normal, perturb_pelvic_micro_normal, shade_pelvic_barycentric,
     shade_pelvic_fragment, shade_pelvic_fragment_detailed,
 };
-pub use pelvis_qa::{PelvicQaReport, evaluate_pelvis_qa, standard_pelvis_stress_poses};
+pub use pelvis_qa::{
+    PelvicFidelityReport, PelvicQaReport, evaluate_pelvis_fidelity, evaluate_pelvis_qa,
+    evaluate_pelvis_qa_with_muscles, evaluate_pelvis_qa_with_muscles_cached,
+    pelvic_roi_vertices, standard_pelvis_stress_poses,
+};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
 pub use retarget::{
     CoreJoint, CorePose, GennyInstinctRouter, mapped_bone_pairs, retarget_core_pose_to_human,
@@ -88,4 +103,8 @@ pub use spectral_skin::{
 pub use tissue_physics::{
     CheekJiggleDynamics, KelvinletBrush, KelvinletKind, StrainSample, SurfaceStrainSolver,
     apply_kelvinlets_into, cheek_compression_bulge, eval_kelvinlet,
+};
+pub use wiggy_xpbd::{
+    BEND_COLOR_COUNT, DENT_SLOT_COUNT, DentSlot, RIPPLE_SLOT_COUNT, ReciprocalSoftBodyWorld,
+    RippleSlot, SoftBodyProxy, SoftCollider, WiggyStepInput, WiggyXpbdMesh, WiggyXpbdSolver,
 };

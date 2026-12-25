@@ -15,9 +15,10 @@ use std::time::Instant;
 
 use bevy_math::{Quat, Vec3, vec3};
 
+use crate::anatomy_contracts::FidelityDefectMetrics;
 use crate::cage::{
     BONE_COUNT, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind, SkinChartRegion,
-    measure_height,
+    measure_crotch_y, measure_height,
 };
 use crate::hip_muscles::{HipMuscleCoupling, HipMuscleId, HipPelvisMuscleRig};
 use crate::pelvic_shading::compute_cavity_ao;
@@ -58,6 +59,21 @@ pub fn evaluate_pelvis_qa(human: &GrownHuman, pose: Option<&HumanPose>) -> Pelvi
     evaluate_pelvis_qa_with_muscles(human, pose, None, 0.0).0
 }
 
+/// Returns the pelvic ROI vertex indices matching [`evaluate_pelvis_qa`].
+#[must_use]
+pub fn pelvic_roi_vertices(human: &GrownHuman) -> Vec<u32> {
+    let h_m = measure_height(&human.rest_positions).unwrap_or(1.72);
+    let sc = h_m / 1.72;
+    human
+        .rest_positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            (p.x.abs() < 0.145 * sc && p.y > 0.37 * h_m && p.y < 0.57 * h_m).then_some(i as u32)
+        })
+        .collect()
+}
+
 /// Evaluates full pelvic ROI geometry QA for `human` under `pose` with an
 /// optional live [`HipPelvisMuscleRig`] deformation pass applied in-place.
 #[must_use]
@@ -67,21 +83,43 @@ pub fn evaluate_pelvis_qa_with_muscles(
     muscles: Option<&HipPelvisMuscleRig>,
     pf_tone: f32,
 ) -> (PelvicQaReport, HipMuscleCoupling) {
+    let roi_verts = pelvic_roi_vertices(human);
+    let solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi_verts);
+    let mut samples = vec![StrainSample::default(); solver.roi_vertex_count()];
+    evaluate_pelvis_qa_with_muscles_cached(
+        human,
+        pose,
+        muscles,
+        pf_tone,
+        &roi_verts,
+        &solver,
+        &mut samples,
+    )
+}
+
+/// Evaluates full pelvic ROI geometry QA reusing a prebuilt
+/// [`SurfaceStrainSolver`] and reusable `samples_buf` across stress poses (`G10`).
+#[must_use]
+pub fn evaluate_pelvis_qa_with_muscles_cached(
+    human: &GrownHuman,
+    pose: Option<&HumanPose>,
+    muscles: Option<&HipPelvisMuscleRig>,
+    pf_tone: f32,
+    roi_verts: &[u32],
+    solver: &SurfaceStrainSolver,
+    samples_buf: &mut Vec<StrainSample>,
+) -> (PelvicQaReport, HipMuscleCoupling) {
     let topo = human.topology_stats();
     let h_m = measure_height(&human.rest_positions).unwrap_or(1.72);
     let sc = h_m / 1.72;
 
     // Pelvic ROI spans upper thighs, groin, vulva/shaft/scrotum, perineum & gluteal fold.
-    let in_roi: Vec<bool> = human
-        .rest_positions
-        .iter()
-        .map(|p| p.x.abs() < 0.145 * sc && p.y > 0.37 * h_m && p.y < 0.57 * h_m)
-        .collect();
-    let roi_verts: Vec<u32> = in_roi
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| b.then_some(i as u32))
-        .collect();
+    let mut in_roi = vec![false; human.rest_positions.len()];
+    for &vi in roi_verts {
+        if let Some(slot) = in_roi.get_mut(vi as usize) {
+            *slot = true;
+        }
+    }
 
     let (mut posed_pos, posed_nrm, world_q) = if let Some(p) = pose {
         let (pp, pn) = human.posed(p);
@@ -189,12 +227,13 @@ pub fn evaluate_pelvis_qa_with_muscles(
     let self_intersections = count_self_intersections(&posed_pos, &roi_tris, 0.012 * sc);
 
     // 4. 2D Cauchy-Green principal stretch bounds (true linear stretch sigma = sqrt(lambda)).
-    let solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi_verts);
-    let mut samples = vec![StrainSample::default(); solver.roi_vertex_count()];
-    solver.solve_into(&posed_pos, &mut samples);
+    if samples_buf.len() != solver.roi_vertex_count() {
+        samples_buf.resize(solver.roi_vertex_count(), StrainSample::default());
+    }
+    solver.solve_into(&posed_pos, samples_buf);
     let mut min_stretch = f32::MAX;
     let mut max_stretch = 0.0f32;
-    for s in &samples {
+    for s in samples_buf.iter() {
         if s.lambda_min.is_finite() && s.lambda_min > 0.0 {
             min_stretch = min_stretch.min(s.lambda_min.sqrt());
         }
@@ -439,6 +478,8 @@ pub struct PelvicFidelityReport {
     pub inguinal_furrow_mm: f32,
     pub adductor_cord_mm: f32,
     pub hip_muscle_p50_us: f64,
+    // Quantitative visual/geometric/parity defect gates (GAP_LEDGER G1-G5, G12)
+    pub defects: FidelityDefectMetrics,
 }
 
 impl Default for PelvicFidelityReport {
@@ -462,20 +503,36 @@ impl Default for PelvicFidelityReport {
             inguinal_furrow_mm: 0.0,
             adductor_cord_mm: 0.0,
             hip_muscle_p50_us: 0.0,
+            defects: FidelityDefectMetrics::default(),
         }
     }
 }
 
 impl PelvicFidelityReport {
-    /// Strict production fidelity gate for Crease AO contrast and surrounding
-    /// musculature relief.
+    /// Strict production fidelity gate for Crease AO contrast, surrounding
+    /// musculature relief, and `GAP_LEDGER` anatomical/shading/parity defects.
     #[must_use]
     pub fn passes_strict_fidelity_gate(&self) -> bool {
-        self.crease_ao_contrast >= 0.25
+        let base_ok = self.crease_ao_contrast >= 0.25
             && self.gluteus_maximus_bulge_mm >= 3.0
             && self.rectus_femoris_bulge_mm >= 2.5
             && self.inguinal_furrow_mm >= 2.0
-            && self.adductor_cord_mm >= 2.0
+            && self.adductor_cord_mm >= 2.0;
+        let defects_ok = match self.kind {
+            PelvicAnatomyKind::Male => {
+                self.defects.male_base_flare_ratio >= 1.18
+                    && self.defects.male_scrotum_neck_ratio >= 0.72
+                    && self.defects.male_fundus_inversion_mm <= 0.35
+                    && self.defects.male_glans_clipped_white_pct <= 0.25
+                    && self.defects.male_live_parity_err_mm <= 1.8
+            }
+            PelvicAnatomyKind::Female => {
+                self.defects.female_majora_teardrop_bow_mm >= 2.0
+                    && self.defects.female_anal_spoke_amp_mm <= 0.08
+            }
+            PelvicAnatomyKind::Neutral => true,
+        };
+        base_ok && defects_ok
     }
 }
 
@@ -830,6 +887,161 @@ fn measure_male_fidelity(
         }
         report.cremaster_lift_mm = (lift_sum / fundus_n as f32) * 1000.0;
     }
+
+    // Defect gates (GAP_LEDGER G1, G2): exact UV-ring measurements on rest & peak male meshes.
+    let h_m = measure_height(&peak_human.rest_positions)
+        .unwrap_or(1.72)
+        .max(1.2);
+    let cy_uv = measure_crotch_y(&peak_human.rest_positions, h_m).unwrap_or(crotch_y);
+
+    // 1. Male base flare ratio: shaft ring ri=0 width / ri=3 width (target >= 1.18).
+    let mut ring_w = [0.0f32; 4];
+    let mut prev_c: Option<Vec3> = None;
+    for (ri, slot) in ring_w.iter_mut().enumerate() {
+        let target_v = 0.46 + 0.055 * ((ri as f32 + 1.0) / 13.0);
+        let mut pts: Vec<Vec3> = rest_human
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                let uv = rest_human.uvs.get(i).copied()?;
+                let pel = rest_human
+                    .bones
+                    .get(i)
+                    .zip(rest_human.weights.get(i))
+                    .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
+                if pel
+                    && p.x.abs() < 0.040 * sc
+                    && p.y > cy_uv - 0.16 * sc
+                    && p.y < cy_uv + 0.30 * sc
+                    && p.z > 0.040 * sc
+                    && uv[0] >= 0.50
+                    && (uv[1] - target_v).abs() < 0.0014
+                {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if let Some(pc) = prev_c {
+            pts.retain(|p| p.distance(pc) < 0.048 * sc);
+        }
+        if !pts.is_empty() {
+            let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+            let lo = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let hi = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+            *slot = (hi - lo).max(0.0);
+            prev_c = Some(c);
+        }
+    }
+    if ring_w[3] > 1e-5 {
+        report.defects.male_base_flare_ratio = ring_w[0] / ring_w[3];
+    }
+
+    // 2. Scrotal neck width / max sac width (target >= 0.72).
+    let scrotum_ring_width = |ri: usize| -> f32 {
+        let target_v = 0.525 + 0.036 * ((ri as f32 + 1.0) / 7.0);
+        let mut pts: Vec<Vec3> = rest_human
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                let uv = rest_human.uvs.get(i).copied()?;
+                let pel = rest_human
+                    .bones
+                    .get(i)
+                    .zip(rest_human.weights.get(i))
+                    .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
+                let not_mucosa = rest_human
+                    .skin_masks
+                    .get(i)
+                    .is_some_and(|m| m.chart != SkinChartRegion::PelvicMucosa);
+                if pel
+                    && not_mucosa
+                    && p.x.abs() < 0.045 * sc
+                    && p.y < cy_uv + 0.068 * sc
+                    && p.y > cy_uv - 0.12 * sc
+                    && p.z > -0.025 * sc
+                    && p.z < 0.105 * sc
+                    && uv[0] >= 0.50
+                    && (uv[1] - target_v).abs() < 0.0014
+                {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if pts.len() > 32 {
+            let mut ys: Vec<f32> = pts.iter().map(|p| p.y).collect();
+            ys.sort_by(f32::total_cmp);
+            let y_med = ys[ys.len() / 2];
+            let mut zs: Vec<f32> = pts.iter().map(|p| p.z).collect();
+            zs.sort_by(f32::total_cmp);
+            let z_med = zs[(zs.len() * 65) / 100];
+            let center = vec3(0.0, y_med, z_med);
+            pts.sort_by(|a, b| a.distance_squared(center).total_cmp(&b.distance_squared(center)));
+            pts.truncate(32);
+        }
+        if pts.len() < 4 {
+            return 0.0;
+        }
+        let lo = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let hi = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        (hi - lo).max(0.0)
+    };
+    let neck_w = scrotum_ring_width(0);
+    let max_sac_w = (0..6).map(scrotum_ring_width).fold(0.0f32, f32::max);
+    if max_sac_w > 1e-5 {
+        report.defects.male_scrotum_neck_ratio = neck_w / max_sac_w;
+    }
+
+    // 3. Fundus bottom midline concavity inversion in mm (target <= 0.35 mm).
+    let scro_fundus: Vec<Vec3> = rest_human
+        .positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| {
+            let uv = rest_human.uvs.get(i).copied()?;
+            let pel = rest_human
+                .bones
+                .get(i)
+                .zip(rest_human.weights.get(i))
+                .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
+            if pel
+                && uv[0] >= 0.59
+                && uv[0] <= 0.86
+                && uv[1] >= 0.548
+                && uv[1] <= 0.585
+                && p.y < cy_uv + 0.035 * sc
+                && p.z > 0.005 * sc
+            {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mid_min = scro_fundus
+        .iter()
+        .filter(|p| p.x.abs() < 0.005 * sc)
+        .map(|p| p.y)
+        .fold(f32::INFINITY, f32::min);
+    let lobe_l_min = scro_fundus
+        .iter()
+        .filter(|p| p.x >= 0.006 * sc && p.x <= 0.018 * sc)
+        .map(|p| p.y)
+        .fold(f32::INFINITY, f32::min);
+    let lobe_r_min = scro_fundus
+        .iter()
+        .filter(|p| p.x <= -0.006 * sc && p.x >= -0.018 * sc)
+        .map(|p| p.y)
+        .fold(f32::INFINITY, f32::min);
+    if mid_min.is_finite() && lobe_l_min.is_finite() && lobe_r_min.is_finite() {
+        report.defects.male_fundus_inversion_mm =
+            ((mid_min - 0.5 * (lobe_l_min + lobe_r_min)) * 1000.0).max(0.0);
+    }
 }
 
 fn measure_female_fidelity(
@@ -960,4 +1172,101 @@ fn measure_female_fidelity(
         let p98 = lifts_mm[((lifts_mm.len() * 98) / 100).min(lifts_mm.len() - 1)];
         report.pf_lift_displacement_mm = p98.max(0.0);
     }
+
+    // Defect gates (GAP_LEDGER G4): labia majora teardrop lateral bow & smooth concentric anus.
+    let h_m = measure_height(&peak_human.rest_positions)
+        .unwrap_or(1.72)
+        .max(1.2);
+    let cy_uv = measure_crotch_y(&peak_human.rest_positions, h_m).unwrap_or(crotch_y);
+    let z_ax = vec3(0.0, 0.57, 0.82).normalize();
+    let pf = vec3(0.0, cy_uv, 0.012 * sc);
+
+    let band_crest_x = |z_lo: f32, z_hi: f32| -> f32 {
+        let mut best_out = f32::NEG_INFINITY;
+        let mut best_x = 0.0f32;
+        for (i, &p) in rest_pos.iter().enumerate() {
+            let pel = rest_human
+                .bones
+                .get(i)
+                .zip(rest_human.weights.get(i))
+                .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.65);
+            let lz = (p - pf).dot(z_ax) / sc;
+            let ax = p.x.abs();
+            if pel && lz >= z_lo && lz <= z_hi && ax >= 0.006 * sc && ax <= 0.028 * sc {
+                let d_out = (p - pf).dot(out_ax);
+                if d_out > best_out {
+                    best_out = d_out;
+                    best_x = ax;
+                }
+            }
+        }
+        best_x
+    };
+    let ant_x = band_crest_x(0.006, 0.018);
+    let mid_x = band_crest_x(-0.012, 0.000);
+    let post_x = band_crest_x(-0.032, -0.020);
+    report.defects.female_majora_teardrop_bow_mm = (mid_x - 0.5 * (ant_x + post_x)) * 1000.0;
+
+    let anus_in_dir = vec3(0.0, 0.84, 0.54).normalize();
+    let anus_u = Vec3::X;
+    let anus_v = anus_in_dir.cross(anus_u).normalize();
+    let mut max_spoke_amp_mm = 0.0f32;
+    for ri in 0..3 {
+        let target_v = 0.550 + 0.008 * (ri as f32 + 1.0);
+        let mut pts: Vec<Vec3> = rest_pos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                let uv = rest_human.uvs.get(i).copied()?;
+                let pel = rest_human
+                    .bones
+                    .get(i)
+                    .zip(rest_human.weights.get(i))
+                    .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
+                if pel
+                    && p.x.abs() < 0.010 * sc
+                    && p.z > -0.068 * sc
+                    && uv[0] >= 0.73
+                    && uv[0] <= 0.81
+                    && (uv[1] - target_v).abs() < 0.0014
+                {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if pts.len() > 16 {
+            let c0 = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+            let mut ds: Vec<f32> = pts.iter().map(|p| p.distance(c0)).collect();
+            ds.sort_by(f32::total_cmp);
+            let med = ds[ds.len() / 2];
+            pts.retain(|p| p.distance(c0) <= med * 1.45);
+        }
+        if pts.len() < 12 {
+            continue;
+        }
+        let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+        let mut ring_samples: Vec<(f32, f32, f32)> = pts
+            .iter()
+            .map(|&p| {
+                let d = p - c;
+                let u = d.dot(anus_u);
+                let v = d.dot(anus_v);
+                (v.atan2(u), (u * u + v * v).sqrt(), d.dot(anus_in_dir))
+            })
+            .collect();
+        ring_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut alt_sum = 0.0f32;
+        let mut r_alt_sum = 0.0f32;
+        for (idx, &(_ang, rad, dn)) in ring_samples.iter().enumerate() {
+            let s = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            alt_sum += s * dn;
+            r_alt_sum += s * rad;
+        }
+        let z_spoke_mm = (alt_sum / ring_samples.len() as f32).abs() * 1000.0;
+        let r_spoke_mm = (r_alt_sum / ring_samples.len() as f32).abs() * 1000.0;
+        max_spoke_amp_mm = max_spoke_amp_mm.max(z_spoke_mm).max(r_spoke_mm);
+    }
+    report.defects.female_anal_spoke_amp_mm = max_spoke_amp_mm;
 }
