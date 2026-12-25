@@ -21,15 +21,24 @@ use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_physiology::{Activity, Bed, Physiology, Subject};
 use genny_pelvis::{PelvisPhysiologyPlugin, PelvisStimulus};
 use genny_v5::glb_export::compute_pelvic_morph_targets_for_human;
+use genny_v5::hip_muscles::{HIP_MUSCLE_COUNT, HipMuscleCoupling, HipMuscleId, HipPelvisMuscleRig};
 use genny_v5::pelvic_live::PelvicLiveDriver;
+use genny_v5::pelvic_shading::{
+    PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
+    classify_pelvic_micro_zone, compute_cavity_ao, grade_pelvic_chromophores,
+    perturb_pelvic_micro_normal, shade_pelvic_fragment_detailed,
+};
+use genny_v5::pelvis_qa::{
+    PelvicFidelityReport, evaluate_pelvis_fidelity, evaluate_pelvis_qa_with_muscles,
+};
 use genny_v5::{
     Archetype, BaseCage, BiophysicalChromophores, BuildOptions, BurleyDiffusionProfile,
     DEFAULT_IRIS_RGB, ExtraSubmesh, FaceAndScalpGroom, FacialMuscleRig, FastSubdStencil,
     GennyV5Basis, GlbExportOptions, GrownHuman, HairColorPreset, HairStylePreset, HumanBone,
-    HumanPose, MatsynthSkinSpec, MatsynthSkinTextures, OralCavity, PelvicAnatomyParams, PosedFace,
-    SkinChartRegion, SkinSurfaceMask, SkinSwatch, StrainSample, SurfaceStrainSolver,
-    apply_kelvinlets_into, cheek_compression_bulge, evaluate_pelvis_qa, export_rigged_glb,
-    measure_height, standard_pelvis_stress_poses, validate_glb_bytes,
+    HumanPose, MatsynthSkinSpec, MatsynthSkinTextures, OralCavity, PelvicAnatomyKind,
+    PelvicAnatomyParams, PosedFace, SkinChartRegion, SkinSwatch, StrainSample,
+    SurfaceStrainSolver, apply_kelvinlets_into, cheek_compression_bulge, compute_smooth_normals,
+    export_rigged_glb, measure_height, standard_pelvis_stress_poses, validate_glb_bytes,
 };
 
 fn parse_hair_color(s: &str) -> Result<HairColorPreset, String> {
@@ -739,10 +748,10 @@ fn draw_hud_pill(
 /// Applies clean arm abduction away from the hips so hands never clip thighs
 /// or photobomb pelvic close-up QA renders.
 fn abduct_arms_clear(pose: &mut HumanPose) {
-    pose.local_rot[HumanBone::UpperArmL as usize] = Quat::from_rotation_z(0.62);
-    pose.local_rot[HumanBone::UpperArmR as usize] = Quat::from_rotation_z(-0.62);
-    pose.local_rot[HumanBone::ForearmL as usize] = Quat::from_rotation_x(-0.25);
-    pose.local_rot[HumanBone::ForearmR as usize] = Quat::from_rotation_x(-0.25);
+    pose.local_rot[HumanBone::UpperArmL as usize] = Quat::from_rotation_z(0.82);
+    pose.local_rot[HumanBone::UpperArmR as usize] = Quat::from_rotation_z(-0.82);
+    pose.local_rot[HumanBone::ForearmL as usize] = Quat::from_rotation_x(-0.22);
+    pose.local_rot[HumanBone::ForearmR as usize] = Quat::from_rotation_x(-0.22);
 }
 
 fn make_pelvis_inspect_pose() -> HumanPose {
@@ -813,6 +822,242 @@ fn qa_strain_color(sample: &StrainSample) -> [f32; 3] {
     }
 }
 
+enum QaTileOverlay<'a> {
+    None,
+    Strain(&'a HashMap<usize, StrainSample>),
+    MuscleHeat(&'a [f32], &'a [bool]),
+}
+
+struct QaShadingInputs {
+    cavity_ao: Vec<f32>,
+    zones: Vec<PelvicMicroZone>,
+    albedo: Vec<[f32; 3]>,
+    roughness: Vec<f32>,
+    moisture: Vec<f32>,
+    thickness: Vec<f32>,
+    flush: Vec<f32>,
+    dartos_tone: f32,
+    pf_tone: f32,
+    scrotal_center: Vec3,
+    anal_center: Vec3,
+}
+
+impl QaShadingInputs {
+    fn build(
+        human: &GrownHuman,
+        pos: &[Vec3],
+        nrm: &[Vec3],
+        kind: PelvicAnatomyKind,
+        drive: &PelvicTissueDrive,
+        fitzpatrick_type: u8,
+    ) -> Self {
+        let nv = human.rest_positions.len();
+        let h_m = measure_height(&human.rest_positions).unwrap_or(1.72).max(1.2);
+        let sc = h_m / 1.72;
+        let hip_y = human.rest_heads[HumanBone::Pelvis as usize].y;
+        let crotch_y = (hip_y - 0.095 * sc).clamp(0.42 * h_m, 0.52 * h_m);
+
+        let mut cavity_ao = compute_cavity_ao(pos, nrm, &human.indices);
+
+        // Pre-grade all 8 anatomical micro-zones via 8-band Beer-Lambert Fitzpatrick chromophores.
+        let zone_table = [
+            (
+                PelvicMicroZone::DrySkin,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::DrySkin, drive),
+            ),
+            (
+                PelvicMicroZone::MonsFollicle,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::MonsFollicle, drive),
+            ),
+            (
+                PelvicMicroZone::LabiaMajora,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::LabiaMajora, drive),
+            ),
+            (
+                PelvicMicroZone::LabiaMinoraMucosa,
+                grade_pelvic_chromophores(
+                    fitzpatrick_type,
+                    PelvicMicroZone::LabiaMinoraMucosa,
+                    drive,
+                ),
+            ),
+            (
+                PelvicMicroZone::GlansCorona,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::GlansCorona, drive),
+            ),
+            (
+                PelvicMicroZone::ScrotalRugae,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::ScrotalRugae, drive),
+            ),
+            (
+                PelvicMicroZone::PerinealRaphe,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::PerinealRaphe, drive),
+            ),
+            (
+                PelvicMicroZone::AnalRosette,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::AnalRosette, drive),
+            ),
+        ];
+        let zonal_for = |z: PelvicMicroZone| {
+            zone_table
+                .iter()
+                .find(|(k, _)| *k == z)
+                .map(|(_, m)| *m)
+                .unwrap_or(zone_table[0].1)
+        };
+
+        let mut zones = Vec::with_capacity(nv);
+        let mut albedo = Vec::with_capacity(nv);
+        let mut roughness = Vec::with_capacity(nv);
+        let mut moisture = Vec::with_capacity(nv);
+        let mut thickness = Vec::with_capacity(nv);
+        let mut flush = Vec::with_capacity(nv);
+        let mut scro_sum = Vec3::ZERO;
+        let mut scro_cnt = 0usize;
+        let mut anal_sum = Vec3::ZERO;
+        let mut anal_cnt = 0usize;
+
+        for vi in 0..nv {
+            let rp = human.rest_positions[vi];
+            let mask = human.skin_masks.get(vi).copied().unwrap_or_default();
+            let col = human.colors.get(vi).copied().unwrap_or([0.58, 0.39, 0.30]);
+            let mut z = classify_pelvic_micro_zone(rp, &mask, kind, h_m, crotch_y);
+            // Strictly keep scrotal rugae on Pelvis-weighted scrotal sac vertices so upper
+            // inner thigh vertices (ThighL/ThighR) stay smooth matte DrySkin.
+            if z == PelvicMicroZone::ScrotalRugae {
+                let pelvis_dom = human
+                    .bones
+                    .get(vi)
+                    .zip(human.weights.get(vi))
+                    .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.55);
+                if !pelvis_dom {
+                    z = PelvicMicroZone::DrySkin;
+                }
+            }
+            // Gently suppress low-amplitude 1-ring transition dimple noise on flat DrySkin /
+            // MonsFollicle patches while preserving 100% full Crease AO in deep sulci & creases.
+            if matches!(z, PelvicMicroZone::DrySkin | PelvicMicroZone::MonsFollicle) {
+                let raw_c = cavity_ao[vi];
+                let t = ((raw_c - 0.24) / (0.86 - 0.24)).clamp(0.0, 1.0);
+                cavity_ao[vi] = raw_c * (t * t * (3.0 - 2.0 * t));
+            }
+            let zm = zonal_for(z);
+
+            if z == PelvicMicroZone::ScrotalRugae {
+                scro_sum += rp;
+                scro_cnt += 1;
+            } else if z == PelvicMicroZone::AnalRosette {
+                anal_sum += rp;
+                anal_cnt += 1;
+            }
+
+            // Smoothly combine Beer-Lambert zonal chromophore grading with per-vertex mesh gradients.
+            let alb = [
+                (0.58 * col[0] + 0.42 * zm.albedo_rgb[0]).clamp(0.01, 0.98),
+                (0.58 * col[1] + 0.42 * zm.albedo_rgb[1]).clamp(0.01, 0.98),
+                (0.58 * col[2] + 0.42 * zm.albedo_rgb[2]).clamp(0.01, 0.98),
+            ];
+            let rgh = (0.55 * mask.roughness + 0.45 * zm.roughness).clamp(0.12, 0.95);
+            let mst = if z == PelvicMicroZone::DrySkin || z == PelvicMicroZone::MonsFollicle {
+                (0.50 * mask.moisture + 0.50 * zm.moisture).clamp(0.0, 0.08)
+            } else {
+                (0.55 * mask.moisture + 0.45 * zm.moisture).clamp(0.0, 1.0)
+            };
+            let fls = (0.55 * mask.flush + 0.45 * zm.flush).clamp(0.0, 1.0);
+
+            zones.push(z);
+            albedo.push(alb);
+            roughness.push(rgh);
+            moisture.push(mst);
+            thickness.push(zm.thickness_norm);
+            flush.push(fls);
+        }
+
+        let d_san = drive.sanitized();
+        let dartos_tone = (0.18 + 0.28 * d_san.engorgement + 0.62 * d_san.pelvic_floor_tone)
+            .clamp(0.0, 1.0);
+        let scrotal_center = if scro_cnt > 0 {
+            scro_sum / scro_cnt as f32
+        } else {
+            vec3(0.0, crotch_y - 0.045 * sc, 0.035 * sc)
+        };
+        let anal_center = if anal_cnt > 0 {
+            anal_sum / anal_cnt as f32
+        } else {
+            vec3(0.0, crotch_y - 0.005 * sc, -0.052 * sc)
+        };
+
+        Self {
+            cavity_ao,
+            zones,
+            albedo,
+            roughness,
+            moisture,
+            thickness,
+            flush,
+            dartos_tone,
+            pf_tone: d_san.pelvic_floor_tone,
+            scrotal_center,
+            anal_center,
+        }
+    }
+}
+
+fn qa_muscle_heat_color(heat: f32, is_furrow: bool) -> [f32; 3] {
+    let h = heat.clamp(0.0, 1.0);
+    if h < 0.04 {
+        return [0.28, 0.30, 0.35];
+    }
+    if is_furrow {
+        // Cool indigo/cyan highlight for the inguinal aponeurotic furrow.
+        return [
+            0.18 + 0.14 * h,
+            0.44 + 0.44 * h,
+            0.78 + 0.20 * h,
+        ];
+    }
+    if h < 0.5 {
+        let t = h * 2.0;
+        [
+            0.18 + 0.64 * t,
+            0.48 + 0.30 * t,
+            0.60 - 0.36 * t,
+        ]
+    } else {
+        let t = (h - 0.5) * 2.0;
+        [
+            0.82 + 0.16 * t,
+            0.78 - 0.54 * t,
+            0.24 - 0.10 * t,
+        ]
+    }
+}
+
+fn build_muscle_heatmap(
+    nv: usize,
+    muscles: &HipPelvisMuscleRig,
+    coupling: &HipMuscleCoupling,
+) -> (Vec<f32>, Vec<bool>) {
+    let mut heat = vec![0.0f32; nv];
+    let mut is_furrow = vec![false; nv];
+    for k in 0..muscles.vert_idx.len() {
+        let vi = muscles.vert_idx[k] as usize;
+        let mid = muscles.muscle_id[k] as usize;
+        if vi >= nv || mid >= HIP_MUSCLE_COUNT {
+            continue;
+        }
+        let act = coupling.activations[mid];
+        let w = muscles.belly_weight[k].max(muscles.tendon_factor[k]);
+        let val = (w * (0.28 + 0.72 * act)).clamp(0.0, 1.0);
+        if val > heat[vi] {
+            heat[vi] = val;
+            is_furrow[vi] = mid == HipMuscleId::InguinalLigamentL as usize
+                || mid == HipMuscleId::InguinalLigamentR as usize;
+        }
+    }
+    (heat, is_furrow)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_qa_tile(
     canvas: &mut RgbCanvas,
@@ -820,11 +1065,11 @@ fn render_qa_tile(
     oy: usize,
     size: usize,
     pos: &[Vec3],
+    rest_pos: &[Vec3],
     nrm: &[Vec3],
-    colors: &[[f32; 3]],
-    masks: &[SkinSurfaceMask],
+    shading: &QaShadingInputs,
     indices: &[u32],
-    strain_lookup: Option<&HashMap<usize, StrainSample>>,
+    overlay: QaTileOverlay<'_>,
     burley: &BurleyDiffusionProfile,
     target: Vec3,
     span_m: f32,
@@ -838,18 +1083,9 @@ fn render_qa_tile(
     let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
     let up = right.cross(fwd).normalize_or(Vec3::Y);
     let view_dir = -fwd;
-    let key = (right * 0.42 + up * 0.58 + view_dir * 0.69).normalize();
-    let fill = (-right * 0.58 + up * 0.24 + view_dir * 0.34).normalize();
-    let rim = (-right * 0.35 + up * 0.48 - view_dir * 0.42).normalize();
-    let half_key = (key + view_dir).normalize();
+    let lights = PelvicLightRig::studio_for_camera(right, up, view_dir);
     let scale = size as f32 / span_m;
     let half = size as f32 * 0.5;
-
-    let inv_burley_albedo = [
-        1.0 / burley.albedo_rgb[0].max(0.05),
-        1.0 / burley.albedo_rgb[1].max(0.05),
-        1.0 / burley.albedo_rgb[2].max(0.05),
-    ];
 
     let proj: Vec<[f32; 3]> = pos
         .iter()
@@ -873,18 +1109,49 @@ fn render_qa_tile(
         let y0 = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize;
         let y1 = p0[1].max(p1[1]).max(p2[1]).ceil().min((size - 1) as f32) as usize;
 
+        let geo_n = (pos[i1] - pos[i0]).cross(pos[i2] - pos[i0]);
+        // Watertight closed manifold (wt=(0,0)): cull back-facing triangles cleanly so
+        // silhouette grazing edges (e.g. Female DeepSquat glutes) never leak backface flashes
+        // or 1-pixel rim outlines.
+        if geo_n.dot(view_dir) <= 0.0 {
+            continue;
+        }
+
         let (n0, n1, n2) = (nrm[i0], nrm[i1], nrm[i2]);
+        let (r0, r1, r2) = (rest_pos[i0], rest_pos[i1], rest_pos[i2]);
         let color_of = |vi: usize| -> [f32; 3] {
-            if let Some(smap) = strain_lookup {
-                smap.get(&vi).map_or([0.42, 0.44, 0.48], qa_strain_color)
-            } else {
-                colors[vi]
+            match overlay {
+                QaTileOverlay::None => shading.albedo[vi],
+                QaTileOverlay::Strain(smap) => {
+                    smap.get(&vi).map_or([0.42, 0.44, 0.48], qa_strain_color)
+                }
+                QaTileOverlay::MuscleHeat(heat, furrow) => {
+                    qa_muscle_heat_color(heat[vi], furrow[vi])
+                }
             }
         };
         let (c0, c1, c2) = (color_of(i0), color_of(i1), color_of(i2));
-        let m0 = masks.get(i0).copied().unwrap_or_default();
-        let m1 = masks.get(i1).copied().unwrap_or_default();
-        let m2 = masks.get(i2).copied().unwrap_or_default();
+        let (cav0, cav1, cav2) = (
+            shading.cavity_ao[i0],
+            shading.cavity_ao[i1],
+            shading.cavity_ao[i2],
+        );
+        let (rg0, rg1, rg2) = (
+            shading.roughness[i0],
+            shading.roughness[i1],
+            shading.roughness[i2],
+        );
+        let (ms0, ms1, ms2) = (
+            shading.moisture[i0],
+            shading.moisture[i1],
+            shading.moisture[i2],
+        );
+        let (th0, th1, th2) = (
+            shading.thickness[i0],
+            shading.thickness[i1],
+            shading.thickness[i2],
+        );
+        let (fl0, fl1, fl2) = (shading.flush[i0], shading.flush[i1], shading.flush[i2]);
 
         for y in y0..=y1 {
             let py = y as f32 + 0.5;
@@ -903,65 +1170,85 @@ fn render_qa_tile(
                 }
                 zbuf[idx] = z;
 
-                let mut n = (n0 * w0 + n1 * w1 + n2 * w2).normalize_or(Vec3::Y);
-                if n.dot(view_dir) < 0.0 {
-                    n = -n;
-                }
+                let n_raw = (n0 * w0 + n1 * w1 + n2 * w2).normalize_or(Vec3::Y);
+                let raw_ndv = n_raw.dot(view_dir);
+                let grazing_back = raw_ndv <= 0.02;
+                let n_oriented = if raw_ndv < 0.04 {
+                    (n_raw + view_dir * (0.04 - raw_ndv)).normalize_or(view_dir)
+                } else {
+                    n_raw
+                };
                 let base = [
                     c0[0] * w0 + c1[0] * w1 + c2[0] * w2,
                     c0[1] * w0 + c1[1] * w1 + c2[1] * w2,
                     c0[2] * w0 + c1[2] * w1 + c2[2] * w2,
                 ];
 
-                let col = if strain_lookup.is_some() {
-                    let ndl = n.dot(key).max(0.0);
-                    let lit = 0.28 + 0.58 * ndl + 0.18 * n.dot(fill).max(0.0);
-                    [base[0] * lit, base[1] * lit, base[2] * lit]
-                } else {
-                    // Localized per-vertex moisture, roughness, flush & Burley spectral SSS
-                    // (ZERO global specular glare on dry upper thighs!).
-                    let v_moist = (m0.moisture * w0 + m1.moisture * w1 + m2.moisture * w2).clamp(0.0, 1.0);
-                    let v_rough = (m0.roughness * w0 + m1.roughness * w1 + m2.roughness * w2).clamp(0.12, 0.95);
-                    let v_flush = (m0.flush * w0 + m1.flush * w1 + m2.flush * w2).clamp(0.0, 1.0);
-                    let v_cav = (m0.microcavity * w0 + m1.microcavity * w1 + m2.microcavity * w2).clamp(0.0, 0.5);
-
-                    let ndl_signed = n.dot(key);
-                    let fill_ndl = n.dot(fill).max(0.0);
-                    let rim_ndl = n.dot(rim).max(0.0);
-                    let ndv = n.dot(view_dir).clamp(0.0, 1.0);
-
-                    // Thinner optical depth on perfused mucosal folds -> warm crimson Burley wrap.
-                    let flush_excess = ((v_flush - 0.14) / 0.86).clamp(0.0, 1.0);
-                    let thickness = (0.76 - 0.42 * flush_excess).clamp(0.28, 0.85);
-                    let sss_wrap = burley.subsurface_wrap_rgb(ndl_signed, thickness);
-                    let ao = 1.0 - 0.18 * v_cav;
-                    let hemi = 0.15 + 0.05 * n.y.clamp(-1.0, 1.0);
-
-                    // Subtle hemoglobin perfusion warmth strictly localized to flushed tissue.
-                    let flushed_albedo = [
-                        (base[0] * (1.0 + 0.06 * flush_excess)).clamp(0.0, 1.0),
-                        (base[1] * (1.0 - 0.14 * flush_excess)).clamp(0.0, 1.0),
-                        (base[2] * (1.0 - 0.11 * flush_excess)).clamp(0.0, 1.0),
-                    ];
-
-                    // Wet specular film strictly gated by localized per-vertex moisture
-                    // (dry skin has moisture ~0.05 -> wet = 0.0 -> soft matte!).
-                    let wet = ((v_moist - 0.12) / 0.88).clamp(0.0, 1.0);
-                    let ndh = n.dot(half_key).max(0.0);
-                    let f0 = 0.02 + 0.03 * wet;
-                    let fresnel = f0 + (1.0 - f0) * (1.0 - ndv).powi(5);
-                    let dry_spec = ndh.powf(12.0) * 0.016 * (1.0 - v_rough).max(0.10);
-                    let wet_pow = 36.0 + 130.0 * wet * (1.0 - v_rough).clamp(0.15, 0.90);
-                    let wet_spec = ndh.powf(wet_pow) * (0.34 * wet * (0.40 + 0.60 * fresnel));
-                    let spec = dry_spec + wet_spec;
-
-                    let mut out = [0.0f32; 3];
-                    for ch_i in 0..3 {
-                        let sss_key = (sss_wrap[ch_i] * inv_burley_albedo[ch_i]).clamp(0.0, 1.35);
-                        let irr = (hemi + 0.72 * sss_key + 0.20 * fill_ndl + 0.06 * rim_ndl) * ao;
-                        out[ch_i] = flushed_albedo[ch_i] * irr + spec;
+                let col = match overlay {
+                    QaTileOverlay::Strain(_) | QaTileOverlay::MuscleHeat(_, _) => {
+                        let ndl = n_oriented.dot(lights.key_dir).max(0.0);
+                        let fill_ndl = n_oriented.dot(lights.fill_dir).max(0.0);
+                        let cav = (cav0 * w0 + cav1 * w1 + cav2 * w2).clamp(0.0, 0.96);
+                        let ao = 1.0 - 0.35 * cav;
+                        let lit = (0.28 + 0.58 * ndl + 0.18 * fill_ndl) * ao;
+                        [base[0] * lit, base[1] * lit, base[2] * lit]
                     }
-                    out
+                    QaTileOverlay::None => {
+                        let dom_vi = if w0 >= w1 && w0 >= w2 {
+                            i0
+                        } else if w1 >= w2 {
+                            i1
+                        } else {
+                            i2
+                        };
+                        let zone = shading.zones[dom_vi];
+                        let n_shaded = if grazing_back {
+                            n_oriented
+                        } else {
+                            let frag_rest = r0 * w0 + r1 * w1 + r2 * w2;
+                            let anatomy_center = match zone {
+                                PelvicMicroZone::AnalRosette => shading.anal_center,
+                                PelvicMicroZone::ScrotalRugae => shading.scrotal_center,
+                                _ => Vec3::ZERO,
+                            };
+                            let mp = PelvicMicroNormalParams {
+                                dartos_tone: shading.dartos_tone,
+                                pf_tone: shading.pf_tone,
+                                strength: 1.0,
+                                anatomy_center,
+                            };
+                            perturb_pelvic_micro_normal(frag_rest, n_oriented, zone, &mp)
+                        };
+
+                        let frag_in = PelvicFragmentInput {
+                            normal: n_shaded,
+                            view_dir,
+                            albedo_rgb: base,
+                            roughness: (rg0 * w0 + rg1 * w1 + rg2 * w2).clamp(0.12, 0.95),
+                            moisture: (ms0 * w0 + ms1 * w1 + ms2 * w2).clamp(0.0, 1.0),
+                            cavity: (cav0 * w0 + cav1 * w1 + cav2 * w2).clamp(0.0, 0.96),
+                            thickness_norm: (th0 * w0 + th1 * w1 + th2 * w2).clamp(0.10, 1.0),
+                            flush: (fl0 * w0 + fl1 * w1 + fl2 * w2).clamp(0.0, 1.0),
+                        };
+                        let br = shade_pelvic_fragment_detailed(&frag_in, &lights, burley);
+
+                        // Clamp grazing specular so silhouette gluteal edges (e.g.
+                        // Female DeepSquat) never produce pale Fresnel diamond flashes.
+                        let spec_scale = if grazing_back {
+                            0.02
+                        } else {
+                            let t = ((raw_ndv - 0.04) / 0.18).clamp(0.0, 1.0);
+                            t * t * (3.0 - 2.0 * t)
+                        };
+                        [
+                            br.diffuse_rgb[0]
+                                + (br.spec_lobe1_rgb[0] + br.spec_lobe2_rgb[0]) * spec_scale,
+                            br.diffuse_rgb[1]
+                                + (br.spec_lobe1_rgb[1] + br.spec_lobe2_rgb[1]) * spec_scale,
+                            br.diffuse_rgb[2]
+                                + (br.spec_lobe1_rgb[2] + br.spec_lobe2_rgb[2]) * spec_scale,
+                        ]
+                    }
                 };
 
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
@@ -1129,11 +1416,60 @@ fn bench_pelvic_live_and_unified(
     }
 }
 
+fn format_fidelity_json(f: &PelvicFidelityReport) -> String {
+    format!(
+        "{{\n        \"crease_ao_contrast\": {:.4},\n        \"sulcus_ao_p98\": {:.4},\n        \"ridge_ao_p25\": {:.4},\n        \"shaft_glans_length_mm\": {:.2},\n        \"corona_overhang_ratio\": {:.3},\n        \"scrotal_width_mm\": {:.2},\n        \"scrotal_lr_asymmetry_mm\": {:.2},\n        \"cremaster_lift_mm\": {:.2},\n        \"majora_relief_mm\": {:.2},\n        \"introitus_recess_depth_mm\": {:.2},\n        \"pf_lift_displacement_mm\": {:.2},\n        \"thigh_abduction_labial_spread\": {:.4},\n        \"gluteus_maximus_bulge_mm\": {:.2},\n        \"rectus_femoris_bulge_mm\": {:.2},\n        \"inguinal_furrow_mm\": {:.2},\n        \"adductor_cord_mm\": {:.2},\n        \"hip_muscle_p50_us\": {:.3},\n        \"strict_fidelity_pass\": {}\n      }}",
+        f.crease_ao_contrast,
+        f.sulcus_ao_p98,
+        f.ridge_ao_p25,
+        f.shaft_glans_length_mm,
+        f.corona_overhang_ratio,
+        f.scrotal_width_mm,
+        f.scrotal_lr_asymmetry_mm,
+        f.cremaster_lift_mm,
+        f.majora_relief_mm,
+        f.introitus_recess_depth_mm,
+        f.pf_lift_displacement_mm,
+        f.thigh_abduction_labial_spread,
+        f.gluteus_maximus_bulge_mm,
+        f.rectus_femoris_bulge_mm,
+        f.inguinal_furrow_mm,
+        f.adductor_cord_mm,
+        f.hip_muscle_p50_us,
+        f.passes_strict_fidelity_gate(),
+    )
+}
+
+fn measure_pose_inguinal_furrow_mm(
+    muscles: &HipPelvisMuscleRig,
+    pre_pos: &[Vec3],
+    post_pos: &[Vec3],
+    posed_nrm: &[Vec3],
+) -> f32 {
+    let mut max_mm = 0.0f32;
+    for k in 0..muscles.vert_idx.len() {
+        let mid = muscles.muscle_id[k];
+        if mid == HipMuscleId::InguinalLigamentL as u8
+            || mid == HipMuscleId::InguinalLigamentR as u8
+        {
+            let vi = muscles.vert_idx[k] as usize;
+            if vi < pre_pos.len() && vi < post_pos.len() && vi < posed_nrm.len() {
+                let d_mm = -(post_pos[vi] - pre_pos[vi]).dot(posed_nrm[vi]) * 1000.0;
+                if d_mm.is_finite() {
+                    max_mm = max_mm.max(d_mm);
+                }
+            }
+        }
+    }
+    max_mm
+}
+
 fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
     let out_dir = PathBuf::from(
         flag_val(args, "--out")?.unwrap_or_else(|| "/tmp/genny-v5-qa-pelvis".into()),
     );
     let strict = args.iter().any(|a| a == "--strict");
+    let show_fidelity = args.iter().any(|a| a == "--fidelity");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
     let cage = BaseCage::builtin_ref();
@@ -1168,7 +1504,7 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         .unwrap_or_default();
 
     println!(
-        "=== genny-v5 qa-pelvis (strict={strict}) ===\n\
+        "=== genny-v5 qa-pelvis (fidelity={show_fidelity} strict={strict}) ===\n\
          Physiology Peak: HR={:.1} CVP={:.2} VE={:.1} Other={:.2}L/m eng={:.2} moist={:.2} cs={:.2} pf={:.2}",
         phys.blood.heart_bpm,
         phys.blood.cvp,
@@ -1197,16 +1533,23 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
 
     let mut watertight_failed = false;
     let mut strict_failed = false;
+    let mut fidelity_strict_failed = false;
 
     let tile = 300usize;
     let pad = 8usize;
     let mut multiangle_canvas = RgbCanvas::new(4 * tile + 5 * pad, 2 * tile + 3 * pad, [18, 20, 26]);
     let mut sweep_canvas = RgbCanvas::new(4 * tile + 5 * pad, 2 * tile + 3 * pad, [18, 20, 26]);
+    let mut muscles_canvas = RgbCanvas::new(
+        poses.len() * tile + (poses.len() + 1) * pad,
+        4 * tile + 5 * pad,
+        [18, 20, 26],
+    );
 
     let inspect_pose = make_pelvis_inspect_pose();
     let lateral_pose = make_pelvis_lateral_pose();
 
     let mut json_archetypes: Vec<String> = Vec::with_capacity(2);
+    let mut fidelity_reports: Vec<(&'static str, PelvicFidelityReport)> = Vec::with_capacity(2);
 
     for (row, (label, short_tag, arch, default_pitch, rigged_fname)) in [
         (
@@ -1227,17 +1570,23 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
     .iter()
     .enumerate()
     {
+        let kind = arch.default_pelvic_kind();
+
         // 4-stage physiology sweep: drive & verify zero-alloc PelvicLiveDriver parity alongside build_archetype.
         let (mut live_human, live_driver) =
             PelvicLiveDriver::for_archetype(cage, basis, *arch, &opts);
-        let n_cc = match arch.default_pelvic_kind() {
-            genny_v5::PelvicAnatomyKind::Male => FastSubdStencil::builtin_male().out_verts,
+        let n_cc = match kind {
+            PelvicAnatomyKind::Male => FastSubdStencil::builtin_male().out_verts,
             _ => FastSubdStencil::builtin().out_verts,
         };
         let mut live_peak_max_disp = 0.0f32;
         let mut build_peak_max_disp = 0.0f32;
         let mut peak_parity_max_err = 0.0f32;
+        let mut rest_human = None;
         let mut peak_human = None;
+        let mut pf_human = None;
+        let mut hip_muscles_opt: Option<HipPelvisMuscleRig> = None;
+
         for (col, (dname, drv)) in drives.iter().enumerate() {
             live_driver.apply_pelvic_drive_into(
                 drv,
@@ -1247,6 +1596,8 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 &mut live_human.skin_masks,
             );
             let stage_human = basis.build_archetype(cage, *arch, true, drv, &opts);
+            let stage_muscles = hip_muscles_opt
+                .get_or_insert_with(|| HipPelvisMuscleRig::build(&stage_human, 1.0));
             if col == 2 {
                 let cc_lim = n_cc
                     .min(live_human.positions.len())
@@ -1267,7 +1618,18 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                     .map(|(a, b)| a.distance(*b))
                     .fold(0.0f32, f32::max);
             }
-            let (p_pos, p_nrm) = stage_human.posed(&inspect_pose);
+            let (mut p_pos, mut p_nrm) = stage_human.posed(&inspect_pose);
+            let _ = stage_muscles.apply_hip_muscles_into(
+                &inspect_pose,
+                &stage_human.rest_heads,
+                &stage_human.parents,
+                drv.pelvic_floor_tone,
+                &mut p_pos,
+                &p_nrm,
+            );
+            p_nrm = compute_smooth_normals(&p_pos, &stage_human.indices);
+            let stage_shading =
+                QaShadingInputs::build(&stage_human, &p_pos, &p_nrm, kind, drv, 2);
             let cen = qa_find_pelvis_center(&p_pos, &stage_human.rest_positions);
             let span = if row == 0 { 0.25 } else { 0.32 };
             let ox = pad + col * (tile + pad);
@@ -1278,11 +1640,11 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 oy,
                 tile,
                 &p_pos,
+                &stage_human.rest_positions,
                 &p_nrm,
-                &stage_human.colors,
-                &stage_human.skin_masks,
+                &stage_shading,
                 &stage_human.indices,
-                None,
+                QaTileOverlay::None,
                 &burley,
                 cen,
                 span,
@@ -1310,23 +1672,60 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 [190, 224, 255],
                 [90, 115, 145],
             );
-            if col == 2 {
+            if col == 0 {
+                rest_human = Some(stage_human);
+            } else if col == 2 {
                 peak_human = Some(stage_human);
+            } else if col == 3 {
+                pf_human = Some(stage_human);
             }
         }
 
+        let rest_h = rest_human.expect("rest human must be built");
         let human = peak_human.expect("peak human must be built");
+        let pf_h = pf_human.expect("pf human must be built");
+        let hip_muscles = hip_muscles_opt.unwrap_or_else(|| HipPelvisMuscleRig::build(&rest_h, 1.0));
+        let fidelity = evaluate_pelvis_fidelity(kind, &rest_h, &human, &pf_h);
+        if !fidelity.passes_strict_fidelity_gate() {
+            fidelity_strict_failed = true;
+        }
+        fidelity_reports.push((label, fidelity));
+
         let topo = human.topology_stats();
         let live_topo = live_human.topology_stats();
         if !live_topo.is_watertight() {
             watertight_failed = true;
         }
 
-        // Multi-angle close-up sheet: Front, 3/4 Grazing, Inferior, Lateral (unobstructed!).
-        let (insp_pos, insp_nrm) = human.posed(&inspect_pose);
+        // Multi-angle close-up sheet: Front, 3/4 Grazing, Inferior, Lateral (unobstructed!)
+        // with live M3 HipPelvisMuscleRig + M4 Dual-Lobe GGX / Crease AO / Rugae shading.
+        let (mut insp_pos, mut insp_nrm) = human.posed(&inspect_pose);
+        let _ = hip_muscles.apply_hip_muscles_into(
+            &inspect_pose,
+            &human.rest_heads,
+            &human.parents,
+            d_peak.pelvic_floor_tone,
+            &mut insp_pos,
+            &insp_nrm,
+        );
+        insp_nrm = compute_smooth_normals(&insp_pos, &human.indices);
+        let insp_shading =
+            QaShadingInputs::build(&human, &insp_pos, &insp_nrm, kind, &d_peak, 2);
         let insp_cen = qa_find_pelvis_center(&insp_pos, &human.rest_positions);
-        let (lat_pos, lat_nrm) = human.posed(&lateral_pose);
+
+        let (mut lat_pos, mut lat_nrm) = human.posed(&lateral_pose);
+        let _ = hip_muscles.apply_hip_muscles_into(
+            &lateral_pose,
+            &human.rest_heads,
+            &human.parents,
+            d_peak.pelvic_floor_tone,
+            &mut lat_pos,
+            &lat_nrm,
+        );
+        lat_nrm = compute_smooth_normals(&lat_pos, &human.indices);
+        let lat_shading = QaShadingInputs::build(&human, &lat_pos, &lat_nrm, kind, &d_peak, 2);
         let lat_cen = qa_find_pelvis_center(&lat_pos, &human.rest_positions);
+
         let base_span = if row == 0 { 0.24 } else { 0.31 };
         let angles: [(&str, f32, f32, f32, bool, Vec3); 4] = [
             (
@@ -1366,10 +1765,10 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         {
             let ox = pad + col * (tile + pad);
             let oy = pad + row * (tile + pad);
-            let (r_pos, r_nrm, r_cen) = if use_lateral_pose {
-                (&lat_pos, &lat_nrm, lat_cen + cen_off)
+            let (r_pos, r_nrm, r_shd, r_cen) = if use_lateral_pose {
+                (&lat_pos, &lat_nrm, &lat_shading, lat_cen + cen_off)
             } else {
-                (&insp_pos, &insp_nrm, insp_cen + cen_off)
+                (&insp_pos, &insp_nrm, &insp_shading, insp_cen + cen_off)
             };
             render_qa_tile(
                 &mut multiangle_canvas,
@@ -1377,11 +1776,11 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 oy,
                 tile,
                 r_pos,
+                &human.rest_positions,
                 r_nrm,
-                &human.colors,
-                &human.skin_masks,
+                r_shd,
                 &human.indices,
-                None,
+                QaTileOverlay::None,
                 &burley,
                 r_cen,
                 span,
@@ -1401,8 +1800,8 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
 
         let mut pose_json_rows: Vec<String> = Vec::with_capacity(poses.len() + 1);
 
-        // Rest QA row.
-        let rest_qa = evaluate_pelvis_qa(&human, None);
+        // Rest QA row (with HipPelvisMuscleRig active).
+        let (rest_qa, _) = evaluate_pelvis_qa_with_muscles(&human, None, Some(&hip_muscles), 0.25);
         let rest_strict_ok = rest_qa.boundary_edges == 0
             && rest_qa.non_manifold_edges == 0
             && rest_qa.inverted_triangles == 0
@@ -1443,7 +1842,7 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
             rest_strict_ok,
         ));
 
-        // 6-pose stress QA + rigged/strain contact sheet.
+        // 6-pose stress QA + rigged/strain contact sheet + M3/M4 muscles contact sheet.
         let roi = qa_pelvis_roi(&human);
         let solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi);
         let mut strain_samples = vec![StrainSample::default(); solver.roi_vertex_count()];
@@ -1454,7 +1853,15 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         );
 
         for (ci, (pname, pose)) in poses.iter().enumerate() {
-            let qa = evaluate_pelvis_qa(&human, Some(pose));
+            let pose_pf_tone = if *pname == "Idle" {
+                0.85
+            } else if *pname == "DeepSquat" || *pname == "HighLegLift" {
+                0.35
+            } else {
+                0.20
+            };
+            let (qa, _) =
+                evaluate_pelvis_qa_with_muscles(&human, Some(pose), Some(&hip_muscles), pose_pf_tone);
             let pose_strict_ok = qa.boundary_edges == 0
                 && qa.non_manifold_edges == 0
                 && qa.inverted_triangles == 0
@@ -1499,7 +1906,21 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
             // Keep lower-body pose 100% canonical while abducting arms clear for unoccluded Walk/Run framing.
             let mut render_pose = pose.clone();
             abduct_arms_clear(&mut render_pose);
-            let (p_pos, p_nrm) = human.posed(&render_pose);
+            let (mut p_pos, mut p_nrm) = human.posed(&render_pose);
+            let pre_m_pos = p_pos.clone();
+            let coupling = hip_muscles.apply_hip_muscles_into(
+                &render_pose,
+                &human.rest_heads,
+                &human.parents,
+                pose_pf_tone,
+                &mut p_pos,
+                &p_nrm,
+            );
+            let pose_ing_mm =
+                measure_pose_inguinal_furrow_mm(&hip_muscles, &pre_m_pos, &p_pos, &p_nrm);
+            p_nrm = compute_smooth_normals(&p_pos, &human.indices);
+            let pose_shading = QaShadingInputs::build(&human, &p_pos, &p_nrm, kind, &d_peak, 2);
+
             solver.solve_into(&p_pos, &mut strain_samples);
             let mut lookup = HashMap::with_capacity(roi.len());
             let mut lin_min = f32::INFINITY;
@@ -1523,11 +1944,11 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 pad,
                 tile,
                 &p_pos,
+                &human.rest_positions,
                 &p_nrm,
-                &human.colors,
-                &human.skin_masks,
+                &pose_shading,
                 &human.indices,
-                None,
+                QaTileOverlay::None,
                 &burley,
                 cen,
                 span,
@@ -1572,11 +1993,11 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 2 * pad + tile,
                 tile,
                 &p_pos,
+                &human.rest_positions,
                 &p_nrm,
-                &human.colors,
-                &human.skin_masks,
+                &pose_shading,
                 &human.indices,
-                Some(&lookup),
+                QaTileOverlay::Strain(&lookup),
                 &burley,
                 cen,
                 span,
@@ -1600,6 +2021,98 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
                 1,
                 [245, 220, 150],
                 [150, 130, 80],
+            );
+
+            // Render 5th sheet (`qa_pelvis_muscles_sheet.png`): wider hip/thigh/abdomen framing
+            // showing M4-shaded live muscle anatomy (top) + live muscle-activation heatmap (bottom).
+            let (m_heat, m_furrow) =
+                build_muscle_heatmap(p_pos.len(), &hip_muscles, &coupling);
+            let (myaw, mpitch, mspan, mcen) = match *pname {
+                "DeepSquat" => (142.0f32, -12.0f32, 0.58f32, cen + vec3(0.0, 0.04, -0.02)),
+                "WideAbduction" => (0.0, -10.0, 0.56, cen + vec3(0.0, 0.02, 0.0)),
+                "HighLegLift" => (26.0, -8.0, 0.58, cen + vec3(0.0, 0.03, 0.02)),
+                _ => (28.0, -8.0, 0.56, cen + vec3(0.0, 0.04, 0.0)),
+            };
+            let m_oy_anat = pad + (row * 2) * (tile + pad);
+            let m_oy_heat = pad + (row * 2 + 1) * (tile + pad);
+            render_qa_tile(
+                &mut muscles_canvas,
+                ox,
+                m_oy_anat,
+                tile,
+                &p_pos,
+                &human.rest_positions,
+                &p_nrm,
+                &pose_shading,
+                &human.indices,
+                QaTileOverlay::None,
+                &burley,
+                mcen,
+                mspan,
+                myaw,
+                mpitch,
+            );
+            draw_hud_pill(
+                &mut muscles_canvas,
+                ox + 6,
+                m_oy_anat + 6,
+                &format!("{short_tag}: {pname} (M3+M4)"),
+                1,
+                [242, 245, 250],
+                [130, 150, 180],
+            );
+            draw_hud_pill(
+                &mut muscles_canvas,
+                ox + 6,
+                m_oy_anat + tile - 19,
+                &format!(
+                    "glut={:.1} rf={:.1} ing={:.1}mm",
+                    coupling.gluteus_bulge_mm,
+                    coupling.rectus_femoris_bulge_mm,
+                    pose_ing_mm
+                ),
+                1,
+                [150, 235, 190],
+                [80, 165, 125],
+            );
+
+            render_qa_tile(
+                &mut muscles_canvas,
+                ox,
+                m_oy_heat,
+                tile,
+                &p_pos,
+                &human.rest_positions,
+                &p_nrm,
+                &pose_shading,
+                &human.indices,
+                QaTileOverlay::MuscleHeat(&m_heat, &m_furrow),
+                &burley,
+                mcen,
+                mspan,
+                myaw,
+                mpitch,
+            );
+            draw_hud_pill(
+                &mut muscles_canvas,
+                ox + 6,
+                m_oy_heat + 6,
+                &format!("{short_tag}: {pname} Activation"),
+                1,
+                [240, 242, 248],
+                [140, 155, 185],
+            );
+            draw_hud_pill(
+                &mut muscles_canvas,
+                ox + 6,
+                m_oy_heat + tile - 19,
+                &format!(
+                    "add={:.1}mm abd_spread={:.2}",
+                    coupling.adductor_cord_mm, coupling.thigh_abduction_labial_spread
+                ),
+                1,
+                [255, 210, 130],
+                [175, 135, 70],
             );
         }
 
@@ -1638,12 +2151,13 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         println!("  Wrote {}", rigged_path.display());
 
         json_archetypes.push(format!(
-            "    {{\n      \"sex\": \"{label}\",\n      \"archetype\": \"{}\",\n      \"vertices\": {},\n      \"triangles\": {},\n      \"boundary_edges\": {},\n      \"non_manifold_edges\": {},\n      \"pelvic_live_driver\": {{\n        \"roi_verts\": {},\n        \"mucosa_verts\": {},\n        \"min_us\": {:.3},\n        \"p50_us\": {:.3},\n        \"p95_us\": {:.3},\n        \"zero_alloc\": {},\n        \"peak_max_disp_m\": {:.5},\n        \"build_peak_max_disp_m\": {:.5},\n        \"peak_parity_max_err_m\": {:.5}\n      }},\n      \"pose_into\": {{\n        \"min_ms\": {:.3},\n        \"p50_ms\": {:.3},\n        \"p99_ms\": {:.3},\n        \"zero_alloc\": {}\n      }},\n      \"unified_frame\": {{\n        \"min_ms\": {:.3},\n        \"p50_ms\": {:.3},\n        \"p95_ms\": {:.3},\n        \"zero_alloc\": {}\n      }},\n      \"poses\": [\n{}\n      ]\n    }}",
+            "    {{\n      \"sex\": \"{label}\",\n      \"archetype\": \"{}\",\n      \"vertices\": {},\n      \"triangles\": {},\n      \"boundary_edges\": {},\n      \"non_manifold_edges\": {},\n      \"fidelity\": {},\n      \"pelvic_live_driver\": {{\n        \"roi_verts\": {},\n        \"mucosa_verts\": {},\n        \"min_us\": {:.3},\n        \"p50_us\": {:.3},\n        \"p95_us\": {:.3},\n        \"zero_alloc\": {},\n        \"peak_max_disp_m\": {:.5},\n        \"build_peak_max_disp_m\": {:.5},\n        \"peak_parity_max_err_m\": {:.5}\n      }},\n      \"pose_into\": {{\n        \"min_ms\": {:.3},\n        \"p50_ms\": {:.3},\n        \"p99_ms\": {:.3},\n        \"zero_alloc\": {}\n      }},\n      \"unified_frame\": {{\n        \"min_ms\": {:.3},\n        \"p50_ms\": {:.3},\n        \"p95_ms\": {:.3},\n        \"zero_alloc\": {}\n      }},\n      \"poses\": [\n{}\n      ]\n    }}",
             arch.label(),
             topo.vertices,
             topo.triangles,
             topo.boundary_edges,
             topo.non_manifold_edges,
+            format_fidelity_json(&fidelity),
             live_driver.roi_len(),
             live_driver.mucosa_vertex_count(),
             live_bench.drive_min_us,
@@ -1665,6 +2179,49 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         ));
     }
 
+    if show_fidelity {
+        println!("\n=== PelvicFidelityReport (M3 HipPelvisMuscleRig + M4 Crease AO + M5 Metrics) ===");
+        println!(
+            "{:<8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10}",
+            "Sex", "CreaseAO", "Glut(mm)", "RF(mm)", "Ing(mm)", "Add(mm)", "HipM(us)"
+        );
+        println!("{}", "-".repeat(70));
+        for (sex_lbl, f) in &fidelity_reports {
+            println!(
+                "{:<8} {:>9.3} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2}",
+                sex_lbl,
+                f.crease_ao_contrast,
+                f.gluteus_maximus_bulge_mm,
+                f.rectus_femoris_bulge_mm,
+                f.inguinal_furrow_mm,
+                f.adductor_cord_mm,
+                f.hip_muscle_p50_us,
+            );
+            match f.kind {
+                PelvicAnatomyKind::Male => {
+                    println!(
+                        "  Male   anatomy: shaft_glans={:.1}mm | corona_overhang={:.2}x | scrotum_w={:.1}mm | lr_asym={:.1}mm | cremaster_lift={:.1}mm",
+                        f.shaft_glans_length_mm,
+                        f.corona_overhang_ratio,
+                        f.scrotal_width_mm,
+                        f.scrotal_lr_asymmetry_mm,
+                        f.cremaster_lift_mm,
+                    );
+                }
+                PelvicAnatomyKind::Female => {
+                    println!(
+                        "  Female anatomy: majora_relief={:.1}mm | introitus_depth={:.1}mm | pf_lift={:.1}mm | abd_labial_spread={:.3}",
+                        f.majora_relief_mm,
+                        f.introitus_recess_depth_mm,
+                        f.pf_lift_displacement_mm,
+                        f.thigh_abduction_labial_spread,
+                    );
+                }
+                PelvicAnatomyKind::Neutral => {}
+            }
+        }
+    }
+
     let multi_path = out_dir.join("qa_pelvis_multiangle.png");
     write_rgb_png(
         &multi_path,
@@ -1679,12 +2236,21 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         sweep_canvas.height,
         &sweep_canvas.pixels,
     )?;
+    let muscles_path = out_dir.join("qa_pelvis_muscles_sheet.png");
+    write_rgb_png(
+        &muscles_path,
+        muscles_canvas.width,
+        muscles_canvas.height,
+        &muscles_canvas.pixels,
+    )?;
 
+    let all_strict_pass = !strict_failed && !fidelity_strict_failed;
     let report_json_path = out_dir.join("qa_pelvis_report.json");
     let report_json = format!(
-        "{{\n  \"strict\": {strict},\n  \"watertight_pass\": {},\n  \"strict_pass\": {},\n  \"physiology_peak\": {{\n    \"heart_bpm\": {:.3},\n    \"cvp\": {:.3},\n    \"ventilation\": {:.3},\n    \"other_flow_l_min\": {:.3},\n    \"engorgement\": {:.4},\n    \"moisture\": {:.4},\n    \"color_shift\": {:.4},\n    \"pelvic_floor_tone\": {:.4}\n  }},\n  \"archetypes\": [\n{}\n  ],\n  \"artifacts\": [\n    \"qa_pelvis_multiangle.png\",\n    \"qa_pelvis_physiology_sweep.png\",\n    \"qa_pelvis_rigged_female.png\",\n    \"qa_pelvis_rigged_male.png\",\n    \"qa_pelvis_report.json\"\n  ]\n}}\n",
+        "{{\n  \"strict\": {strict},\n  \"fidelity\": {show_fidelity},\n  \"watertight_pass\": {},\n  \"strict_pass\": {},\n  \"fidelity_pass\": {},\n  \"physiology_peak\": {{\n    \"heart_bpm\": {:.3},\n    \"cvp\": {:.3},\n    \"ventilation\": {:.3},\n    \"other_flow_l_min\": {:.3},\n    \"engorgement\": {:.4},\n    \"moisture\": {:.4},\n    \"color_shift\": {:.4},\n    \"pelvic_floor_tone\": {:.4}\n  }},\n  \"archetypes\": [\n{}\n  ],\n  \"artifacts\": [\n    \"qa_pelvis_multiangle.png\",\n    \"qa_pelvis_physiology_sweep.png\",\n    \"qa_pelvis_rigged_female.png\",\n    \"qa_pelvis_rigged_male.png\",\n    \"qa_pelvis_muscles_sheet.png\",\n    \"qa_pelvis_report.json\"\n  ]\n}}\n",
         !watertight_failed,
-        !strict_failed,
+        all_strict_pass,
+        !fidelity_strict_failed,
         phys.blood.heart_bpm,
         phys.blood.cvp,
         phys.breath.ventilation,
@@ -1700,21 +2266,25 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
 
     println!("Wrote {}", multi_path.display());
     println!("Wrote {}", sweep_path.display());
+    println!("Wrote {}", muscles_path.display());
     println!("Wrote {}", report_json_path.display());
 
     if watertight_failed {
         eprintln!("QA-PELVIS GATE FAILED: non-watertight mesh detected (bnd > 0 || non_man > 0)");
         std::process::exit(1);
     }
-    if strict && strict_failed {
+    if strict && !all_strict_pass {
         eprintln!(
-            "QA-PELVIS STRICT GATE FAILED: at least one pose violated inv == 0 && self_ix == 0 && max_dih <= 78.0"
+            "QA-PELVIS STRICT GATE FAILED: geometry_ok={} fidelity_ok={} (requires inv==0, self_ix==0, max_dih<=78.0, crease_ao>=0.25, glut>=3.0mm, rf>=2.5mm, ing>=2.0mm, add>=2.0mm)",
+            !strict_failed,
+            !fidelity_strict_failed
         );
         std::process::exit(1);
     }
     println!(
-        "QA-PELVIS GATE: watertight=PASS | strict_thresholds={}",
-        if strict_failed { "WARN" } else { "PASS" }
+        "QA-PELVIS GATE: watertight=PASS | strict_thresholds={} | fidelity_thresholds={}",
+        if strict_failed { "WARN" } else { "PASS" },
+        if fidelity_strict_failed { "WARN" } else { "PASS" }
     );
     Ok(())
 }
@@ -1958,6 +2528,150 @@ fn cmd_bench() -> Result<(), String> {
     }
     let hair_pose_us = th.elapsed().as_secs_f64() * 1e6 / n_hair as f64;
 
+    // M3 HipPelvisMuscleRig zero-alloc micro-benchmark + M4 compute_cavity_ao benchmark.
+    let hip_muscles = HipPelvisMuscleRig::build(&human, 1.0);
+    let (base_sq_pos, base_sq_nrm) = human.posed(squat_pose);
+    let mut hm_pos = base_sq_pos.clone();
+    for _ in 0..warmup {
+        hm_pos.copy_from_slice(&base_sq_pos);
+        black_box(hip_muscles.apply_hip_muscles_into(
+            black_box(squat_pose),
+            &human.rest_heads,
+            &human.parents,
+            0.35,
+            &mut hm_pos,
+            &base_sq_nrm,
+        ));
+    }
+    let hm_ptr = hm_pos.as_ptr();
+    let hm_cap = hm_pos.capacity();
+    let mut hm_us = Vec::with_capacity(iters);
+    let mut hip_muscles_zero_alloc = true;
+    for _ in 0..iters {
+        hm_pos.copy_from_slice(&base_sq_pos);
+        let t = Instant::now();
+        let c = hip_muscles.apply_hip_muscles_into(
+            black_box(squat_pose),
+            &human.rest_heads,
+            &human.parents,
+            0.35,
+            &mut hm_pos,
+            &base_sq_nrm,
+        );
+        black_box(c);
+        black_box(hm_pos.first());
+        hm_us.push(t.elapsed().as_secs_f64() * 1e6);
+        if hm_pos.as_ptr() != hm_ptr || hm_pos.capacity() != hm_cap {
+            hip_muscles_zero_alloc = false;
+        }
+    }
+    hm_us.sort_by(f64::total_cmp);
+    let hip_muscles_p50_us = hm_us[iters / 2];
+
+    let mut micro_f = genny_v5::PelvicMicroRig::build(&human, PelvicAnatomyKind::Female);
+    let mut micro_m = genny_v5::PelvicMicroRig::build(&male_human, PelvicAnatomyKind::Male);
+    let mut mf_pos = human.positions.clone();
+    let mut mf_nrm = human.normals.clone();
+    let mut mm_pos = male_human.positions.clone();
+    let mut mm_nrm = male_human.normals.clone();
+    let mf_ptr = mf_pos.as_ptr();
+    let mm_ptr = mm_pos.as_ptr();
+    let mut micro_zero_alloc = true;
+    for _ in 0..warmup {
+        black_box(micro_f.step_and_apply_into(
+            1.0 / 120.0,
+            black_box(squat_pose),
+            &human.rest_heads,
+            &human.parents,
+            &peak_drive,
+            None,
+            None,
+            0.0,
+            0.0,
+            &mut mf_pos,
+            &mut mf_nrm,
+        ));
+        black_box(micro_m.step_and_apply_into(
+            1.0 / 120.0,
+            black_box(squat_pose),
+            &male_human.rest_heads,
+            &male_human.parents,
+            &peak_drive,
+            None,
+            None,
+            0.0,
+            0.0,
+            &mut mm_pos,
+            &mut mm_nrm,
+        ));
+    }
+    let mut micro_f_us = Vec::with_capacity(iters);
+    let mut micro_m_us = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t = Instant::now();
+        let tf = micro_f.step_and_apply_into(
+            1.0 / 120.0,
+            black_box(squat_pose),
+            &human.rest_heads,
+            &human.parents,
+            &peak_drive,
+            None,
+            None,
+            0.0,
+            0.0,
+            &mut mf_pos,
+            &mut mf_nrm,
+        );
+        black_box(tf);
+        micro_f_us.push(t.elapsed().as_secs_f64() * 1e6);
+
+        let t2 = Instant::now();
+        let tm = micro_m.step_and_apply_into(
+            1.0 / 120.0,
+            black_box(squat_pose),
+            &male_human.rest_heads,
+            &male_human.parents,
+            &peak_drive,
+            None,
+            None,
+            0.0,
+            0.0,
+            &mut mm_pos,
+            &mut mm_nrm,
+        );
+        black_box(tm);
+        micro_m_us.push(t2.elapsed().as_secs_f64() * 1e6);
+        if mf_pos.as_ptr() != mf_ptr || mm_pos.as_ptr() != mm_ptr {
+            micro_zero_alloc = false;
+        }
+    }
+    micro_f_us.sort_by(f64::total_cmp);
+    micro_m_us.sort_by(f64::total_cmp);
+    let pelvic_micro_rig_female_p50_us = micro_f_us[iters / 2];
+    let pelvic_micro_rig_male_p50_us = micro_m_us[iters / 2];
+
+    for _ in 0..2 {
+        black_box(compute_cavity_ao(
+            black_box(&human.positions),
+            black_box(&human.normals),
+            black_box(&human.indices),
+        ));
+    }
+    let n_cao = 10usize;
+    let mut cao_ms = Vec::with_capacity(n_cao);
+    for _ in 0..n_cao {
+        let t = Instant::now();
+        let cav = compute_cavity_ao(
+            black_box(&human.positions),
+            black_box(&human.normals),
+            black_box(&human.indices),
+        );
+        black_box(cav.first());
+        cao_ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    cao_ms.sort_by(f64::total_cmp);
+    let cavity_ao_ms = cao_ms[n_cao / 2];
+
     let kelv_brushes = cheek_compression_bulge(&rig.landmarks, 0.75, 0.75);
     let mut kelv_out = human.rest_positions.clone();
     for _ in 0..warmup {
@@ -1972,7 +2686,7 @@ fn cmd_bench() -> Result<(), String> {
     let kelvinlet_us = tk.elapsed().as_secs_f64() * 1e6 / n_kelv as f64;
 
     println!(
-        "{{\n  \"warmup\": {},\n  \"iters\": {},\n  \"m1_face_instinct_us\": {:.3},\n  \"m2_fast_subd_min_ms\": {:.3},\n  \"m2_fast_subd_p50_ms\": {:.3},\n  \"m2_fast_subd_p99_ms\": {:.3},\n  \"m2_fast_subd_male_min_ms\": {:.3},\n  \"m2_fast_subd_male_p50_ms\": {:.3},\n  \"m2_fast_subd_male_p99_ms\": {:.3},\n  \"m3_facial_rig_min_ms\": {:.3},\n  \"m3_facial_rig_p50_ms\": {:.3},\n  \"m3_facial_rig_p99_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_min_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p50_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p99_ms\": {:.3},\n  \"pose_into_female_min_ms\": {:.3},\n  \"pose_into_female_p50_ms\": {:.3},\n  \"pose_into_female_p99_ms\": {:.3},\n  \"pose_into_female_zero_alloc\": {},\n  \"pose_into_male_min_ms\": {:.3},\n  \"pose_into_male_p50_ms\": {:.3},\n  \"pose_into_male_p99_ms\": {:.3},\n  \"pose_into_male_zero_alloc\": {},\n  \"pelvic_live_drive_min_us\": {:.3},\n  \"pelvic_live_drive_p50_us\": {:.3},\n  \"pelvic_live_drive_p95_us\": {:.3},\n  \"pelvic_live_drive_zero_alloc\": {},\n  \"unified_pelvis_frame_min_ms\": {:.3},\n  \"unified_pelvis_frame_p50_ms\": {:.3},\n  \"unified_pelvis_frame_p95_ms\": {:.3},\n  \"unified_pelvis_frame_zero_alloc\": {},\n  \"oral_pose_us\": {:.3},\n  \"strain_tensor_us\": {:.3},\n  \"strain_roi_tris\": {},\n  \"hair_pose_us\": {:.3},\n  \"hair_strands\": {},\n  \"kelvinlet_us\": {:.3},\n  \"glb_export_ms\": {:.3},\n  \"glb_bytes\": {},\n  \"build_human_female_p50_ms\": {:.3},\n  \"build_human_female_p99_ms\": {:.3},\n  \"build_human_male_p50_ms\": {:.3},\n  \"build_human_male_p99_ms\": {:.3}\n}}",
+        "{{\n  \"warmup\": {},\n  \"iters\": {},\n  \"m1_face_instinct_us\": {:.3},\n  \"m2_fast_subd_min_ms\": {:.3},\n  \"m2_fast_subd_p50_ms\": {:.3},\n  \"m2_fast_subd_p99_ms\": {:.3},\n  \"m2_fast_subd_male_min_ms\": {:.3},\n  \"m2_fast_subd_male_p50_ms\": {:.3},\n  \"m2_fast_subd_male_p99_ms\": {:.3},\n  \"m3_facial_rig_min_ms\": {:.3},\n  \"m3_facial_rig_p50_ms\": {:.3},\n  \"m3_facial_rig_p99_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_min_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p50_ms\": {:.3},\n  \"m3_facial_rig_zero_alloc_p99_ms\": {:.3},\n  \"pose_into_female_min_ms\": {:.3},\n  \"pose_into_female_p50_ms\": {:.3},\n  \"pose_into_female_p99_ms\": {:.3},\n  \"pose_into_female_zero_alloc\": {},\n  \"pose_into_male_min_ms\": {:.3},\n  \"pose_into_male_p50_ms\": {:.3},\n  \"pose_into_male_p99_ms\": {:.3},\n  \"pose_into_male_zero_alloc\": {},\n  \"pelvic_live_drive_min_us\": {:.3},\n  \"pelvic_live_drive_p50_us\": {:.3},\n  \"pelvic_live_drive_p95_us\": {:.3},\n  \"pelvic_live_drive_zero_alloc\": {},\n  \"unified_pelvis_frame_min_ms\": {:.3},\n  \"unified_pelvis_frame_p50_ms\": {:.3},\n  \"unified_pelvis_frame_p95_ms\": {:.3},\n  \"unified_pelvis_frame_zero_alloc\": {},\n  \"hip_muscles_p50_us\": {:.3},\n  \"hip_muscles_zero_alloc\": {},\n  \"pelvic_micro_rig_female_p50_us\": {:.3},\n  \"pelvic_micro_rig_male_p50_us\": {:.3},\n  \"pelvic_micro_rig_zero_alloc\": {},\n  \"cavity_ao_ms\": {:.3},\n  \"oral_pose_us\": {:.3},\n  \"strain_tensor_us\": {:.3},\n  \"strain_roi_tris\": {},\n  \"hair_pose_us\": {:.3},\n  \"hair_strands\": {},\n  \"kelvinlet_us\": {:.3},\n  \"glb_export_ms\": {:.3},\n  \"glb_bytes\": {},\n  \"build_human_female_p50_ms\": {:.3},\n  \"build_human_female_p99_ms\": {:.3},\n  \"build_human_male_p50_ms\": {:.3},\n  \"build_human_male_p99_ms\": {:.3}\n}}",
         warmup,
         iters,
         fi_us,
@@ -2004,6 +2718,12 @@ fn cmd_bench() -> Result<(), String> {
         live_bench.unified_p50_ms,
         live_bench.unified_p95_ms,
         live_bench.unified_zero_alloc,
+        hip_muscles_p50_us,
+        hip_muscles_zero_alloc,
+        pelvic_micro_rig_female_p50_us,
+        pelvic_micro_rig_male_p50_us,
+        micro_zero_alloc,
+        cavity_ao_ms,
         oral_us,
         strain_tensor_us,
         strain_solver.roi_triangle_count(),
@@ -2037,7 +2757,7 @@ fn main() -> Result<(), String> {
                    genny-v5 export-glb --archetype <name> [--hair <style>] [--hair-color <color>] [--neutral-pelvis] --out <path.glb>\n  \
                    genny-v5 train-face-pack --out <path.fipack> [--fps F] [--dataset <file-or-dir> | --arkit-csv <file-or-dir>]\n  \
                    genny-v5 speak --text \"<phrase>\" [--duration F] [--fps F] --out <path.csv>\n  \
-                   genny-v5 qa-pelvis --out <dir> [--strict]\n  \
+                   genny-v5 qa-pelvis --out <dir> [--fidelity] [--strict]\n  \
                    genny-v5 bench"
             );
             Ok(())

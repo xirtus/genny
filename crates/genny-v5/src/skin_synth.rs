@@ -331,9 +331,43 @@ impl MatsynthSkinTextures {
                     * (v * prof.sulcus_cells as f32 * core::f32::consts::TAU).sin())
                     .abs();
                 let groove = (0.55 * sulcus + 0.30 * cell_edge + 0.15 * micro_diag).clamp(0.0, 1.0);
+
+                // Region-specific subtle anatomical micro-relief & localized roughness contrast:
+                // - PelvicMucosa: longitudinal mucosal micro-striations + fine transverse rugae
+                //   wavelets so exported GLBs & triplanar renderers catch crisp clearcoat sheen.
+                // - Body: subtle follicular dimple & epidermal grain eliminating flat clay plastic.
+                let (zone_height_m, zone_rough_delta) = match spec.region {
+                    SkinChartRegion::PelvicMucosa => {
+                        let warp = 0.35 * (v * 4.0 * core::f32::consts::TAU).sin();
+                        let striation =
+                            (u * 16.0 * core::f32::consts::TAU + warp).sin() * 0.5 + 0.5;
+                        let rugae_ripple =
+                            (v * 12.0 * core::f32::consts::TAU + 0.25 * (u * 3.0 * core::f32::consts::TAU).sin())
+                                .sin()
+                                * 0.5
+                                + 0.5;
+                        let h_zone = (striation - 0.5) * 0.000_026 + (rugae_ripple - 0.5) * 0.000_018;
+                        // Smooth wet crests vs slightly rougher micro-troughs.
+                        let r_delta = (0.5 - striation) * 0.055 + (0.5 - rugae_ripple) * 0.030;
+                        (h_zone, r_delta)
+                    }
+                    SkinChartRegion::Body => {
+                        // Subtle anisotropic skin-tension micro-ridges + follicular pit roughness.
+                        let grain =
+                            (u * 20.0 * core::f32::consts::TAU + 0.3 * (v * 6.0 * core::f32::consts::TAU).sin())
+                                .sin()
+                                * (v * 14.0 * core::f32::consts::TAU).cos();
+                        let h_zone = grain * 0.000_011;
+                        let r_delta = (pore - 0.22) * 0.055 - grain * 0.018;
+                        (h_zone, r_delta)
+                    }
+                    _ => (0.0, 0.0),
+                };
+
                 let h = fbm_hi * prof.fbm_amp_m
                     - pore * prof.pore_depth_m
-                    - groove * prof.sulcus_depth_m;
+                    - groove * prof.sulcus_depth_m
+                    + zone_height_m;
                 height_m.push(h);
 
                 let cavity = (0.68 * pore + 0.32 * groove).clamp(0.0, 1.0);
@@ -342,7 +376,8 @@ impl MatsynthSkinTextures {
 
                 let rough = (prof.base_rough
                     + (cavity - 0.25) * prof.rough_span
-                    - (fbm_seb - 0.5) * 0.10)
+                    - (fbm_seb - 0.5) * 0.10
+                    + zone_rough_delta)
                     .clamp(0.14, 0.92);
                 roughness.push(rough);
 
@@ -352,10 +387,14 @@ impl MatsynthSkinTextures {
                     .clamp(0.0, 0.75);
                 let c0 = lerp_rgb(sw.base_linear_rgb, sw.melanin_tint, mel_w);
                 let c1 = lerp_rgb(c0, sw.flush_tint, fl_w);
+                // Warm hemoglobin-tinted multi-bounce micro-cavity occlusion (red bounces deeper).
+                let occ_r = (0.60 * occ + 0.40 * occ.sqrt()).clamp(0.0, 1.0);
+                let occ_g = (0.94 * occ + 0.06 * occ * occ).clamp(0.0, 1.0);
+                let occ_b = (0.88 * occ + 0.12 * occ * occ).clamp(0.0, 1.0);
                 albedo_rgb.push([
-                    (c1[0] * occ).clamp(0.0, 1.0),
-                    (c1[1] * (0.98 * occ + 0.02 * (1.0 - occ))).clamp(0.0, 1.0),
-                    (c1[2] * (0.96 * occ + 0.04 * (1.0 - occ))).clamp(0.0, 1.0),
+                    (c1[0] * occ_r).clamp(0.0, 1.0),
+                    (c1[1] * occ_g).clamp(0.0, 1.0),
+                    (c1[2] * occ_b).clamp(0.0, 1.0),
                 ]);
             }
         }

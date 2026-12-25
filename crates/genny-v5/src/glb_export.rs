@@ -31,6 +31,7 @@ use crate::cage::{
 };
 use crate::face_muscles::{DEFAULT_IRIS_RGB, FacialMuscleRig, MUSCLE_COUNT, PosedFace, ch};
 use crate::fast_subd::FastSubdStencil;
+use crate::pelvic_micro_rig::{MICRO_JOINT_COUNT, PelvicMicroRig};
 use crate::presets::{Archetype, GennyV5Basis};
 use crate::skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};
 
@@ -113,6 +114,11 @@ pub struct GlbExportOptions {
     /// inverse bind matrices and smooth local vertex skin weights (`25` joints
     /// total). Defaults to `false` for backward compatibility.
     pub include_pelvic_secondary_joints: bool,
+    /// When `true`, exports the 10 sex-specific articulated [`PelvicMicroRig`]
+    /// joints (`21 + 10 = 31` total joints) parented cleanly under `Pelvis`
+    /// with exact inverse bind matrices and smooth local vertex skin weights.
+    /// Defaults to `false` for full backward compatibility with 21- and 25-joint exports.
+    pub include_pelvic_micro_rig: bool,
     pub embed_matsynth_textures: bool,
     pub texture_size: u32,
     pub iris_rgb: [f32; 3],
@@ -129,6 +135,7 @@ impl Default for GlbExportOptions {
             include_morph_targets: true,
             include_pelvic_morphs: true,
             include_pelvic_secondary_joints: false,
+            include_pelvic_micro_rig: false,
             embed_matsynth_textures: true,
             texture_size: 256,
             iris_rgb: DEFAULT_IRIS_RGB,
@@ -1495,14 +1502,45 @@ pub fn export_rigged_glb(
         return Err("skeleton has no root bone".to_string());
     }
 
-    let joint_count = if opts.include_pelvic_secondary_joints {
+    let joint_count = if opts.include_pelvic_micro_rig {
+        BONE_COUNT + MICRO_JOINT_COUNT
+    } else if opts.include_pelvic_secondary_joints {
         BONE_COUNT + PELVIC_SECONDARY_JOINT_COUNT
     } else {
         BONE_COUNT
     };
     let mut all_rest_heads = Vec::with_capacity(joint_count);
     all_rest_heads.extend_from_slice(&human.rest_heads);
-    let secondary_rig = if opts.include_pelvic_secondary_joints {
+
+    let micro_rig_export = if opts.include_pelvic_micro_rig {
+        let kind = PelvicMicroRig::infer_anatomy_kind(human);
+        let micro = PelvicMicroRig::build(human, kind);
+        let micro_heads = *micro.rest_joint_heads();
+        let micro_names = micro.joint_names();
+        let micro_parents = micro.joint_parents();
+        let (micro_bones, micro_weights) = micro.export_31_joint_weights(human);
+        all_rest_heads.extend_from_slice(&micro_heads);
+        let mut micro_children: [Vec<usize>; MICRO_JOINT_COUNT] =
+            core::array::from_fn(|_| Vec::new());
+        for mi in 0..MICRO_JOINT_COUNT {
+            match micro_parents[mi] {
+                None => bone_children[0].push(BONE_COUNT + mi),
+                Some(par) => micro_children[usize::from(par)].push(BONE_COUNT + mi),
+            }
+        }
+        Some((
+            micro_heads,
+            micro_names,
+            micro_parents,
+            micro_children,
+            micro_bones,
+            micro_weights,
+        ))
+    } else {
+        None
+    };
+
+    let secondary_rig = if !opts.include_pelvic_micro_rig && opts.include_pelvic_secondary_joints {
         let (sec_heads, sec_bones, sec_weights) = build_pelvic_secondary_rig(human, base_pos);
         all_rest_heads.extend_from_slice(&sec_heads);
         for si in 0..PELVIC_SECONDARY_JOINT_COUNT {
@@ -1540,11 +1578,14 @@ pub fn export_rigged_glb(
     let uv_acc = bin.push_vec2_f32(uvs, Some(TARGET_ARRAY_BUFFER));
     let body_colors = build_body_vertex_colors(human, nv, opts.embed_matsynth_textures);
     let body_color_acc = bin.push_rgb_f32(&body_colors, Some(TARGET_ARRAY_BUFFER))?;
-    let (joints_acc, weights_acc) = if let Some((_, ref sec_bones, ref sec_weights)) = secondary_rig {
-        bin.push_joints_u8_and_weights_f32(sec_bones, sec_weights, nv, joint_count)
-    } else {
-        bin.push_joints_u8_and_weights_f32(&human.bones, &human.weights, nv, joint_count)
-    };
+    let (joints_acc, weights_acc) =
+        if let Some((_, _, _, _, ref micro_bones, ref micro_weights)) = micro_rig_export {
+            bin.push_joints_u8_and_weights_f32(micro_bones, micro_weights, nv, joint_count)
+        } else if let Some((_, ref sec_bones, ref sec_weights)) = secondary_rig {
+            bin.push_joints_u8_and_weights_f32(sec_bones, sec_weights, nv, joint_count)
+        } else {
+            bin.push_joints_u8_and_weights_f32(&human.bones, &human.weights, nv, joint_count)
+        };
     let body_indices_acc = bin.push_indices_u32(&human.indices, nv)?;
 
     // 8 FACS sparse morph targets + optional sparse pelvic physiology morph targets.
@@ -1618,7 +1659,29 @@ pub fn export_rigged_glb(
             skin: None,
         });
     }
-    if let Some((sec_heads, _, _)) = &secondary_rig {
+    if let Some((micro_heads, micro_names, micro_parents, micro_children, _, _)) = &micro_rig_export {
+        let pelvis_head = human.rest_heads[0];
+        for mi in 0..MICRO_JOINT_COUNT {
+            let parent_head = match micro_parents[mi] {
+                None => pelvis_head,
+                Some(par) => micro_heads[usize::from(par)],
+            };
+            let t = micro_heads[mi] - parent_head;
+            if !t.is_finite() {
+                return Err(format!(
+                    "non-finite translation for pelvic micro-rig joint '{}': {t:?}",
+                    micro_names[mi]
+                ));
+            }
+            nodes.push(NodeMeta {
+                name: micro_names[mi].to_string(),
+                translation: Some([t.x, t.y, t.z]),
+                children: micro_children[mi].clone(),
+                mesh: None,
+                skin: None,
+            });
+        }
+    } else if let Some((sec_heads, _, _)) = &secondary_rig {
         let pelvis_head = human.rest_heads[0];
         for (si, &sh) in sec_heads.iter().enumerate() {
             let t = sh - pelvis_head;

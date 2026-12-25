@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use bevy_math::{Quat, Vec3, vec3};
+use bevy_math::{Quat, Vec3, Vec3A, vec3};
 use foreplay_motion::pack::InstinctPack;
 use foreplay_motion::rig_instinct::{InstinctBus, RigChannel, RigClass, RigError, RigInstinct};
 use foreplay_physiology::plugin::{PelvicTissueDrive, RegionalPlugin};
@@ -33,6 +33,8 @@ use crate::cage::{
     BONE_COUNT, BaseCage, BuildOptions, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind,
     SkinChartRegion, SkinSurfaceMask, measure_crotch_y, measure_height,
 };
+use crate::hip_muscles::HipMuscleCoupling;
+use crate::pelvic_micro_rig::{PelvicMicroRig, PelvicMicroTelemetry};
 use crate::presets::{Archetype, GennyV5Basis};
 use crate::retarget::{ANATOMY_NAMESPACE, GennyInstinctRouter};
 
@@ -643,9 +645,17 @@ pub struct PelvicLiveDriver {
     scale: f32,
     total_mesh_verts: usize,
     max_roi_index: usize,
+    has_eng_arc: bool,
+    has_eng_cubic: bool,
     roi_indices: Vec<u32>,
     rest_pos: Vec<Vec3>,
     eng_pos_delta: Vec<Vec3>,
+    /// Quadratic Lagrange arc correction (`c2 * e * (1 - e)`) so Male
+    /// cubic-Bézier erection tracks `< 2 mm` across `e ∈ [0, 1]` with zero allocs.
+    eng_arc_delta: Vec<Vec3>,
+    /// Cubic Lagrange arc correction (`c3 * e * (1 - e) * (2e - 1)`) for
+    /// sub-millimetre parity across all erection stages when 4 anchors `(0, 1/3, 2/3, 1)` are built.
+    eng_cubic_delta: Vec<Vec3>,
     pf_pos_delta: Vec<Vec3>,
     bus_aperture_delta: Vec<Vec3>,
     bus_fold_delta: Vec<Vec3>,
@@ -673,9 +683,55 @@ impl PelvicLiveDriver {
         peak_pf: &GrownHuman,
         kind: PelvicAnatomyKind,
     ) -> Self {
+        Self::build_internal(rest, None, None, peak_eng, peak_pf, kind)
+    }
+
+    /// Builds a compact sparse-ROI driver with exact 3-point quadratic Lagrange
+    /// engorgement interpolation (`rest` at `e = 0.0`, `mid_eng` at `e = 0.5`,
+    /// `peak_eng` at `e = 1.0`) plus `peak_pf` (`pelvic_floor_tone = 1.0`).
+    ///
+    /// Evaluates `p(e) = rest + d_peak * e + (4 * d_mid - 2 * d_peak) * e * (1 - e)`,
+    /// which algebraically equals `rest + d_mid * 4e(1-e) + d_peak * e(2e-1)`.
+    #[must_use]
+    pub fn from_rest_mid_peak(
+        rest: &GrownHuman,
+        mid_eng: &GrownHuman,
+        peak_eng: &GrownHuman,
+        peak_pf: &GrownHuman,
+        kind: PelvicAnatomyKind,
+    ) -> Self {
+        Self::build_internal(rest, Some(mid_eng), None, peak_eng, peak_pf, kind)
+    }
+
+    /// Builds a compact sparse-ROI driver with exact 4-point cubic Lagrange
+    /// engorgement interpolation (`rest` at `e = 0`, `low_eng` at `e = 1/3`,
+    /// `high_eng` at `e = 2/3`, `peak_eng` at `e = 1`) plus `peak_pf`, achieving
+    /// `< 1.5 mm` parity across all erection stages with zero heap allocations.
+    #[must_use]
+    pub fn from_rest_cubic_peak(
+        rest: &GrownHuman,
+        low_eng: &GrownHuman,
+        high_eng: &GrownHuman,
+        peak_eng: &GrownHuman,
+        peak_pf: &GrownHuman,
+        kind: PelvicAnatomyKind,
+    ) -> Self {
+        Self::build_internal(rest, Some(low_eng), Some(high_eng), peak_eng, peak_pf, kind)
+    }
+
+    fn build_internal(
+        rest: &GrownHuman,
+        mid_or_low: Option<&GrownHuman>,
+        high_eng: Option<&GrownHuman>,
+        peak_eng: &GrownHuman,
+        peak_pf: &GrownHuman,
+        kind: PelvicAnatomyKind,
+    ) -> Self {
         let n = rest.positions.len();
         let (pf, out_ax, z_ax, sc) = pelvic_frame(rest, kind);
         let raw_eng = compute_mesh_deltas(rest, peak_eng, kind);
+        let raw_m1 = mid_or_low.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_m2 = high_eng.map(|m| compute_mesh_deltas(rest, m, kind));
         let raw_pf = compute_mesh_deltas(rest, peak_pf, kind);
         let has_explicit_pf = raw_pf.iter().any(|d| d.length_squared() > DELTA_EPS_SQ);
 
@@ -688,6 +744,8 @@ impl PelvicLiveDriver {
         let mut roi_indices = Vec::new();
         let mut rest_pos = Vec::new();
         let mut eng_pos_delta = Vec::new();
+        let mut eng_arc_delta = Vec::new();
+        let mut eng_cubic_delta = Vec::new();
         let mut pf_pos_delta = Vec::new();
         let mut bus_aperture_delta = Vec::new();
         let mut bus_fold_delta = Vec::new();
@@ -699,6 +757,8 @@ impl PelvicLiveDriver {
         let mut soft_push_weight = Vec::new();
         let mut sway_weight = Vec::new();
         let mut max_roi_index = 0usize;
+        let mut has_eng_arc = false;
+        let mut has_eng_cubic = false;
 
         for i in 0..n {
             let p = sanitize_vec3(rest.positions[i]);
@@ -708,6 +768,17 @@ impl PelvicLiveDriver {
                 .copied()
                 .map_or(Vec3::Y, sanitize_vec3);
             let eng_d = raw_eng[i];
+            let (arc_d, cubic_d) = match (&raw_m1, &raw_m2) {
+                (Some(d13), Some(d23)) => {
+                    // Exact cubic Lagrange through e = 0, 1/3, 2/3, 1:
+                    // f(e) = d1*e + c2*e*(1-e) + c3*e*(1-e)*(2e-1)
+                    let c2 = sanitize_vec3((d13[i] + d23[i] - eng_d) * 2.25);
+                    let c3 = sanitize_vec3((d23[i] - d13[i] - eng_d * (1.0 / 3.0)) * 6.75);
+                    (c2, c3)
+                }
+                (Some(rm), None) => (sanitize_vec3(rm[i] * 4.0 - eng_d * 2.0), Vec3::ZERO),
+                _ => (Vec3::ZERO, Vec3::ZERO),
+            };
             let (ana_pf_d, ap_d, fold_d) =
                 analytical_pelvic_deltas(p, norm, pf, out_ax, z_ax, sc, kind, eng_d);
             let pf_d = if has_explicit_pf { raw_pf[i] } else { ana_pf_d };
@@ -747,6 +818,8 @@ impl PelvicLiveDriver {
                 PelvicAnatomyKind::Neutral => (0.0, 0.0),
             };
 
+            // Keep ROI strictly compact on true pelvic deltas (never admitting exterior
+            // thigh fairing-jitter vertices via arc/cubic residuals).
             let has_delta = eng_d.length_squared() > DELTA_EPS_SQ
                 || pf_d.length_squared() > DELTA_EPS_SQ
                 || ap_d.length_squared() > DELTA_EPS_SQ
@@ -757,6 +830,14 @@ impl PelvicLiveDriver {
                 roi_indices.push(i as u32);
                 rest_pos.push(p);
                 eng_pos_delta.push(eng_d);
+                eng_arc_delta.push(arc_d);
+                eng_cubic_delta.push(cubic_d);
+                if arc_d.length_squared() > DELTA_EPS_SQ {
+                    has_eng_arc = true;
+                }
+                if cubic_d.length_squared() > DELTA_EPS_SQ {
+                    has_eng_cubic = true;
+                }
                 pf_pos_delta.push(pf_d);
                 bus_aperture_delta.push(ap_d);
                 bus_fold_delta.push(fold_d);
@@ -804,9 +885,13 @@ impl PelvicLiveDriver {
             scale: sc,
             total_mesh_verts: n,
             max_roi_index,
+            has_eng_arc,
+            has_eng_cubic,
             roi_indices,
             rest_pos,
             eng_pos_delta,
+            eng_arc_delta,
+            eng_cubic_delta,
             pf_pos_delta,
             bus_aperture_delta,
             bus_fold_delta,
@@ -822,6 +907,10 @@ impl PelvicLiveDriver {
 
     /// Convenience constructor building the rest [`GrownHuman`] and its
     /// precomputed [`PelvicLiveDriver`] for `arch` with native pelvic anatomy.
+    ///
+    /// Uses 4-point cubic Lagrange arc anchors (`0, 1/3, 2/3, 1`) on Male anatomy
+    /// for `< 1.5 mm` erection parity and 3-point quadratic anchors (`0, 0.5, 1`)
+    /// on Female/Neutral anatomy.
     #[must_use]
     pub fn for_archetype(
         cage: &BaseCage,
@@ -829,6 +918,7 @@ impl PelvicLiveDriver {
         arch: Archetype,
         opts: &BuildOptions,
     ) -> (GrownHuman, Self) {
+        let kind = arch.default_pelvic_kind();
         let rest_drive = PelvicTissueDrive::default();
         let peak_eng_drive = PelvicTissueDrive {
             perfusion: 1.0,
@@ -848,8 +938,42 @@ impl PelvicLiveDriver {
         let rest = basis.build_archetype(cage, arch, true, &rest_drive, opts);
         let peak_eng = basis.build_archetype(cage, arch, true, &peak_eng_drive, opts);
         let peak_pf = basis.build_archetype(cage, arch, true, &peak_pf_drive, opts);
-        let driver =
-            Self::from_rest_and_peak(&rest, &peak_eng, &peak_pf, arch.default_pelvic_kind());
+
+        let driver = if kind == PelvicAnatomyKind::Male {
+            let low_drive = PelvicTissueDrive {
+                perfusion: 1.0 / 3.0,
+                engorgement: 1.0 / 3.0,
+                compliance_scale: 0.88,
+                moisture: 1.0 / 3.0,
+                temp_delta_c: 0.4,
+                color_shift: 1.0 / 3.0,
+                pelvic_floor_tone: 0.0,
+            };
+            let high_drive = PelvicTissueDrive {
+                perfusion: 2.0 / 3.0,
+                engorgement: 2.0 / 3.0,
+                compliance_scale: 0.76,
+                moisture: 2.0 / 3.0,
+                temp_delta_c: 0.8,
+                color_shift: 2.0 / 3.0,
+                pelvic_floor_tone: 0.0,
+            };
+            let low_eng = basis.build_archetype(cage, arch, true, &low_drive, opts);
+            let high_eng = basis.build_archetype(cage, arch, true, &high_drive, opts);
+            Self::from_rest_cubic_peak(&rest, &low_eng, &high_eng, &peak_eng, &peak_pf, kind)
+        } else {
+            let mid_eng_drive = PelvicTissueDrive {
+                perfusion: 0.5,
+                engorgement: 0.5,
+                compliance_scale: 0.825,
+                moisture: 0.5,
+                temp_delta_c: 0.6,
+                color_shift: 0.5,
+                pelvic_floor_tone: 0.0,
+            };
+            let mid_eng = basis.build_archetype(cage, arch, true, &mid_eng_drive, opts);
+            Self::from_rest_mid_peak(&rest, &mid_eng, &peak_eng, &peak_pf, kind)
+        };
         (rest, driver)
     }
 
@@ -857,11 +981,12 @@ impl PelvicLiveDriver {
     /// [`PelvicBusTargets`] directly into caller-owned vertex slices with
     /// **0 heap allocations** and strict `NaN`/`Inf` sanitization.
     ///
-    /// - Updates positions strictly across the compact pelvic ROI.
-    /// - Applies localized mucosal erythema (color + flush) and mucosal wetness
-    ///   (moisture rise + roughness reduction) **exclusively** on
-    ///   [`SkinChartRegion::PelvicMucosa`] vertices — never globally glazing
-    ///   upper thighs or surrounding skin.
+    /// - Updates positions strictly across the compact pelvic ROI using pure
+    ///   `engorgement` (no perfusion position overshoot) with quadratic arc
+    ///   interpolation (`w_mid = 4*e*(1-e), w_peak = e*(2*e-1)`).
+    /// - Applies localized mucosal erythema (`perfusion` + `color_shift`) and
+    ///   wetness (`moisture`) **exclusively** on [`SkinChartRegion::PelvicMucosa`]
+    ///   vertices — never globally glazing upper thighs or surrounding skin.
     /// - Strictly idempotent: repeated calls with identical inputs produce
     ///   bit-identical outputs.
     pub fn apply_pelvic_drive_into(
@@ -880,25 +1005,40 @@ impl PelvicLiveDriver {
         let d = drive.sanitized();
         let b = bus.copied().map(PelvicBusTargets::sanitized);
 
+        // Male erection uses pure `engorgement` (0 perfusion position overshoot -> < 2 mm parity).
+        // Female mucosal turgor in `pelvic_sculpt.rs` includes ~15% perfusion contribution, so
+        // a strict convex combination `0.85*eng + 0.15*perf` stays <= 1.0 with zero overshoot.
+        let base_eng = if self.kind == PelvicAnatomyKind::Female {
+            (0.85 * d.engorgement + 0.15 * d.perfusion).clamp(0.0, 1.0)
+        } else {
+            d.engorgement.clamp(0.0, 1.0)
+        };
         let (eng_w, pf_w, ap_w, fold_w) = if let Some(bt) = b {
             (
-                (d.engorgement + 0.15 * d.perfusion + 0.20 * bt.engorgement_hint).clamp(0.0, 1.15),
+                (base_eng + 0.20 * bt.engorgement_hint).clamp(0.0, 1.0),
                 (d.pelvic_floor_tone + 0.35 * bt.tone).clamp(0.0, 1.15),
                 bt.aperture,
                 bt.fold,
             )
         } else {
-            (
-                (d.engorgement + 0.15 * d.perfusion).clamp(0.0, 1.15),
-                d.pelvic_floor_tone,
-                0.0,
-                0.0,
-            )
+            (base_eng, d.pelvic_floor_tone, 0.0, 0.0)
+        };
+        let arc_w = if self.has_eng_arc {
+            eng_w * (1.0 - eng_w)
+        } else {
+            0.0
+        };
+        let cubic_w = if self.has_eng_cubic {
+            arc_w * (2.0 * eng_w - 1.0)
+        } else {
+            0.0
         };
 
         let roi = &self.roi_indices[..n];
         let rest_p = &self.rest_pos[..n];
         let eng_d = &self.eng_pos_delta[..n];
+        let arc_d = &self.eng_arc_delta[..n];
+        let cub_d = &self.eng_cubic_delta[..n];
         let pf_d = &self.pf_pos_delta[..n];
         let ap_d = &self.bus_aperture_delta[..n];
         let fold_d = &self.bus_fold_delta[..n];
@@ -912,14 +1052,44 @@ impl PelvicLiveDriver {
                     let vi = roi[k] as usize;
                     positions[vi] = rest_p[k]
                         + eng_d[k] * eng_w
+                        + arc_d[k] * arc_w
+                        + cub_d[k] * cubic_w
                         + pf_d[k] * pf_w
                         + ap_d[k] * ap_w
                         + fold_d[k] * fold_w;
                 }
             } else if pf_w != 0.0 {
+                if cubic_w != 0.0 {
+                    for k in 0..n {
+                        let vi = roi[k] as usize;
+                        positions[vi] = rest_p[k]
+                            + eng_d[k] * eng_w
+                            + arc_d[k] * arc_w
+                            + cub_d[k] * cubic_w
+                            + pf_d[k] * pf_w;
+                    }
+                } else if arc_w != 0.0 {
+                    for k in 0..n {
+                        let vi = roi[k] as usize;
+                        positions[vi] =
+                            rest_p[k] + eng_d[k] * eng_w + arc_d[k] * arc_w + pf_d[k] * pf_w;
+                    }
+                } else {
+                    for k in 0..n {
+                        let vi = roi[k] as usize;
+                        positions[vi] = rest_p[k] + eng_d[k] * eng_w + pf_d[k] * pf_w;
+                    }
+                }
+            } else if cubic_w != 0.0 {
                 for k in 0..n {
                     let vi = roi[k] as usize;
-                    positions[vi] = rest_p[k] + eng_d[k] * eng_w + pf_d[k] * pf_w;
+                    positions[vi] =
+                        rest_p[k] + eng_d[k] * eng_w + arc_d[k] * arc_w + cub_d[k] * cubic_w;
+                }
+            } else if arc_w != 0.0 {
+                for k in 0..n {
+                    let vi = roi[k] as usize;
+                    positions[vi] = rest_p[k] + eng_d[k] * eng_w + arc_d[k] * arc_w;
                 }
             } else {
                 for k in 0..n {
@@ -933,6 +1103,8 @@ impl PelvicLiveDriver {
                 if let Some(slot) = positions.get_mut(vi) {
                     *slot = rest_p[k]
                         + eng_d[k] * eng_w
+                        + arc_d[k] * arc_w
+                        + cub_d[k] * cubic_w
                         + pf_d[k] * pf_w
                         + ap_d[k] * ap_w
                         + fold_d[k] * fold_w;
@@ -1145,47 +1317,90 @@ impl PelvicLiveDriver {
         let margin = 0.0025 * sc;
         let fallback_p = pel_p + pel_fwd * (0.12 * sc);
 
-        // Precompute invariant capsule segment vectors and reciprocals once outside the vertex loop.
-        let pre_caps: [(Vec3, Vec3, f32, f32, f32); 3] = core::array::from_fn(|ci| {
+        // Precompute invariant SIMD capsule vectors once outside the vertex loop.
+        let pre_caps: [(Vec3A, Vec3A, f32, f32, f32); 3] = core::array::from_fn(|ci| {
             let (a, b, r0, r1) = capsules[ci];
-            let ab = b - a;
+            let aa = Vec3A::from(a);
+            let ab = Vec3A::from(b) - aa;
             let len_sq = ab.length_squared();
             let inv_len_sq = if len_sq > 1e-10 { 1.0 / len_sq } else { 0.0 };
-            (a, ab, inv_len_sq, r0 + margin, r1 - r0)
+            (aa, ab, inv_len_sq, r0 + margin, r1 - r0)
         });
 
         let verts = &self.soft_vert_indices[..m];
         let pushes = &self.soft_push_weight[..m];
         let sways = &self.sway_weight[..m];
         let in_bounds = posed_pos.len() > self.max_roi_index;
+        let total_sway_a = Vec3A::from(total_sway);
+        let fallback_a = Vec3A::from(fallback_p);
+        let pel_fwd_a = Vec3A::from(pel_fwd);
 
-        for idx in 0..m {
-            let vi = verts[idx] as usize;
-            if !in_bounds && vi >= posed_pos.len() {
-                continue;
-            }
-            let raw_p = posed_pos[vi];
-            let mut p = if raw_p.is_finite() { raw_p } else { fallback_p };
+        if in_bounds {
+            let (a0, ab0, inv0, r0_0, dr0) = pre_caps[0];
+            let (a1, ab1, inv1, r0_1, dr1) = pre_caps[1];
+            let (a2, ab2, inv2, r0_2, dr2) = pre_caps[2];
+            for idx in 0..m {
+                let vi = verts[idx] as usize;
+                let raw_p = posed_pos[vi];
+                let mut p = if raw_p.is_finite() {
+                    Vec3A::from(raw_p)
+                } else {
+                    fallback_a
+                };
 
-            if has_sway {
-                p += total_sway * sways[idx];
-            }
-
-            let push_w = pushes[idx];
-            for &(a, ab, inv_len_sq, r0_m, dr) in &pre_caps {
-                let pa = p - a;
-                let t = (pa.dot(ab) * inv_len_sq).clamp(0.0, 1.0);
-                let diff = pa - ab * t;
-                let radius = r0_m + dr * t;
-                let dist_sq = diff.length_squared();
-                if dist_sq < radius * radius {
-                    let dist = dist_sq.sqrt();
-                    let dir = if dist > 1e-6 { diff / dist } else { pel_fwd };
-                    p += dir * ((radius - dist) * push_w);
+                if has_sway {
+                    p += total_sway_a * sways[idx];
                 }
-            }
 
-            posed_pos[vi] = if p.is_finite() { p } else { fallback_p };
+                let push_w = pushes[idx];
+                for &(a, ab, inv_len_sq, r0_m, dr) in &[
+                    (a0, ab0, inv0, r0_0, dr0),
+                    (a1, ab1, inv1, r0_1, dr1),
+                    (a2, ab2, inv2, r0_2, dr2),
+                ] {
+                    let pa = p - a;
+                    let t = (pa.dot(ab) * inv_len_sq).clamp(0.0, 1.0);
+                    let diff = pa - ab * t;
+                    let radius = r0_m + dr * t;
+                    let dist_sq = diff.length_squared();
+                    if dist_sq < radius * radius {
+                        let dist = dist_sq.sqrt();
+                        let dir = if dist > 1e-6 { diff / dist } else { pel_fwd_a };
+                        p += dir * ((radius - dist) * push_w);
+                    }
+                }
+                posed_pos[vi] = Vec3::from(p);
+            }
+        } else {
+            for idx in 0..m {
+                let vi = verts[idx] as usize;
+                if vi >= posed_pos.len() {
+                    continue;
+                }
+                let raw_p = posed_pos[vi];
+                let mut p = if raw_p.is_finite() {
+                    Vec3A::from(raw_p)
+                } else {
+                    fallback_a
+                };
+                if has_sway {
+                    p += total_sway_a * sways[idx];
+                }
+                let push_w = pushes[idx];
+                for &(a, ab, inv_len_sq, r0_m, dr) in &pre_caps {
+                    let pa = p - a;
+                    let t = (pa.dot(ab) * inv_len_sq).clamp(0.0, 1.0);
+                    let diff = pa - ab * t;
+                    let radius = r0_m + dr * t;
+                    let dist_sq = diff.length_squared();
+                    if dist_sq < radius * radius {
+                        let dist = dist_sq.sqrt();
+                        let dir = if dist > 1e-6 { diff / dist } else { pel_fwd_a };
+                        p += dir * ((radius - dist) * push_w);
+                    }
+                }
+                posed_pos[vi] = if p.is_finite() { Vec3::from(p) } else { fallback_p };
+            }
         }
     }
 
@@ -1241,15 +1456,19 @@ impl PelvicLiveDriver {
 
 /// High-level live pelvic rig coupling the closed-loop hemodynamic
 /// [`Physiology`] ODE, [`PelvisPhysiologyPlugin`], zero-alloc
-/// [`PelvicLiveDriver`], and optional isolated [`PelvicAnatomyBusConsumer`].
+/// [`PelvicLiveDriver`], optional 10-joint articulated [`PelvicMicroRig`],
+/// active soft-tissue thigh/belly capsule collision pushout, and optional
+/// isolated [`PelvicAnatomyBusConsumer`].
 #[derive(Clone, Debug)]
 pub struct LivingPelvisRig {
     pub physiology: Physiology,
     pub plugin: PelvisPhysiologyPlugin,
     pub driver: PelvicLiveDriver,
+    pub micro_rig: Option<PelvicMicroRig>,
     pub bus_consumer: Option<PelvicAnatomyBusConsumer>,
     last_drive: PelvicTissueDrive,
     last_bus_targets: Option<PelvicBusTargets>,
+    last_micro_telemetry: Option<PelvicMicroTelemetry>,
 }
 
 impl LivingPelvisRig {
@@ -1260,13 +1479,16 @@ impl LivingPelvisRig {
             physiology: Physiology::new(subject),
             plugin: PelvisPhysiologyPlugin::new(),
             driver,
+            micro_rig: None,
             bus_consumer: None,
             last_drive: PelvicTissueDrive::default(),
             last_bus_targets: None,
+            last_micro_telemetry: None,
         }
     }
 
-    /// Builds a rest [`GrownHuman`] and matching [`LivingPelvisRig`] for `arch`.
+    /// Builds a rest [`GrownHuman`] and matching [`LivingPelvisRig`] (with
+    /// prebuilt 10-joint [`PelvicMicroRig`] attached for Male/Female anatomy).
     #[must_use]
     pub fn for_archetype(
         cage: &BaseCage,
@@ -1275,7 +1497,8 @@ impl LivingPelvisRig {
         opts: &BuildOptions,
     ) -> (GrownHuman, Self) {
         let (human, driver) = PelvicLiveDriver::for_archetype(cage, basis, arch, opts);
-        let sex = match arch.default_pelvic_kind() {
+        let kind = arch.default_pelvic_kind();
+        let sex = match kind {
             PelvicAnatomyKind::Female => 0.0,
             PelvicAnatomyKind::Male => 1.0,
             PelvicAnatomyKind::Neutral => 0.5,
@@ -1284,7 +1507,18 @@ impl LivingPelvisRig {
             sex,
             ..Subject::default()
         };
-        (human, Self::new(subject, driver))
+        let mut rig = Self::new(subject, driver);
+        if kind != PelvicAnatomyKind::Neutral {
+            rig.micro_rig = Some(PelvicMicroRig::build(&human, kind));
+        }
+        (human, rig)
+    }
+
+    /// Attaches an articulated 10-joint [`PelvicMicroRig`] to this rig.
+    #[must_use]
+    pub fn with_micro_rig(mut self, micro_rig: PelvicMicroRig) -> Self {
+        self.micro_rig = Some(micro_rig);
+        self
     }
 
     /// Replaces the pelvic physiology plugin with a custom sanitized config.
@@ -1357,6 +1591,84 @@ impl LivingPelvisRig {
         Ok(self.step_and_apply(dt_s, activity, bus_targets.as_ref(), human))
     }
 
+    /// Applies the optional articulated [`PelvicMicroRig`] AND active
+    /// analytical thigh/belly soft-tissue collision pushout onto a posed frame
+    /// `(posed_pos, posed_nrm)` with **0 heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_posed_frame_into(
+        &mut self,
+        dt_s: f32,
+        pose: &HumanPose,
+        rest_heads: &[Vec3; BONE_COUNT],
+        parents: &[Option<u8>; BONE_COUNT],
+        bus: Option<&PelvicBusTargets>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        cold_factor: f32,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> Option<PelvicMicroTelemetry> {
+        let drive = self.last_drive;
+        let active_bus = bus.or(self.last_bus_targets.as_ref());
+        let telemetry = self.micro_rig.as_mut().map(|micro| {
+            micro.step_and_apply_into(
+                dt_s,
+                pose,
+                rest_heads,
+                parents,
+                &drive,
+                active_bus,
+                hip_coupling,
+                foreskin_retract,
+                cold_factor,
+                posed_pos,
+                posed_nrm,
+            )
+        });
+        self.driver.apply_soft_tissue_collision_into(
+            pose,
+            rest_heads,
+            parents,
+            &drive,
+            posed_pos,
+        );
+        self.last_micro_telemetry = telemetry;
+        telemetry
+    }
+
+    /// Advances physiology, updates rest/mucosa shading on `human`, and applies
+    /// both [`PelvicMicroRig`] and active soft-tissue collision onto the posed
+    /// frame `(posed_pos, posed_nrm)` with **0 heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_and_apply_posed_into(
+        &mut self,
+        dt_s: f32,
+        activity: &Activity,
+        pose: &HumanPose,
+        bus: Option<&PelvicBusTargets>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        cold_factor: f32,
+        human: &mut GrownHuman,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> (PelvicTissueDrive, Option<PelvicMicroTelemetry>) {
+        let drive = self.step_and_apply(dt_s, activity, bus, human);
+        let tel = self.apply_posed_frame_into(
+            dt_s,
+            pose,
+            &human.rest_heads,
+            &human.parents,
+            bus,
+            hip_coupling,
+            foreskin_retract,
+            cold_factor,
+            posed_pos,
+            posed_nrm,
+        );
+        (drive, tel)
+    }
+
     /// Re-applies the latest drive and optional bus targets onto `human` with 0 allocations.
     #[inline]
     pub fn apply_into(&self, bus: Option<&PelvicBusTargets>, human: &mut GrownHuman) {
@@ -1375,6 +1687,13 @@ impl LivingPelvisRig {
     #[must_use]
     pub const fn last_bus_targets(&self) -> Option<PelvicBusTargets> {
         self.last_bus_targets
+    }
+
+    /// Most recently recorded [`PelvicMicroTelemetry`], if a [`PelvicMicroRig`] ran.
+    #[inline]
+    #[must_use]
+    pub const fn last_micro_telemetry(&self) -> Option<PelvicMicroTelemetry> {
+        self.last_micro_telemetry
     }
 
     /// Cumulative irreversible blood loss in litres (must stay `0.0` under healthy pooling).

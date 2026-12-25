@@ -97,6 +97,16 @@ impl FastSubdStencil {
         })
     }
 
+    /// Returns the process-wide `OnceLock`-cached stencil for the canonical Female all-quad vulvar cage.
+    #[must_use]
+    pub fn builtin_female() -> &'static Self {
+        static CACHE: OnceLock<FastSubdStencil> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let (nv, polys, bones, weights) = crate::cage::canonical_female_cage_topology();
+            Self::from_topology(nv, &polys, &bones, &weights)
+        })
+    }
+
     /// Precomputes the exact level-1 Catmull-Clark sparse CSR stencil from `cage`.
     #[must_use]
     pub fn from_cage(cage: &BaseCage) -> Self {

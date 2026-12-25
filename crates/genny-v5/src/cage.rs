@@ -748,10 +748,10 @@ impl BaseCage {
             if zmax > zmin { 0.5 * (zmin + zmax) } else { 0.0 }
         };
 
-        // Topologically extrude full male shaft + glans + bilateral scrotum
-        // directly from the native pelvic floor quads BEFORE Catmull-Clark!
-        let glans_info = if pelvic_kind == PelvicAnatomyKind::Male {
-            crate::pelvic_sculpt::extrude_male_genitalia(
+        // Topologically refine & sculpt native whole-mesh pelvic anatomy directly on
+        // the all-quad control cage BEFORE Catmull-Clark!
+        let pelvic_meta = match pelvic_kind {
+            PelvicAnatomyKind::Male => crate::pelvic_sculpt::extrude_male_genitalia(
                 &mut base_pos,
                 &mut base_polys,
                 &mut base_bones,
@@ -762,18 +762,29 @@ impl BaseCage {
                 sc_base,
                 drive,
                 opts.anatomy_params,
-            )
-        } else {
-            None
+            ),
+            PelvicAnatomyKind::Female => crate::pelvic_sculpt::sculpt_female_cage_topology(
+                &mut base_pos,
+                &mut base_polys,
+                &mut base_bones,
+                &mut base_weights,
+                &mut base_uvs,
+                crotch_base,
+                pel_z_base,
+                sc_base,
+                drive,
+                opts.anatomy_params,
+            ),
+            PelvicAnatomyKind::Neutral => crate::pelvic_sculpt::PelvicTopologyMeta::default(),
         };
 
         let (mut pos, mut indices, mut bones, mut weights, mut uvs) = if opts.subd_levels == 1
             && core::ptr::eq(self, BaseCage::builtin_ref())
         {
-            let stencil = if pelvic_kind == PelvicAnatomyKind::Male {
-                crate::fast_subd::FastSubdStencil::builtin_male()
-            } else {
-                crate::fast_subd::FastSubdStencil::builtin()
+            let stencil = match pelvic_kind {
+                PelvicAnatomyKind::Male => crate::fast_subd::FastSubdStencil::builtin_male(),
+                PelvicAnatomyKind::Female => crate::fast_subd::FastSubdStencil::builtin_female(),
+                PelvicAnatomyKind::Neutral => crate::fast_subd::FastSubdStencil::builtin(),
             };
             if stencil.in_verts == base_pos.len() && stencil.in_faces() == base_polys.len() {
                 let mut p = Vec::with_capacity(stencil.out_verts);
@@ -818,13 +829,25 @@ impl BaseCage {
         let pelvis_z = pel_z_base;
         let pf = vec3(0.0, crotch_y, pelvis_z + 0.012 * sc);
 
-        // Watertight Red-Green local subdivision inside the native pelvic region
-        // when anatomy is enabled (2 levels for female = ~1.2 mm detail, wt = (0, 0)!).
-        let pel_lo = pf - vec3(0.068 * sc, 0.095 * sc, 0.075 * sc);
-        let pel_hi = pf + vec3(0.068 * sc, 0.105 * sc, 0.095 * sc);
-        if pelvic_kind == PelvicAnatomyKind::Female {
-            let passes = opts.pelvis_refine_levels.max(2).min(2);
-            for _ in 0..passes {
+        // Fallback Red-Green local subdivision ONLY for non-canonical cages that did not
+        // undergo native 1-to-3 all-quad patch refinement before Catmull-Clark!
+        if !pelvic_meta.refined_all_quad {
+            let pel_lo = pf - vec3(0.068 * sc, 0.095 * sc, 0.075 * sc);
+            let pel_hi = pf + vec3(0.068 * sc, 0.105 * sc, 0.095 * sc);
+            if pelvic_kind == PelvicAnatomyKind::Female {
+                let passes = opts.pelvis_refine_levels.max(2).min(2);
+                for _ in 0..passes {
+                    refine_red_green_skinned(
+                        &mut pos,
+                        &mut indices,
+                        &mut bones,
+                        &mut weights,
+                        &mut uvs,
+                        pel_lo,
+                        pel_hi,
+                    );
+                }
+            } else if pelvic_kind == PelvicAnatomyKind::Male && opts.pelvis_refine_levels > 0 {
                 refine_red_green_skinned(
                     &mut pos,
                     &mut indices,
@@ -835,17 +858,6 @@ impl BaseCage {
                     pel_hi,
                 );
             }
-        } else if pelvic_kind == PelvicAnatomyKind::Male && opts.pelvis_refine_levels > 0 {
-            // 1 gentle local pass around the perineum/anus while Catmull-Clark already smoothed shaft/scrotum.
-            refine_red_green_skinned(
-                &mut pos,
-                &mut indices,
-                &mut bones,
-                &mut weights,
-                &mut uvs,
-                pel_lo,
-                pel_hi,
-            );
         }
 
         // Clamp UVs strictly into `[0.0, 1.0]^2` after interpolation.
@@ -858,7 +870,7 @@ impl BaseCage {
         let base_normals = compute_smooth_normals(&pos, &indices);
         let mut colors = vec![skin_rgb; pos.len()];
 
-        // Sculpt high-detail female layers OR subtle male glans/anus shading DIRECTLY on the body mesh!
+        // Finish post-CC micro-definition, mucosa flush & cavity shading DIRECTLY on the body mesh!
         let mucosa_weights = crate::pelvic_sculpt::sculpt_native_pelvis(
             &mut pos,
             &indices,
@@ -869,14 +881,16 @@ impl BaseCage {
             pelvic_kind,
             drive,
             skin_rgb,
-            glans_info,
+            &pelvic_meta,
         );
 
         let normals = compute_smooth_normals(&pos, &indices);
+        let cavity_ao = crate::pelvic_shading::compute_cavity_ao(&pos, &normals, &indices);
         let skin_masks = classify_skin_masks(
             &pos,
             &normals,
             &mucosa_weights,
+            &cavity_ao,
             h,
             crotch_y,
             sc,
@@ -1150,17 +1164,23 @@ fn compute_cage_weights(
                     }
                 }
             }
-            // Reinforce midline pelvic core during the first 8 passes, then let the final
-            // 10 hip-band diffusion passes feather the diagonal inguinal crease smoothly.
-            if pass < 8
-                && ax < 0.022
-                && p.y >= crotch_y - 0.008
-                && p.y <= crotch_y + 0.078
-                && p.z > -0.055
+            // Reinforce narrow midline perineal saddle (`ax < 0.046` strictly!) during the first
+            // 17 passes (leaving pass 17 to C2-feather smoothly into untouched thighs at `ax >= 0.046`
+            // — ZERO flood into the `6..12.85 cm` lateral thigh wing zone!).
+            // Keeps `c = 0, 6` (`|x| = 1.3..1.6 cm`) at ~0.97 Pelvis and `p1, p2` (`|x| = 2.6 cm`)
+            // at ~0.85 Pelvis so the vertical scrotal/vulvar rim NEVER bends > 68 deg in DeepSquat!
+            let y_ing_p = crotch_y + 0.006 + 0.88 * (ax - 0.020).max(0.0);
+            let perineal_margin = 0.012 + 0.028 * (1.0 - smoothstep(0.018, 0.038, ax));
+            if pass < 17
+                && ax < 0.046
+                && p.y >= y_ing_p - perineal_margin
+                && p.y <= crotch_y + 0.105
+                && p.z > -0.085
             {
-                let lock = (1.0 - smoothstep(0.006, 0.022, ax))
-                    * smoothstep(crotch_y - 0.008, crotch_y + 0.010, p.y)
-                    * 0.45;
+                let lock = (1.0 - smoothstep(0.022, 0.046, ax))
+                    * smoothstep(y_ing_p - perineal_margin, y_ing_p - perineal_margin + 0.014, p.y)
+                    * (1.0 - smoothstep(crotch_y + 0.072, crotch_y + 0.105, p.y))
+                    * 0.96;
                 row[HumanBone::Pelvis as usize] += lock;
                 row[HumanBone::ThighL as usize] *= 1.0 - lock;
                 row[HumanBone::ThighR as usize] *= 1.0 - lock;
@@ -1516,6 +1536,7 @@ fn classify_skin_masks(
     pos: &[Vec3],
     normals: &[Vec3],
     mucosa_weights: &[f32],
+    cavity_ao: &[f32],
     h: f32,
     crotch_y: f32,
     sc: f32,
@@ -1608,7 +1629,11 @@ fn classify_skin_masks(
         let mut flush = 0.08f32;
         let mut roughness = 0.54f32;
         let mut moisture = 0.05f32;
-        let microcavity = (1.0 - n.y.abs() * 0.15).clamp(0.0, 0.35);
+        let microcavity = cavity_ao
+            .get(i)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, crate::pelvic_shading::MAX_CAVITY_AO);
 
         if living_region == SkinRegion::Face || living_region == SkinRegion::Forehead {
             chart = SkinChartRegion::Face;
@@ -1719,6 +1744,48 @@ pub(crate) fn canonical_male_cage_topology() -> (
     (base_pos.len(), base_polys, base_bones, base_weights)
 }
 
+/// Canonical female all-quad vulvar control-cage topology generated once from
+/// `BaseCage::builtin_ref()` for `FastSubdStencil::builtin_female()`.
+pub(crate) fn canonical_female_cage_topology() -> (
+    usize,
+    Vec<Vec<u32>>,
+    Vec<[u8; 4]>,
+    Vec<[f32; 4]>,
+) {
+    let cage = BaseCage::builtin_ref();
+    let mut base_pos = cage.rest_positions.clone();
+    let mut base_polys = cage.polys.clone();
+    let mut base_bones = cage.bones.clone();
+    let mut base_weights = cage.weights.clone();
+    let h_base = cage.height;
+    let crotch_base = cage.crotch_y;
+    let sc_base = h_base / 1.72;
+    let mut base_uvs = compute_base_uvs(&base_pos, h_base, crotch_base, sc_base);
+    let pel_z_base = {
+        let (mut zmin, mut zmax) = (f32::MAX, f32::MIN);
+        for p in &base_pos {
+            if p.x.abs() < 0.015 && (p.y - crotch_base).abs() < 0.025 {
+                zmin = zmin.min(p.z);
+                zmax = zmax.max(p.z);
+            }
+        }
+        if zmax > zmin { 0.5 * (zmin + zmax) } else { 0.0 }
+    };
+    let _ = crate::pelvic_sculpt::sculpt_female_cage_topology(
+        &mut base_pos,
+        &mut base_polys,
+        &mut base_bones,
+        &mut base_weights,
+        &mut base_uvs,
+        crotch_base,
+        pel_z_base,
+        sc_base,
+        &PelvicTissueDrive::default(),
+        PelvicAnatomyParams::default(),
+    );
+    (base_pos.len(), base_polys, base_bones, base_weights)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DualQuat {
     qr: Vec4,
@@ -1811,6 +1878,53 @@ fn compute_bone_dqs(
 }
 
 #[inline(always)]
+fn apply_hanging_pelvic_clearance_psd(
+    p0: Vec3,
+    w_pel: f32,
+    hip_psd: &HipPsdState,
+    p: &mut Vec3,
+) {
+    let max_flex = hip_psd.flex_l.max(hip_psd.flex_r);
+    if max_flex <= 1e-4 || w_pel <= 0.65 {
+        return;
+    }
+    let sc = hip_psd.sc;
+    // Strictly below Female vulvar floor (`p0.y < hip_y - 0.096 * sc`, since Female
+    // vulvar cushions stay above `crotch_y - 0.002 ≈ hip_y - 0.097`) so Female has
+    // 0.000000 mm effect while Male hanging scrotum & flaccid shaft smoothly clear
+    // advancing inner thighs in Walk/Run/DeepSquat/HighLegLift with ZERO lateral crush:
+    // - Single-leg flexion (`Walk`/`Run`/`HighLegLift`, `sym_flex == 0`): gentle lateral
+    //   cradle away from the raised thigh + forward glide (`tuck_x <= 8%`).
+    // - Bilateral deep flexion (`DeepSquat`, `sym_flex > 0`): gentle inferior-anterior
+    //   cradle hang (`-Y` below the horizontal flexed thighs -> `∂y'/∂y >= 1.0`, ZERO
+    //   vertical compression, ZERO blue strain tip, ZERO thigh intersection!).
+    if p0.y >= hip_psd.hip_y - 0.097 * sc || p0.z <= -0.010 * sc || p0.x.abs() >= 0.058 * sc {
+        return;
+    }
+    // Ramp `below` and `ant_w` smoothly across the upper neck so that across the entire
+    // lower scrotal pouch & tip `gate == 1.0` identically (ZERO shear gradient on the tip!),
+    // keeping scrotal strain cleanly neutral (`s >= 0.90`, ZERO blue compression tip!).
+    let below = smoothstep(hip_psd.hip_y - 0.097 * sc, hip_psd.hip_y - 0.132 * sc, p0.y);
+    let ant_w = smoothstep(-0.010 * sc, 0.024 * sc, p0.z);
+    let mid_w = 1.0 - smoothstep(0.038 * sc, 0.058 * sc, p0.x.abs());
+    let pel_w = smoothstep(0.65, 0.96, w_pel);
+    let gate = below * ant_w * mid_w * pel_w;
+    if gate > 1e-4 {
+        let sym_flex = hip_psd.flex_l.min(hip_psd.flex_r);
+        let asym_flex = (max_flex - sym_flex).max(0.0);
+        let diff_flex = hip_psd.flex_r - hip_psd.flex_l;
+        // Strictly positive, volume-preserving Jacobian everywhere:
+        // ∂x'/∂x >= 0.94 (<= 6% lateral tuck!), ∂y'/∂y >= 0.96, ∂z'/∂z >= 1.0.
+        let asym_x = diff_flex.signum() * smoothstep(0.0, 0.35, diff_flex.abs()) * 0.0105 * sc;
+        let tuck_x = -p0.x * (0.06 * asym_flex + 0.06 * sym_flex);
+        let shift_y = (0.0012 * asym_flex - 0.013 * sym_flex) * sc;
+        let fwd_z = (0.019 * asym_flex + 0.014 * sym_flex) * sc;
+        let local_shift = vec3(asym_x + tuck_x, shift_y, fwd_z) * gate;
+        *p += hip_psd.pelvis_q * local_shift;
+    }
+}
+
+#[inline(always)]
 fn skin_vertex_dqs_psd(
     p0: Vec3,
     n0: Vec3,
@@ -1827,7 +1941,11 @@ fn skin_vertex_dqs_psd(
     if ws[1] == 0.0 {
         let m = mats[bi0];
         let t = dqs[bi0].t;
-        return (m * p0 + t, m * n0);
+        let mut p = m * p0 + t;
+        if bi0 == HumanBone::Pelvis as usize {
+            apply_hanging_pelvic_clearance_psd(p0, 1.0, hip_psd, &mut p);
+        }
+        return (p, m * n0);
     }
 
     let dq0 = dqs[bi0];
@@ -1876,32 +1994,60 @@ fn skin_vertex_dqs_psd(
 
     // Analytical volume-preserving inguinal & gluteal PSD corrective:
     // prevents deep hip flexion (>60 deg) and abduction from pinching the groin crease,
-    // while smoothly attenuating to 0 across the anterior midline/extrusion collar so
-    // the shaft/vulva collar never pulls into lateral shark-fin wings.
+    // while keeping the anterior inguinal fold cleanly concave (NO pointed lateral wings
+    // in DeepSquat!).
     if w_pel > 0.04 && (w_tl > 0.04 || w_tr > 0.04) {
         let blend_l = 4.0 * w_pel * w_tl;
         let blend_r = 4.0 * w_pel * w_tr;
         let flex_drive = blend_l * hip_psd.flex_l * hip_psd.flex_l
             + blend_r * hip_psd.flex_r * hip_psd.flex_r;
         let abd_drive = blend_l * hip_psd.abduct_l + blend_r * hip_psd.abduct_r;
-        let lat_gate = smoothstep(0.034 * hip_psd.sc, 0.072 * hip_psd.sc, p0.x.abs());
-        if lat_gate > 1e-4 && flex_drive > 1e-4 && p0.y < hip_psd.hip_y + 0.06 * hip_psd.sc {
-            let ant = smoothstep(-0.015 * hip_psd.sc, 0.045 * hip_psd.sc, p0.z);
+        let lat_gate = smoothstep(0.048 * hip_psd.sc, 0.098 * hip_psd.sc, p0.x.abs());
+        if lat_gate > 1e-4 && flex_drive > 1e-4 && p0.y < hip_psd.hip_y + 0.05 * hip_psd.sc {
+            let ant = smoothstep(0.005 * hip_psd.sc, 0.055 * hip_psd.sc, p0.z);
             let post = smoothstep(0.015 * hip_psd.sc, -0.055 * hip_psd.sc, p0.z);
             let side_x = if p0.x >= 0.0 { 1.0 } else { -1.0 };
             let local_push = vec3(
-                side_x * 0.006 * ant * flex_drive,
-                0.008 * ant * flex_drive - 0.005 * post * flex_drive,
-                0.014 * ant * flex_drive - 0.008 * post * flex_drive,
+                side_x * 0.0015 * ant * flex_drive,
+                0.0032 * ant * flex_drive - 0.0045 * post * flex_drive,
+                0.0028 * ant * flex_drive - 0.0075 * post * flex_drive,
             ) * (hip_psd.sc * lat_gate);
             p += hip_psd.pelvis_q * local_push;
+        }
+        // Soft-tissue medial-thigh lateral compliance during hip flexion (`Run`/`DeepSquat`):
+        // gently yields the medial thigh-pelvis blend skirt outward around the midline so
+        // the scrotum clears cleanly on both MuscularMale and LeanMale without `-44%` crush!
+        let sym_flex = hip_psd.flex_l.min(hip_psd.flex_r);
+        let any_flex = hip_psd.flex_l.max(hip_psd.flex_r);
+        if any_flex > 0.20 && p0.y < hip_psd.hip_y - 0.080 * hip_psd.sc && p0.z > -0.075 * hip_psd.sc {
+            let ax = p0.x.abs();
+            let med_x = smoothstep(0.008 * hip_psd.sc, 0.019 * hip_psd.sc, ax)
+                * (1.0 - smoothstep(0.048 * hip_psd.sc, 0.082 * hip_psd.sc, ax));
+            let med_y = smoothstep(hip_psd.hip_y - 0.080 * hip_psd.sc, hip_psd.hip_y - 0.118 * hip_psd.sc, p0.y);
+            let med_z = smoothstep(-0.075 * hip_psd.sc, -0.012 * hip_psd.sc, p0.z);
+            let flex_side = if p0.x >= 0.0 { hip_psd.flex_l } else { hip_psd.flex_r };
+            let yield_amp = 0.004 * smoothstep(0.20, 0.85, flex_side)
+                + 0.013 * smoothstep(0.20, 0.85, sym_flex);
+            let med_drive = (blend_l + blend_r).min(1.0);
+            let w_med = med_x * med_y * med_z * med_drive;
+            if w_med > 1e-4 && yield_amp > 1e-5 {
+                let side_x = if p0.x >= 0.0 { 1.0 } else { -1.0 };
+                let local_yield = vec3(side_x * yield_amp * hip_psd.sc, 0.0, 0.0) * w_med;
+                p += hip_psd.pelvis_q * local_yield;
+            }
         }
         if lat_gate > 1e-4 && abd_drive > 1e-4 {
             let side_x = if p0.x >= 0.0 { 1.0 } else { -1.0 };
             let local_abd =
-                vec3(side_x * 0.004 * abd_drive, 0.004 * abd_drive, 0.0) * (hip_psd.sc * lat_gate);
+                vec3(side_x * 0.003 * abd_drive, 0.003 * abd_drive, 0.0) * (hip_psd.sc * lat_gate);
             p += hip_psd.pelvis_q * local_abd;
         }
+    }
+
+    // Apply identical smooth hanging-pelvic clearance PSD on multi-bone vertices too
+    // so there is ZERO discontinuity across the `ws[1] == 0.0` boundary!
+    if w_pel > 0.65 {
+        apply_hanging_pelvic_clearance_psd(p0, w_pel, hip_psd, &mut p);
     }
 
     (p, n)

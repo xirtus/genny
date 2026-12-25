@@ -16,12 +16,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use bevy_math::{Quat, Vec3, vec3};
+use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_physiology::{Activity, Bed, Physiology, Subject};
 use genny_pelvis::{PelvisPhysiologyPlugin, PelvisStimulus};
+use genny_v5::hip_muscles::HipPelvisMuscleRig;
+use genny_v5::pelvic_shading::{
+    PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
+    classify_pelvic_micro_zone, compute_cavity_ao, grade_pelvic_chromophores,
+    perturb_pelvic_micro_normal, shade_pelvic_fragment_detailed,
+};
 use genny_v5::{
     Archetype, BaseCage, BiophysicalChromophores, BuildOptions, BurleyDiffusionProfile,
-    GennyV5Basis, GrownHuman, HumanBone, HumanPose, SkinSurfaceMask, StrainSample,
-    SurfaceStrainSolver, measure_height, standard_pelvis_stress_poses,
+    GennyV5Basis, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind, StrainSample,
+    SurfaceStrainSolver, compute_smooth_normals, measure_height, standard_pelvis_stress_poses,
 };
 use image::{Rgb, RgbImage};
 
@@ -83,6 +90,175 @@ fn strain_color(sample: &StrainSample) -> [f32; 3] {
     }
 }
 
+struct ProofShadingInputs {
+    cavity_ao: Vec<f32>,
+    zones: Vec<PelvicMicroZone>,
+    albedo: Vec<[f32; 3]>,
+    roughness: Vec<f32>,
+    moisture: Vec<f32>,
+    thickness: Vec<f32>,
+    flush: Vec<f32>,
+    dartos_tone: f32,
+    pf_tone: f32,
+    scrotal_center: Vec3,
+    anal_center: Vec3,
+}
+
+impl ProofShadingInputs {
+    fn build(
+        human: &GrownHuman,
+        pos: &[Vec3],
+        nrm: &[Vec3],
+        kind: PelvicAnatomyKind,
+        drive: &PelvicTissueDrive,
+        fitzpatrick_type: u8,
+    ) -> Self {
+        let nv = human.rest_positions.len();
+        let h_m = measure_height(&human.rest_positions).unwrap_or(1.72).max(1.2);
+        let sc = h_m / 1.72;
+        let hip_y = human.rest_heads[HumanBone::Pelvis as usize].y;
+        let crotch_y = (hip_y - 0.095 * sc).clamp(0.42 * h_m, 0.52 * h_m);
+
+        let mut cavity_ao = compute_cavity_ao(pos, nrm, &human.indices);
+
+        let zone_table = [
+            (
+                PelvicMicroZone::DrySkin,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::DrySkin, drive),
+            ),
+            (
+                PelvicMicroZone::MonsFollicle,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::MonsFollicle, drive),
+            ),
+            (
+                PelvicMicroZone::LabiaMajora,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::LabiaMajora, drive),
+            ),
+            (
+                PelvicMicroZone::LabiaMinoraMucosa,
+                grade_pelvic_chromophores(
+                    fitzpatrick_type,
+                    PelvicMicroZone::LabiaMinoraMucosa,
+                    drive,
+                ),
+            ),
+            (
+                PelvicMicroZone::GlansCorona,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::GlansCorona, drive),
+            ),
+            (
+                PelvicMicroZone::ScrotalRugae,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::ScrotalRugae, drive),
+            ),
+            (
+                PelvicMicroZone::PerinealRaphe,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::PerinealRaphe, drive),
+            ),
+            (
+                PelvicMicroZone::AnalRosette,
+                grade_pelvic_chromophores(fitzpatrick_type, PelvicMicroZone::AnalRosette, drive),
+            ),
+        ];
+        let zonal_for = |z: PelvicMicroZone| {
+            zone_table
+                .iter()
+                .find(|(k, _)| *k == z)
+                .map(|(_, m)| *m)
+                .unwrap_or(zone_table[0].1)
+        };
+
+        let mut zones = Vec::with_capacity(nv);
+        let mut albedo = Vec::with_capacity(nv);
+        let mut roughness = Vec::with_capacity(nv);
+        let mut moisture = Vec::with_capacity(nv);
+        let mut thickness = Vec::with_capacity(nv);
+        let mut flush = Vec::with_capacity(nv);
+        let mut scro_sum = Vec3::ZERO;
+        let mut scro_cnt = 0usize;
+        let mut anal_sum = Vec3::ZERO;
+        let mut anal_cnt = 0usize;
+
+        for vi in 0..nv {
+            let rp = human.rest_positions[vi];
+            let mask = human.skin_masks.get(vi).copied().unwrap_or_default();
+            let col = human.colors.get(vi).copied().unwrap_or([0.58, 0.39, 0.30]);
+            let mut z = classify_pelvic_micro_zone(rp, &mask, kind, h_m, crotch_y);
+            if z == PelvicMicroZone::ScrotalRugae {
+                let pelvis_dom = human
+                    .bones
+                    .get(vi)
+                    .zip(human.weights.get(vi))
+                    .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.55);
+                if !pelvis_dom {
+                    z = PelvicMicroZone::DrySkin;
+                }
+            }
+            if matches!(z, PelvicMicroZone::DrySkin | PelvicMicroZone::MonsFollicle) {
+                let raw_c = cavity_ao[vi];
+                let t = ((raw_c - 0.24) / (0.86 - 0.24)).clamp(0.0, 1.0);
+                cavity_ao[vi] = raw_c * (t * t * (3.0 - 2.0 * t));
+            }
+            let zm = zonal_for(z);
+
+            if z == PelvicMicroZone::ScrotalRugae {
+                scro_sum += rp;
+                scro_cnt += 1;
+            } else if z == PelvicMicroZone::AnalRosette {
+                anal_sum += rp;
+                anal_cnt += 1;
+            }
+
+            let alb = [
+                (0.58 * col[0] + 0.42 * zm.albedo_rgb[0]).clamp(0.01, 0.98),
+                (0.58 * col[1] + 0.42 * zm.albedo_rgb[1]).clamp(0.01, 0.98),
+                (0.58 * col[2] + 0.42 * zm.albedo_rgb[2]).clamp(0.01, 0.98),
+            ];
+            let rgh = (0.55 * mask.roughness + 0.45 * zm.roughness).clamp(0.12, 0.95);
+            let mst = if z == PelvicMicroZone::DrySkin || z == PelvicMicroZone::MonsFollicle {
+                (0.50 * mask.moisture + 0.50 * zm.moisture).clamp(0.0, 0.08)
+            } else {
+                (0.55 * mask.moisture + 0.45 * zm.moisture).clamp(0.0, 1.0)
+            };
+            let fls = (0.55 * mask.flush + 0.45 * zm.flush).clamp(0.0, 1.0);
+
+            zones.push(z);
+            albedo.push(alb);
+            roughness.push(rgh);
+            moisture.push(mst);
+            thickness.push(zm.thickness_norm);
+            flush.push(fls);
+        }
+
+        let d_san = drive.sanitized();
+        let dartos_tone = (0.18 + 0.28 * d_san.engorgement + 0.62 * d_san.pelvic_floor_tone)
+            .clamp(0.0, 1.0);
+        let scrotal_center = if scro_cnt > 0 {
+            scro_sum / scro_cnt as f32
+        } else {
+            vec3(0.0, crotch_y - 0.045 * sc, 0.035 * sc)
+        };
+        let anal_center = if anal_cnt > 0 {
+            anal_sum / anal_cnt as f32
+        } else {
+            vec3(0.0, crotch_y - 0.005 * sc, -0.052 * sc)
+        };
+
+        Self {
+            cavity_ao,
+            zones,
+            albedo,
+            roughness,
+            moisture,
+            thickness,
+            flush,
+            dartos_tone,
+            pf_tone: d_san.pelvic_floor_tone,
+            scrotal_center,
+            anal_center,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_v5_tile(
     img: &mut RgbImage,
@@ -90,9 +266,9 @@ fn render_v5_tile(
     oy: usize,
     size: usize,
     pos: &[Vec3],
+    rest_pos: &[Vec3],
     nrm: &[Vec3],
-    colors: &[[f32; 3]],
-    skin_masks: &[SkinSurfaceMask],
+    shading: &ProofShadingInputs,
     indices: &[u32],
     strain_lookup: Option<&HashMap<usize, StrainSample>>,
     burley: &BurleyDiffusionProfile,
@@ -108,17 +284,9 @@ fn render_v5_tile(
     let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
     let up = right.cross(fwd).normalize_or(Vec3::Y);
     let view_dir = -fwd;
-    let key = (right * 0.42 + up * 0.58 + view_dir * 0.69).normalize();
-    let fill = (-right * 0.58 + up * 0.24 + view_dir * 0.34).normalize();
-    let rim = (-right * 0.35 + up * 0.48 - view_dir * 0.42).normalize();
-    let half_key = (key + view_dir).normalize();
+    let lights = PelvicLightRig::studio_for_camera(right, up, view_dir);
     let scale = size as f32 / span_m;
     let half = size as f32 * 0.5;
-    let inv_burley_albedo = [
-        1.0 / burley.albedo_rgb[0].max(0.05),
-        1.0 / burley.albedo_rgb[1].max(0.05),
-        1.0 / burley.albedo_rgb[2].max(0.05),
-    ];
 
     let proj: Vec<[f32; 3]> = pos
         .iter()
@@ -142,18 +310,42 @@ fn render_v5_tile(
         let y0 = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize;
         let y1 = p0[1].max(p1[1]).max(p2[1]).ceil().min((size - 1) as f32) as usize;
 
+        let geo_n = (pos[i1] - pos[i0]).cross(pos[i2] - pos[i0]);
+        if geo_n.dot(view_dir) <= 0.0 {
+            continue;
+        }
+
         let (n0, n1, n2) = (nrm[i0], nrm[i1], nrm[i2]);
+        let (r0, r1, r2) = (rest_pos[i0], rest_pos[i1], rest_pos[i2]);
         let color_of = |vi: usize| -> [f32; 3] {
             if let Some(smap) = strain_lookup {
                 smap.get(&vi).map_or([0.42, 0.44, 0.48], strain_color)
             } else {
-                colors[vi]
+                shading.albedo[vi]
             }
         };
         let (c0, c1, c2) = (color_of(i0), color_of(i1), color_of(i2));
-        let m0 = skin_masks.get(i0).copied().unwrap_or_default();
-        let m1 = skin_masks.get(i1).copied().unwrap_or_default();
-        let m2 = skin_masks.get(i2).copied().unwrap_or_default();
+        let (cav0, cav1, cav2) = (
+            shading.cavity_ao[i0],
+            shading.cavity_ao[i1],
+            shading.cavity_ao[i2],
+        );
+        let (rg0, rg1, rg2) = (
+            shading.roughness[i0],
+            shading.roughness[i1],
+            shading.roughness[i2],
+        );
+        let (ms0, ms1, ms2) = (
+            shading.moisture[i0],
+            shading.moisture[i1],
+            shading.moisture[i2],
+        );
+        let (th0, th1, th2) = (
+            shading.thickness[i0],
+            shading.thickness[i1],
+            shading.thickness[i2],
+        );
+        let (fl0, fl1, fl2) = (shading.flush[i0], shading.flush[i1], shading.flush[i2]);
 
         for y in y0..=y1 {
             let py = y as f32 + 0.5;
@@ -171,10 +363,15 @@ fn render_v5_tile(
                     continue;
                 }
                 zbuf[idx] = z;
-                let mut n = (n0 * w0 + n1 * w1 + n2 * w2).normalize_or(Vec3::Y);
-                if n.dot(view_dir) < 0.0 {
-                    n = -n;
-                }
+
+                let n_raw = (n0 * w0 + n1 * w1 + n2 * w2).normalize_or(Vec3::Y);
+                let raw_ndv = n_raw.dot(view_dir);
+                let grazing_back = raw_ndv <= 0.02;
+                let n_oriented = if raw_ndv < 0.04 {
+                    (n_raw + view_dir * (0.04 - raw_ndv)).normalize_or(view_dir)
+                } else {
+                    n_raw
+                };
                 let base = [
                     c0[0] * w0 + c1[0] * w1 + c2[0] * w2,
                     c0[1] * w0 + c1[1] * w1 + c2[1] * w2,
@@ -182,50 +379,64 @@ fn render_v5_tile(
                 ];
 
                 let col = if strain_lookup.is_some() {
-                    let ndl = n.dot(key).max(0.0);
-                    let lit = 0.28 + 0.58 * ndl + 0.18 * n.dot(fill).max(0.0);
+                    let ndl = n_oriented.dot(lights.key_dir).max(0.0);
+                    let cav = (cav0 * w0 + cav1 * w1 + cav2 * w2).clamp(0.0, 0.96);
+                    let lit = (0.28 + 0.58 * ndl + 0.18 * n_oriented.dot(lights.fill_dir).max(0.0))
+                        * (1.0 - 0.35 * cav);
                     [base[0] * lit, base[1] * lit, base[2] * lit]
                 } else {
-                    // Localized per-vertex moisture, roughness, flush & Burley spectral SSS
-                    // so wet sheen concentrates on mucosal/vestibular tissue while dry thighs stay soft matte.
-                    let v_moist = (m0.moisture * w0 + m1.moisture * w1 + m2.moisture * w2).clamp(0.0, 1.0);
-                    let v_rough = (m0.roughness * w0 + m1.roughness * w1 + m2.roughness * w2).clamp(0.12, 0.95);
-                    let v_flush = (m0.flush * w0 + m1.flush * w1 + m2.flush * w2).clamp(0.0, 1.0);
-                    let v_cav = (m0.microcavity * w0 + m1.microcavity * w1 + m2.microcavity * w2).clamp(0.0, 0.5);
+                    let dom_vi = if w0 >= w1 && w0 >= w2 {
+                        i0
+                    } else if w1 >= w2 {
+                        i1
+                    } else {
+                        i2
+                    };
+                    let zone = shading.zones[dom_vi];
+                    let n_shaded = if grazing_back {
+                        n_oriented
+                    } else {
+                        let frag_rest = r0 * w0 + r1 * w1 + r2 * w2;
+                        let anatomy_center = match zone {
+                            PelvicMicroZone::AnalRosette => shading.anal_center,
+                            PelvicMicroZone::ScrotalRugae => shading.scrotal_center,
+                            _ => Vec3::ZERO,
+                        };
+                        let mp = PelvicMicroNormalParams {
+                            dartos_tone: shading.dartos_tone,
+                            pf_tone: shading.pf_tone,
+                            strength: 1.0,
+                            anatomy_center,
+                        };
+                        perturb_pelvic_micro_normal(frag_rest, n_oriented, zone, &mp)
+                    };
 
-                    let ndl_signed = n.dot(key);
-                    let fill_ndl = n.dot(fill).max(0.0);
-                    let rim_ndl = n.dot(rim).max(0.0);
-                    let ndv = n.dot(view_dir).clamp(0.0, 1.0);
+                    let frag_in = PelvicFragmentInput {
+                        normal: n_shaded,
+                        view_dir,
+                        albedo_rgb: base,
+                        roughness: (rg0 * w0 + rg1 * w1 + rg2 * w2).clamp(0.12, 0.95),
+                        moisture: (ms0 * w0 + ms1 * w1 + ms2 * w2).clamp(0.0, 1.0),
+                        cavity: (cav0 * w0 + cav1 * w1 + cav2 * w2).clamp(0.0, 0.96),
+                        thickness_norm: (th0 * w0 + th1 * w1 + th2 * w2).clamp(0.10, 1.0),
+                        flush: (fl0 * w0 + fl1 * w1 + fl2 * w2).clamp(0.0, 1.0),
+                    };
+                    let br = shade_pelvic_fragment_detailed(&frag_in, &lights, burley);
 
-                    let flush_excess = ((v_flush - 0.14) / 0.86).clamp(0.0, 1.0);
-                    let thickness = (0.76 - 0.42 * flush_excess).clamp(0.28, 0.85);
-                    let sss_wrap = burley.subsurface_wrap_rgb(ndl_signed, thickness);
-                    let ao = 1.0 - 0.18 * v_cav;
-                    let hemi = 0.15 + 0.05 * n.y.clamp(-1.0, 1.0);
-
-                    let flushed_albedo = [
-                        (base[0] * (1.0 + 0.06 * flush_excess)).clamp(0.0, 1.0),
-                        (base[1] * (1.0 - 0.14 * flush_excess)).clamp(0.0, 1.0),
-                        (base[2] * (1.0 - 0.11 * flush_excess)).clamp(0.0, 1.0),
-                    ];
-
-                    let wet = ((v_moist - 0.12) / 0.88).clamp(0.0, 1.0);
-                    let ndh = n.dot(half_key).max(0.0);
-                    let f0 = 0.02 + 0.03 * wet;
-                    let fresnel = f0 + (1.0 - f0) * (1.0 - ndv).powi(5);
-                    let dry_spec = ndh.powf(12.0) * 0.016 * (1.0 - v_rough).max(0.10);
-                    let wet_pow = 36.0 + 130.0 * wet * (1.0 - v_rough).clamp(0.15, 0.90);
-                    let wet_spec = ndh.powf(wet_pow) * (0.34 * wet * (0.40 + 0.60 * fresnel));
-                    let spec = dry_spec + wet_spec;
-
-                    let mut out = [0.0f32; 3];
-                    for ch_i in 0..3 {
-                        let sss_key = (sss_wrap[ch_i] * inv_burley_albedo[ch_i]).clamp(0.0, 1.35);
-                        let irr = (hemi + 0.72 * sss_key + 0.20 * fill_ndl + 0.06 * rim_ndl) * ao;
-                        out[ch_i] = flushed_albedo[ch_i] * irr + spec;
-                    }
-                    out
+                    let spec_scale = if grazing_back {
+                        0.02
+                    } else {
+                        let t = ((raw_ndv - 0.04) / 0.18).clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    };
+                    [
+                        br.diffuse_rgb[0]
+                            + (br.spec_lobe1_rgb[0] + br.spec_lobe2_rgb[0]) * spec_scale,
+                        br.diffuse_rgb[1]
+                            + (br.spec_lobe1_rgb[1] + br.spec_lobe2_rgb[1]) * spec_scale,
+                        br.diffuse_rgb[2]
+                            + (br.spec_lobe1_rgb[2] + br.spec_lobe2_rgb[2]) * spec_scale,
+                    ]
                 };
 
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
@@ -240,10 +451,10 @@ fn render_v5_tile(
 }
 
 fn abduct_arms_clear(pose: &mut HumanPose) {
-    pose.local_rot[HumanBone::UpperArmL as usize] = Quat::from_rotation_z(0.62);
-    pose.local_rot[HumanBone::UpperArmR as usize] = Quat::from_rotation_z(-0.62);
-    pose.local_rot[HumanBone::ForearmL as usize] = Quat::from_rotation_x(-0.25);
-    pose.local_rot[HumanBone::ForearmR as usize] = Quat::from_rotation_x(-0.25);
+    pose.local_rot[HumanBone::UpperArmL as usize] = Quat::from_rotation_z(0.82);
+    pose.local_rot[HumanBone::UpperArmR as usize] = Quat::from_rotation_z(-0.82);
+    pose.local_rot[HumanBone::ForearmL as usize] = Quat::from_rotation_x(-0.22);
+    pose.local_rot[HumanBone::ForearmR as usize] = Quat::from_rotation_x(-0.22);
 }
 
 fn make_inspect_pose() -> HumanPose {
@@ -332,8 +543,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .iter()
     .enumerate()
     {
+        let kind = arch.default_pelvic_kind();
+        let mut hip_muscles_opt: Option<HipPelvisMuscleRig> = None;
         for (col, (dname, drv)) in drives.iter().enumerate() {
             let human = basis.build_archetype(cage, *arch, true, drv, &opts);
+            let hip_muscles = hip_muscles_opt
+                .get_or_insert_with(|| HipPelvisMuscleRig::build(&human, 1.0));
             let bnd = count_boundary_edges(&human.indices);
             if col == 0 {
                 println!(
@@ -343,7 +558,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bnd
                 );
             }
-            let (p_pos, p_nrm) = human.posed(&inspect_pose);
+            let (mut p_pos, mut p_nrm) = human.posed(&inspect_pose);
+            let _ = hip_muscles.apply_hip_muscles_into(
+                &inspect_pose,
+                &human.rest_heads,
+                &human.parents,
+                drv.pelvic_floor_tone,
+                &mut p_pos,
+                &p_nrm,
+            );
+            p_nrm = compute_smooth_normals(&p_pos, &human.indices);
+            let p_shading = ProofShadingInputs::build(&human, &p_pos, &p_nrm, kind, drv, 2);
             let cen = find_pelvis_center(&p_pos, &human.rest_positions);
             let span = if row == 0 { 0.25 } else { 0.30 };
             render_v5_tile(
@@ -352,9 +577,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pad + row * (tile + pad),
                 tile,
                 &p_pos,
+                &human.rest_positions,
                 &p_nrm,
-                &human.colors,
-                &human.skin_masks,
+                &p_shading,
                 &human.indices,
                 None,
                 &burley,
@@ -365,7 +590,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             if col == 2 {
                 // Multi-angle close-up sheet: Front, 3/4 Grazing, Inferior/Perineal, Lateral (unobstructed!).
-                let (lat_pos, lat_nrm) = human.posed(&lateral_pose);
+                let (mut lat_pos, mut lat_nrm) = human.posed(&lateral_pose);
+                let _ = hip_muscles.apply_hip_muscles_into(
+                    &lateral_pose,
+                    &human.rest_heads,
+                    &human.parents,
+                    drv.pelvic_floor_tone,
+                    &mut lat_pos,
+                    &lat_nrm,
+                );
+                lat_nrm = compute_smooth_normals(&lat_pos, &human.indices);
+                let lat_shading =
+                    ProofShadingInputs::build(&human, &lat_pos, &lat_nrm, kind, drv, 2);
                 let lat_cen = find_pelvis_center(&lat_pos, &human.rest_positions);
                 let base_span = if row == 0 { 0.24 } else { 0.31 };
                 let angles: [(f32, f32, f32, bool, Vec3); 4] = [
@@ -393,10 +629,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                 ];
                 for (ac, &(yaw, apitch, aspan, use_lat, cen_off)) in angles.iter().enumerate() {
-                    let (rp, rn, rc) = if use_lat {
-                        (&lat_pos, &lat_nrm, lat_cen + cen_off)
+                    let (rp, rn, rsh, rc) = if use_lat {
+                        (&lat_pos, &lat_nrm, &lat_shading, lat_cen + cen_off)
                     } else {
-                        (&p_pos, &p_nrm, cen + cen_off)
+                        (&p_pos, &p_nrm, &p_shading, cen + cen_off)
                     };
                     render_v5_tile(
                         &mut multiangle_sheet,
@@ -404,9 +640,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pad + row * (tile + pad),
                         tile,
                         rp,
+                        &human.rest_positions,
                         rn,
-                        &human.colors,
-                        &human.skin_masks,
+                        rsh,
                         &human.indices,
                         None,
                         &burley,
@@ -432,7 +668,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("Male", Archetype::MuscularMale, -10.0f32, "v5_pelvis_rigged_male.png"),
     ] {
         println!("\n=== Watertight genny-v5 {label} Extreme-Pose Rigging & Cauchy-Green Strain ===");
+        let kind = arch.default_pelvic_kind();
+        let rest_h = basis.build_archetype(cage, arch, true, &d_rest, &opts);
         let human = basis.build_archetype(cage, arch, true, &d_peak, &opts);
+        let hip_muscles = HipPelvisMuscleRig::build(&rest_h, 1.0);
         let roi = build_pelvis_roi(&human);
         let solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi);
         let mut samples = vec![StrainSample::default(); solver.roi_vertex_count()];
@@ -446,7 +685,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (ci, (pname, pose)) in poses.iter().enumerate() {
             let mut render_pose = pose.clone();
             abduct_arms_clear(&mut render_pose);
-            let (p_pos, p_nrm) = human.posed(&render_pose);
+            let (mut p_pos, mut p_nrm) = human.posed(&render_pose);
+            let pose_pf_tone = if *pname == "Idle" {
+                0.85
+            } else if *pname == "DeepSquat" || *pname == "HighLegLift" {
+                0.35
+            } else {
+                0.20
+            };
+            let _ = hip_muscles.apply_hip_muscles_into(
+                &render_pose,
+                &human.rest_heads,
+                &human.parents,
+                pose_pf_tone,
+                &mut p_pos,
+                &p_nrm,
+            );
+            p_nrm = compute_smooth_normals(&p_pos, &human.indices);
+            let pose_shading = ProofShadingInputs::build(&human, &p_pos, &p_nrm, kind, &d_peak, 2);
+
             solver.solve_into(&p_pos, &mut samples);
             let mut min_s = f32::INFINITY;
             let mut max_s = 0.0f32;
@@ -479,9 +736,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pad,
                 tile,
                 &p_pos,
+                &human.rest_positions,
                 &p_nrm,
-                &human.colors,
-                &human.skin_masks,
+                &pose_shading,
                 &human.indices,
                 None,
                 &burley,
@@ -496,9 +753,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 2 * pad + tile,
                 tile,
                 &p_pos,
+                &human.rest_positions,
                 &p_nrm,
-                &human.colors,
-                &human.skin_masks,
+                &pose_shading,
                 &human.indices,
                 Some(&lookup),
                 &burley,

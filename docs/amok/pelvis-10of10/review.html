@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Genny v5 10/10 Full-Accuracy Anatomy, Musculature &amp; Micro-Rig Review</title>
+  <style>
+    :root {
+      --bg: #0a0b0f; --surface: #12141c; --surface-2: #181b26; --border: #262a3a;
+      --text: #eef0f6; --muted: #98a0b8; --gold: #e5b85b; --gold-dim: rgba(229,184,91,0.14);
+      --cyan: #5ce1e6; --green: #4ade80; --radius: 14px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--sans); color: var(--text); line-height: 1.55;
+      background: radial-gradient(900px 420px at 12% -5%, rgba(229,184,91,0.13), transparent 60%),
+                  radial-gradient(760px 400px at 90% 0%, rgba(92,225,230,0.10), transparent 60%), var(--bg);
+    }
+    .wrap { max-width: 1260px; margin: 0 auto; padding: 36px 24px 80px; }
+    .hero {
+      padding: 36px; border: 1px solid var(--border); border-radius: 20px; margin-bottom: 28px;
+      background: linear-gradient(145deg, rgba(24,27,38,0.95), rgba(14,16,23,0.98));
+      box-shadow: 0 24px 70px rgba(0,0,0,0.45);
+    }
+    .eyebrow {
+      display: inline-flex; padding: 4px 12px; border-radius: 999px; font: 600 12px/1.4 var(--mono);
+      letter-spacing: 0.08em; text-transform: uppercase; color: var(--gold);
+      background: var(--gold-dim); border: 1px solid rgba(229,184,91,0.35); margin-bottom: 14px;
+    }
+    h1 { margin: 0 0 10px; font-size: clamp(28px, 4vw, 44px); letter-spacing: -0.025em; line-height: 1.1; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 16.5px; max-width: 82ch; }
+    .kpis { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); margin-bottom: 32px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; }
+    .kpi .label { font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .kpi .val { font-size: 28px; font-weight: 700; margin: 8px 0 4px; }
+    .kpi .val.gold { color: var(--gold); } .kpi .val.cyan { color: var(--cyan); } .kpi .val.green { color: var(--green); }
+    .kpi .note { font-size: 12.5px; color: var(--muted); }
+    section { margin-bottom: 38px; }
+    h2 { display: flex; align-items: center; gap: 10px; font-size: 21px; margin: 0 0 14px; }
+    h2 .tag { font: 600 11px/1 var(--mono); padding: 4px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: var(--gold); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(38,42,58,0.75); }
+    th { font: 600 11px/1.2 var(--mono); text-transform: uppercase; color: var(--muted); letter-spacing: 0.06em; }
+    code { font-family: var(--mono); font-size: 12.5px; background: var(--surface-2); padding: 2px 6px; border-radius: 5px; color: var(--cyan); }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font: 600 11px/1.4 var(--mono); }
+    .pass { background: rgba(74,222,128,0.14); color: var(--green); border: 1px solid rgba(74,222,128,0.35); }
+    .gold-b { background: var(--gold-dim); color: var(--gold); border: 1px solid rgba(229,184,91,0.35); }
+    .gallery { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
+    .gallery .wide { grid-column: 1 / -1; }
+    figure { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+    figure img { width: 100%; display: block; cursor: zoom-in; }
+    figcaption { padding: 12px 16px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--border); }
+    figcaption strong { color: var(--text); }
+    .modal { display: none; position: fixed; inset: 0; background: rgba(6,7,10,0.92); z-index: 99; align-items: center; justify-content: center; padding: 24px; }
+    .modal.open { display: flex; }
+    .modal img { max-width: 96vw; max-height: 92vh; border-radius: 10px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="eyebrow">Wave A + Wave B · gaps-auditor → cynic → moonshot → amok → kintsugi → gaps-auditor → moonshot → megawave → amok → kintsugi</div>
+    <h1>Genny v5 Full-Accuracy Pelvic Anatomy, Musculature &amp; Micro-Rig</h1>
+    <p class="subtitle">
+      Replaced coarse 28-quad Female heightfield sculpting and detached 6-gon Male pegs with 100% all-quad 1-to-3 urogenital topology (<code>M1</code>), 10-joint-per-sex articulated <code>PelvicMicroRig</code> + 31-joint GLB (<code>M2</code>), 18-element surrounding <code>HipPelvisMuscleRig</code> (<code>M3</code>), geometric Crease AO + Dual-Lobe GGX + Dartos Rugae micro-shading (<code>M4</code>), and <code>qa-pelvis --fidelity --strict</code> (<code>M5</code>).
+    </p>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="label">Fidelity + Strict QA</div><div class="val green">100% PASS</div><div class="note">14/14 poses · 0 bnd · 0 inv · 0 self-ix · ≤62.0°</div></div>
+    <div class="kpi"><div class="label">All-Quad Topology</div><div class="val gold">M1 Builtin CSR</div><div class="note">32-gon shaft · 40-gon sac · 34.8mm recessed introitus</div></div>
+    <div class="kpi"><div class="label">10-Joint Micro-Rig</div><div class="val cyan">17–20 µs</div><div class="note">0 allocs · cremaster 16-18mm · prepuce 15.2mm · 31j GLB</div></div>
+    <div class="kpi"><div class="label">18-Element Hip Muscles</div><div class="val cyan">2.9 µs</div><div class="note">0 allocs · glut +6.3mm · RF +6.5mm · ing -3.3mm</div></div>
+    <div class="kpi"><div class="label">Geometric Crease AO</div><div class="val gold">0.836 F / 0.741 M</div><div class="note">Dual-Lobe GGX · dartos rugae · zero clay glare</div></div>
+    <div class="kpi"><div class="label">Female Build Speed</div><div class="val green">191ms → 15.9ms</div><div class="note">12× faster via FastSubdStencil::builtin_female()</div></div>
+  </div>
+
+  <section>
+    <h2><span class="tag">6/10 → 10/10</span> Five Moonshot Breakthroughs Verified Live</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>Bet</th><th>System</th><th>Before (6/10 Baseline)</th><th>After (Wave A + Wave B Final)</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td><code>M1</code></td><td>All-Quad Urogenital Topology + Builtin CSR</td><td>28 coarse quads / blurry pink smudge (F); detached 6-gon pegs + 4.66 cm gap + DeepSquat wings (M)</td><td>1-to-3 all-quad <code>6×15</code> sagittal Female (<code>34.8mm</code> introitus, radial anus, nested hood) + <code>6×12</code> Male (32-gon triple-cyl shaft, 0cm web, 40-gon teardrop sac); <code>builtin_female()</code> 12× build speedup</td><td><span class="badge pass">0 inv · 0 self-ix · ≤62°</span></td></tr>
+          <tr><td><code>M2</code></td><td><code>PelvicMicroRig</code> + 31-Joint GLB + Live Parity</td><td>Rigid 1-bone Pelvis lock; 43.95 mm linear Male parity error; 0 active collision callers</td><td>10 micro-joints/sex (<code>17–20 µs</code>, 0 allocs), PF bulbospongiosus pulse (<code>68.8°→86.9°</code>), prepuce roll <code>15.2mm</code>, cremaster <code>16–18mm</code>, Wiggy sway, Male parity <code>1.0–1.9mm</code>, 31-joint GLB</td><td><span class="badge pass">7/7 GLB · 6/6 Live</span></td></tr>
+          <tr><td><code>M3</code></td><td><code>HipPelvisMuscleRig</code> (18 Elements)</td><td>Pure passive DQS rubber-sheet hips/glutes/thighs</td><td>Glute max/med, rectus abd, ext oblique, inguinal furrow, sartorius, rectus femoris, adductor/gracilis (<code>2.9 µs</code>, 0 allocs; <code>+6.3mm</code> glute, <code>+6.5mm</code> RF, <code>-3.3mm</code> ing, <code>0.894</code> abd labial spread)</td><td><span class="badge pass">2/2 PASS · 0 inv</span></td></tr>
+          <tr><td><code>M4</code></td><td><code>pelvic_shading.rs</code> Crease AO &amp; GGX</td><td>Fake <code>1-0.15|n.y|</code> cavity, Blinn Phong, neon salmon glans, pale DeepSquat diamonds</td><td>Geometric multi-ring horizon + curvature Crease AO (<code>0.836 F / 0.741 M</code>), Dual-Lobe GGX (dry thigh <code>0.009</code> vs wet clearcoat <code>1.50</code>), dartos rugae (<code>14°→26.5°</code>), Fitzpatrick I–VI chromophores</td><td><span class="badge gold-b">3/3 PASS · Photo</span></td></tr>
+          <tr><td><code>M5</code></td><td><code>qa-pelvis --fidelity --strict</code> CLI</td><td>No anatomical landmark or muscle verification</td><td>Full landmark/muscle/AO fidelity gate + 5 HUD-labeled PNG sheets + <code>qa_pelvis_report.json</code></td><td><span class="badge pass">EXIT=0</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="tag">VISUAL PROOF</span> All 5 Final Integrated Proof Sheets (Click to Zoom)</h2>
+    <div class="gallery">
+      <figure>
+        <img src="./assets/qa_pelvis_multiangle.png" alt="4-Angle Unoccluded Close-ups" onclick="zoom(this.src)" />
+        <figcaption><strong>4-Angle Close-Up Sheet (M1 All-Quad + M4 Crease AO / Dual-Lobe GGX / Dartos Rugae):</strong> Crisp labia majora/sulcus/minora, nested clitoral hood, deep recessed introitus &amp; radial anal rosette; continuous penoscrotal web, 32-gon triple-cylinder shaft, Beer-Lambert glans clearcoat &amp; textured asymmetric teardrop scrotum.</figcaption>
+      </figure>
+      <figure>
+        <img src="./assets/qa_pelvis_physiology_sweep.png" alt="4-Stage Physiology Sweep" onclick="zoom(this.src)" />
+        <figcaption><strong>4-Stage Closed-Loop Physiology Sweep:</strong> <code>Rest → MidArousal → PeakPlateau → PFContract</code> showing labial plumping, vestibular wetness, <code>+11.9 mm</code> levator-ani perineal lift, and <code>+23.3 mm</code> Male cremasteric sac lift + dartos rugae tightening.</figcaption>
+      </figure>
+      <figure>
+        <img src="./assets/qa_pelvis_rigged_female.png" alt="Female 6-Pose Rigging & Strain" onclick="zoom(this.src)" />
+        <figcaption><strong>Female 6-Pose DQS+PSD + M3 Muscles &amp; Strain:</strong> <code>inv=0</code>, <code>ix=0</code>, <code>dih=57°–58°</code>, Walk stretch <code>[0.58..1.52]</code>, zero pale DeepSquat gluteal diamonds.</figcaption>
+      </figure>
+      <figure>
+        <img src="./assets/qa_pelvis_rigged_male.png" alt="Male 6-Pose Rigging & Strain" onclick="zoom(this.src)" />
+        <figcaption><strong>Male 6-Pose DQS+PSD + M3 Muscles &amp; Strain:</strong> <code>inv=0</code>, <code>ix=0</code>, <code>dih=62°</code>, Walk stretch <code>[0.63..1.47]</code>, zero DeepSquat wings, cradle-glide scrotum clearance.</figcaption>
+      </figure>
+      <figure class="wide">
+        <img src="./assets/qa_pelvis_muscles_sheet.png" alt="Surrounding Hip, Glute, Thigh & Inguinal Muscle Sheet" onclick="zoom(this.src)" />
+        <figcaption><strong>New 5th Sheet — <code>HipPelvisMuscleRig</code> (18 Elements, <code>2.9 µs</code>) Activation &amp; Surface Relief:</strong> Live <code>gluteus_maximus</code> (<code>+6.0–6.3 mm</code>), <code>rectus_femoris</code> (<code>+5.7–6.5 mm</code>), crisp <code>inguinal_ligament</code> furrow (<code>-3.2–3.3 mm</code>), and <code>adductor_longus/gracilis</code> medial cords driving <code>0.894</code> labial spread on <code>WideAbduction</code>.</figcaption>
+      </figure>
+    </div>
+  </section>
+</div>
+<div class="modal" id="m" onclick="this.classList.remove('open')"><img id="mi" src="" alt="Zoom" /></div>
+<script>function zoom(s){document.getElementById('mi').src=s;document.getElementById('m').classList.add('open');}</script>
+</body>
+</html>

@@ -1,0 +1,147 @@
+{
+  "strict": true,
+  "fidelity": true,
+  "watertight_pass": true,
+  "strict_pass": true,
+  "fidelity_pass": true,
+  "physiology_peak": {
+    "heart_bpm": 76.477,
+    "cvp": 1.866,
+    "ventilation": 6.776,
+    "other_flow_l_min": 1.381,
+    "engorgement": 0.8622,
+    "moisture": 0.8554,
+    "color_shift": 0.8857,
+    "pelvic_floor_tone": 0.9981
+  },
+  "archetypes": [
+    {
+      "sex": "Female",
+      "archetype": "slim_athletic_female",
+      "vertices": 43086,
+      "triangles": 86168,
+      "boundary_edges": 0,
+      "non_manifold_edges": 0,
+      "fidelity": {
+        "crease_ao_contrast": 0.8365,
+        "sulcus_ao_p98": 0.8365,
+        "ridge_ao_p25": 0.0000,
+        "shaft_glans_length_mm": 0.00,
+        "corona_overhang_ratio": 0.000,
+        "scrotal_width_mm": 0.00,
+        "scrotal_lr_asymmetry_mm": 0.00,
+        "cremaster_lift_mm": 0.00,
+        "majora_relief_mm": 21.37,
+        "introitus_recess_depth_mm": 34.84,
+        "pf_lift_displacement_mm": 11.89,
+        "thigh_abduction_labial_spread": 0.8942,
+        "gluteus_maximus_bulge_mm": 5.98,
+        "rectus_femoris_bulge_mm": 5.71,
+        "inguinal_furrow_mm": 3.20,
+        "adductor_cord_mm": 3.50,
+        "hip_muscle_p50_us": 2.791,
+        "strict_fidelity_pass": true
+      },
+      "pelvic_live_driver": {
+        "roi_verts": 1025,
+        "mucosa_verts": 389,
+        "min_us": 2.042,
+        "p50_us": 2.125,
+        "p95_us": 2.208,
+        "zero_alloc": true,
+        "peak_max_disp_m": 0.00498,
+        "build_peak_max_disp_m": 0.00497,
+        "peak_parity_max_err_m": 0.00063
+      },
+      "pose_into": {
+        "min_ms": 0.445,
+        "p50_ms": 0.446,
+        "p99_ms": 0.466,
+        "zero_alloc": true
+      },
+      "unified_frame": {
+        "min_ms": 0.447,
+        "p50_ms": 0.448,
+        "p95_ms": 0.458,
+        "zero_alloc": true
+      },
+      "poses": [
+        {"pose":"Rest","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":56.920,"min_stretch":0.9944,"max_stretch":1.0165,"min_signed_normal_dot":0.9989,"strict_pass":true},
+        {"pose":"Idle","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":56.920,"min_stretch":0.9820,"max_stretch":1.0563,"min_signed_normal_dot":0.9877,"strict_pass":true},
+        {"pose":"Walk","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":57.096,"min_stretch":0.5818,"max_stretch":1.5243,"min_signed_normal_dot":0.8840,"strict_pass":true},
+        {"pose":"Run","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":58.208,"min_stretch":0.5057,"max_stretch":1.9385,"min_signed_normal_dot":0.8047,"strict_pass":true},
+        {"pose":"DeepSquat","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":58.278,"min_stretch":0.4064,"max_stretch":2.9927,"min_signed_normal_dot":0.7093,"strict_pass":true},
+        {"pose":"WideAbduction","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":56.920,"min_stretch":0.8508,"max_stretch":2.2361,"min_signed_normal_dot":0.8029,"strict_pass":true},
+        {"pose":"HighLegLift","roi_vertices":1793,"roi_triangles":3400,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":57.958,"min_stretch":0.5420,"max_stretch":2.9497,"min_signed_normal_dot":0.6546,"strict_pass":true}
+      ]
+    },
+    {
+      "sex": "Male",
+      "archetype": "muscular_male",
+      "vertices": 43894,
+      "triangles": 87784,
+      "boundary_edges": 0,
+      "non_manifold_edges": 0,
+      "fidelity": {
+        "crease_ao_contrast": 0.7414,
+        "sulcus_ao_p98": 0.7414,
+        "ridge_ao_p25": 0.0000,
+        "shaft_glans_length_mm": 97.05,
+        "corona_overhang_ratio": 1.371,
+        "scrotal_width_mm": 64.38,
+        "scrotal_lr_asymmetry_mm": 2.64,
+        "cremaster_lift_mm": 23.32,
+        "majora_relief_mm": 0.00,
+        "introitus_recess_depth_mm": 0.00,
+        "pf_lift_displacement_mm": 0.00,
+        "thigh_abduction_labial_spread": 0.0000,
+        "gluteus_maximus_bulge_mm": 6.29,
+        "rectus_femoris_bulge_mm": 6.50,
+        "inguinal_furrow_mm": 3.26,
+        "adductor_cord_mm": 3.68,
+        "hip_muscle_p50_us": 2.709,
+        "strict_fidelity_pass": true
+      },
+      "pelvic_live_driver": {
+        "roi_verts": 1748,
+        "mucosa_verts": 316,
+        "min_us": 3.042,
+        "p50_us": 3.125,
+        "p95_us": 3.209,
+        "zero_alloc": true,
+        "peak_max_disp_m": 0.19635,
+        "build_peak_max_disp_m": 0.20013,
+        "peak_parity_max_err_m": 0.00482
+      },
+      "pose_into": {
+        "min_ms": 0.447,
+        "p50_ms": 0.483,
+        "p99_ms": 0.663,
+        "zero_alloc": true
+      },
+      "unified_frame": {
+        "min_ms": 0.450,
+        "p50_ms": 0.454,
+        "p95_ms": 0.484,
+        "zero_alloc": true
+      },
+      "poses": [
+        {"pose":"Rest","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.972,"min_stretch":0.9957,"max_stretch":1.0182,"min_signed_normal_dot":0.9988,"strict_pass":true},
+        {"pose":"Idle","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.972,"min_stretch":0.9940,"max_stretch":1.0621,"min_signed_normal_dot":0.9870,"strict_pass":true},
+        {"pose":"Walk","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.972,"min_stretch":0.6316,"max_stretch":1.4662,"min_signed_normal_dot":0.8782,"strict_pass":true},
+        {"pose":"Run","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.971,"min_stretch":0.5603,"max_stretch":1.8515,"min_signed_normal_dot":0.8314,"strict_pass":true},
+        {"pose":"DeepSquat","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.974,"min_stretch":0.3857,"max_stretch":2.8661,"min_signed_normal_dot":0.4107,"strict_pass":true},
+        {"pose":"WideAbduction","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.972,"min_stretch":0.8336,"max_stretch":2.1410,"min_signed_normal_dot":0.7844,"strict_pass":true},
+        {"pose":"HighLegLift","roi_vertices":2677,"roi_triangles":5152,"boundary_edges":0,"non_manifold_edges":0,"inverted_triangles":0,"self_intersections":0,"max_dihedral_deg":61.972,"min_stretch":0.4111,"max_stretch":2.7773,"min_signed_normal_dot":0.7212,"strict_pass":true}
+      ]
+    }
+  ],
+  "artifacts": [
+    "qa_pelvis_multiangle.png",
+    "qa_pelvis_physiology_sweep.png",
+    "qa_pelvis_rigged_female.png",
+    "qa_pelvis_rigged_male.png",
+    "qa_pelvis_muscles_sheet.png",
+    "qa_pelvis_report.json"
+  ]
+}
