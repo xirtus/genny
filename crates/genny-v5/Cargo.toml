@@ -13,9 +13,9 @@ bevy_math.workspace = true
 foreplay-motion = { path = "../foreplay-motion" }
 foreplay-physiology = { path = "../foreplay-physiology", default-features = false }
 foreplay-skin = { path = "../foreplay-skin" }
+genny-pelvis = { path = "../genny-pelvis" }
 
 [dev-dependencies]
-genny-pelvis = { path = "../genny-pelvis" }
 image.workspace = true
 
 [lints]
