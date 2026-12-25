@@ -29,6 +29,8 @@ use foreplay_physiology::{Activity, Physiology, Subject};
 use genny_pelvis::bus::{ANATOMY_BUS_NAMESPACE, AnatomyBusPrediction, PelvicAnatomyBusConsumer};
 use genny_pelvis::physiology::{PelvisPhysiologyConfig, PelvisPhysiologyPlugin, PelvisStimulus};
 
+use crate::anatomy_action::AnatomyBusChannels;
+use crate::anatomy_contracts::AnatomyActionOutputs;
 use crate::cage::{
     BONE_COUNT, BaseCage, BuildOptions, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind,
     SkinChartRegion, SkinSurfaceMask, measure_crotch_y, measure_height,
@@ -647,18 +649,26 @@ pub struct PelvicLiveDriver {
     max_roi_index: usize,
     has_eng_arc: bool,
     has_eng_cubic: bool,
+    has_eng_quartic: bool,
+    has_pf_eng_cross: bool,
+    has_pf_eng_arc: bool,
+    has_pf_eng_cubic: bool,
+    has_pf_eng_quartic: bool,
     roi_indices: Vec<u32>,
-    rest_pos: Vec<Vec3>,
-    eng_pos_delta: Vec<Vec3>,
-    /// Quadratic Lagrange arc correction (`c2 * e * (1 - e)`) so Male
-    /// cubic-Bézier erection tracks `< 2 mm` across `e ∈ [0, 1]` with zero allocs.
-    eng_arc_delta: Vec<Vec3>,
-    /// Cubic Lagrange arc correction (`c3 * e * (1 - e) * (2e - 1)`) for
-    /// sub-millimetre parity across all erection stages when 4 anchors `(0, 1/3, 2/3, 1)` are built.
-    eng_cubic_delta: Vec<Vec3>,
-    pf_pos_delta: Vec<Vec3>,
-    bus_aperture_delta: Vec<Vec3>,
-    bus_fold_delta: Vec<Vec3>,
+    /// Compact SIMD-aligned geometric subset (vertices with any non-zero morph delta).
+    geom_roi: Vec<u32>,
+    /// Packed `[rest, eng_d1, eng_c2, eng_c3, eng_c4]` (1 sequential NEON stream) for quartic drivers.
+    geom_eng5: Vec<[Vec3A; 5]>,
+    /// Packed `[rest, eng_d1, eng_c2]` for linear/quadratic/cubic drivers.
+    geom_eng3: Vec<[Vec3A; 3]>,
+    /// Cubic delta used only when `has_eng_cubic && !has_eng_quartic`.
+    geom_eng_cub: Vec<Vec3A>,
+    /// Packed `[pf_0, pf_c1, pf_c2, pf_c3, pf_c4]` aligned 1-to-1 with `geom_roi`
+    /// so `pf_w != 0` executes in a single fused write pass (zero scattered RMW!).
+    geom_pf5: Vec<[Vec3A; 5]>,
+    /// Compact bus articulation subset (only vertices with non-zero aperture/fold delta).
+    bus_roi: Vec<u32>,
+    bus_ap_fold: Vec<[Vec3A; 2]>,
     rest_color: Vec<[f32; 3]>,
     mucosa_weight: Vec<f32>,
     rest_mask: Vec<SkinSurfaceMask>,
@@ -683,7 +693,19 @@ impl PelvicLiveDriver {
         peak_pf: &GrownHuman,
         kind: PelvicAnatomyKind,
     ) -> Self {
-        Self::build_internal(rest, None, None, peak_eng, peak_pf, kind)
+        Self::build_internal(
+            rest,
+            None,
+            None,
+            None,
+            peak_eng,
+            peak_pf,
+            None,
+            None,
+            None,
+            None,
+            kind,
+        )
     }
 
     /// Builds a compact sparse-ROI driver with exact 3-point quadratic Lagrange
@@ -700,7 +722,19 @@ impl PelvicLiveDriver {
         peak_pf: &GrownHuman,
         kind: PelvicAnatomyKind,
     ) -> Self {
-        Self::build_internal(rest, Some(mid_eng), None, peak_eng, peak_pf, kind)
+        Self::build_internal(
+            rest,
+            Some(mid_eng),
+            None,
+            None,
+            peak_eng,
+            peak_pf,
+            None,
+            None,
+            None,
+            None,
+            kind,
+        )
     }
 
     /// Builds a compact sparse-ROI driver with exact 4-point cubic Lagrange
@@ -716,23 +750,81 @@ impl PelvicLiveDriver {
         peak_pf: &GrownHuman,
         kind: PelvicAnatomyKind,
     ) -> Self {
-        Self::build_internal(rest, Some(low_eng), Some(high_eng), peak_eng, peak_pf, kind)
+        Self::build_internal(
+            rest,
+            Some(low_eng),
+            Some(high_eng),
+            None,
+            peak_eng,
+            peak_pf,
+            None,
+            None,
+            None,
+            None,
+            kind,
+        )
     }
 
-    fn build_internal(
+    /// Builds a compact sparse-ROI driver with exact 5-point quartic Lagrange
+    /// interpolation along `e ∈ {0, 0.25, 0.50, 0.75, 1.0}` for both `pf = 0`
+    /// and `pf = 1`, keeping Male live-driver parity `<= 1.0 mm` across the
+    /// entire `(engorgement, pelvic_floor_tone) ∈ [0, 1]^2` square with zero
+    /// heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_rest_quartic_peak_and_cross(
         rest: &GrownHuman,
-        mid_or_low: Option<&GrownHuman>,
-        high_eng: Option<&GrownHuman>,
+        q25_eng: &GrownHuman,
+        q50_eng: &GrownHuman,
+        q75_eng: &GrownHuman,
         peak_eng: &GrownHuman,
         peak_pf: &GrownHuman,
+        q25_eng_pf: &GrownHuman,
+        q50_eng_pf: &GrownHuman,
+        q75_eng_pf: &GrownHuman,
+        peak_eng_pf: &GrownHuman,
+        kind: PelvicAnatomyKind,
+    ) -> Self {
+        Self::build_internal(
+            rest,
+            Some(q25_eng),
+            Some(q50_eng),
+            Some(q75_eng),
+            peak_eng,
+            peak_pf,
+            Some(q25_eng_pf),
+            Some(q50_eng_pf),
+            Some(q75_eng_pf),
+            Some(peak_eng_pf),
+            kind,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_internal(
+        rest: &GrownHuman,
+        m1: Option<&GrownHuman>,
+        m2: Option<&GrownHuman>,
+        m3: Option<&GrownHuman>,
+        peak_eng: &GrownHuman,
+        peak_pf: &GrownHuman,
+        q25_eng_pf: Option<&GrownHuman>,
+        q50_eng_pf: Option<&GrownHuman>,
+        q75_eng_pf: Option<&GrownHuman>,
+        peak_eng_pf: Option<&GrownHuman>,
         kind: PelvicAnatomyKind,
     ) -> Self {
         let n = rest.positions.len();
         let (pf, out_ax, z_ax, sc) = pelvic_frame(rest, kind);
         let raw_eng = compute_mesh_deltas(rest, peak_eng, kind);
-        let raw_m1 = mid_or_low.map(|m| compute_mesh_deltas(rest, m, kind));
-        let raw_m2 = high_eng.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_m1 = m1.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_m2 = m2.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_m3 = m3.map(|m| compute_mesh_deltas(rest, m, kind));
         let raw_pf = compute_mesh_deltas(rest, peak_pf, kind);
+        let raw_q25_eng_pf = q25_eng_pf.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_q50_eng_pf = q50_eng_pf.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_q75_eng_pf = q75_eng_pf.map(|m| compute_mesh_deltas(rest, m, kind));
+        let raw_eng_pf = peak_eng_pf.map(|m| compute_mesh_deltas(rest, m, kind));
         let has_explicit_pf = raw_pf.iter().any(|d| d.length_squared() > DELTA_EPS_SQ);
 
         let base_masks = if rest.rest_skin_masks.len() == n {
@@ -742,13 +834,14 @@ impl PelvicLiveDriver {
         };
 
         let mut roi_indices = Vec::new();
-        let mut rest_pos = Vec::new();
-        let mut eng_pos_delta = Vec::new();
-        let mut eng_arc_delta = Vec::new();
-        let mut eng_cubic_delta = Vec::new();
-        let mut pf_pos_delta = Vec::new();
-        let mut bus_aperture_delta = Vec::new();
-        let mut bus_fold_delta = Vec::new();
+        let mut geom_roi = Vec::new();
+        let mut geom_eng5 = Vec::new();
+        let mut geom_eng3 = Vec::new();
+        let mut geom_eng_cub = Vec::new();
+        let mut geom_pf5 = Vec::new();
+        let mut bus_roi = Vec::new();
+        let mut has_any_pf = false;
+        let mut bus_ap_fold = Vec::new();
         let mut rest_color = Vec::new();
         let mut mucosa_weight = Vec::new();
         let mut rest_mask = Vec::new();
@@ -759,6 +852,11 @@ impl PelvicLiveDriver {
         let mut max_roi_index = 0usize;
         let mut has_eng_arc = false;
         let mut has_eng_cubic = false;
+        let mut has_eng_quartic = false;
+        let mut has_pf_eng_cross = false;
+        let mut has_pf_eng_arc = false;
+        let mut has_pf_eng_cubic = false;
+        let mut has_pf_eng_quartic = false;
 
         for i in 0..n {
             let p = sanitize_vec3(rest.positions[i]);
@@ -768,20 +866,66 @@ impl PelvicLiveDriver {
                 .copied()
                 .map_or(Vec3::Y, sanitize_vec3);
             let eng_d = raw_eng[i];
-            let (arc_d, cubic_d) = match (&raw_m1, &raw_m2) {
-                (Some(d13), Some(d23)) => {
+            let (arc_d, cubic_d, quart_d) = match (&raw_m1, &raw_m2, &raw_m3) {
+                (Some(d25), Some(d50), Some(d75)) => {
+                    // Exact 5-point quartic Lagrange through e = 0, 0.25, 0.50, 0.75, 1.0:
+                    // t = 2e - 1, arc = e(1-e), cub = arc*t, qrt = cub*t
+                    // f(e) = d1*e + c2*arc + c3*cub + c4*qrt
+                    let c2 = sanitize_vec3(d50[i] * 4.0 - eng_d * 2.0);
+                    let r1 = d25[i] - (eng_d * 0.25 + c2 * 0.1875);
+                    let r3 = d75[i] - (eng_d * 0.75 + c2 * 0.1875);
+                    let c3 = sanitize_vec3((r3 - r1) * (16.0 / 3.0));
+                    let c4 = sanitize_vec3((r3 + r1) * (32.0 / 3.0));
+                    (c2, c3, c4)
+                }
+                (Some(d13), Some(d23), None) => {
                     // Exact cubic Lagrange through e = 0, 1/3, 2/3, 1:
                     // f(e) = d1*e + c2*e*(1-e) + c3*e*(1-e)*(2e-1)
                     let c2 = sanitize_vec3((d13[i] + d23[i] - eng_d) * 2.25);
                     let c3 = sanitize_vec3((d23[i] - d13[i] - eng_d * (1.0 / 3.0)) * 6.75);
-                    (c2, c3)
+                    (c2, c3, Vec3::ZERO)
                 }
-                (Some(rm), None) => (sanitize_vec3(rm[i] * 4.0 - eng_d * 2.0), Vec3::ZERO),
-                _ => (Vec3::ZERO, Vec3::ZERO),
+                (Some(rm), None, None) => {
+                    (sanitize_vec3(rm[i] * 4.0 - eng_d * 2.0), Vec3::ZERO, Vec3::ZERO)
+                }
+                _ => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
             };
             let (ana_pf_d, ap_d, fold_d) =
                 analytical_pelvic_deltas(p, norm, pf, out_ax, z_ax, sc, kind, eng_d);
             let pf_d = if has_explicit_pf { raw_pf[i] } else { ana_pf_d };
+            let (cross_d, cross_arc_d, cross_cub_d, cross_qrt_d) = match (
+                &raw_q25_eng_pf,
+                &raw_q50_eng_pf,
+                &raw_q75_eng_pf,
+                &raw_eng_pf,
+                &raw_m1,
+                &raw_m2,
+                &raw_m3,
+            ) {
+                (
+                    Some(dp25),
+                    Some(dp50),
+                    Some(dp75),
+                    Some(dp100),
+                    Some(d25),
+                    Some(d50),
+                    Some(d75),
+                ) if has_explicit_pf => {
+                    let g0 = pf_d;
+                    let g25 = dp25[i] - d25[i];
+                    let g50 = dp50[i] - d50[i];
+                    let g75 = dp75[i] - d75[i];
+                    let g100 = dp100[i] - eng_d;
+                    let c1 = sanitize_vec3(g100 - g0);
+                    let c2 = sanitize_vec3(g50 * 4.0 - (g0 + g100) * 2.0);
+                    let r1 = g25 - (g0 + c1 * 0.25 + c2 * 0.1875);
+                    let r3 = g75 - (g0 + c1 * 0.75 + c2 * 0.1875);
+                    let c3 = sanitize_vec3((r3 - r1) * (16.0 / 3.0));
+                    let c4 = sanitize_vec3((r3 + r1) * (32.0 / 3.0));
+                    (c1, c2, c3, c4)
+                }
+                _ => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
+            };
 
             let mask = base_masks.get(i).copied().unwrap_or_default();
             let is_mucosa = mask.chart == SkinChartRegion::PelvicMucosa;
@@ -818,29 +962,65 @@ impl PelvicLiveDriver {
                 PelvicAnatomyKind::Neutral => (0.0, 0.0),
             };
 
-            // Keep ROI strictly compact on true pelvic deltas (never admitting exterior
-            // thigh fairing-jitter vertices via arc/cubic residuals).
-            let has_delta = eng_d.length_squared() > DELTA_EPS_SQ
-                || pf_d.length_squared() > DELTA_EPS_SQ
-                || ap_d.length_squared() > DELTA_EPS_SQ
-                || fold_d.length_squared() > DELTA_EPS_SQ;
+            let has_pf_delta = pf_d.length_squared() > DELTA_EPS_SQ
+                || cross_d.length_squared() > DELTA_EPS_SQ
+                || cross_arc_d.length_squared() > DELTA_EPS_SQ
+                || cross_cub_d.length_squared() > DELTA_EPS_SQ
+                || cross_qrt_d.length_squared() > DELTA_EPS_SQ;
+            let has_bus_delta =
+                ap_d.length_squared() > DELTA_EPS_SQ || fold_d.length_squared() > DELTA_EPS_SQ;
+            let has_delta = eng_d.length_squared() > DELTA_EPS_SQ || has_pf_delta || has_bus_delta;
 
             if has_delta || is_mucosa || sw > 0.05 {
                 let slot = roi_indices.len() as u32;
                 roi_indices.push(i as u32);
-                rest_pos.push(p);
-                eng_pos_delta.push(eng_d);
-                eng_arc_delta.push(arc_d);
-                eng_cubic_delta.push(cubic_d);
+                if has_delta {
+                    geom_roi.push(i as u32);
+                    geom_eng5.push([
+                        Vec3A::from(p),
+                        Vec3A::from(eng_d),
+                        Vec3A::from(arc_d),
+                        Vec3A::from(cubic_d),
+                        Vec3A::from(quart_d),
+                    ]);
+                    geom_eng3.push([Vec3A::from(p), Vec3A::from(eng_d), Vec3A::from(arc_d)]);
+                    geom_eng_cub.push(Vec3A::from(cubic_d));
+                    geom_pf5.push([
+                        Vec3A::from(pf_d),
+                        Vec3A::from(cross_d),
+                        Vec3A::from(cross_arc_d),
+                        Vec3A::from(cross_cub_d),
+                        Vec3A::from(cross_qrt_d),
+                    ]);
+                    if has_pf_delta {
+                        has_any_pf = true;
+                    }
+                }
+                if has_bus_delta {
+                    bus_roi.push(i as u32);
+                    bus_ap_fold.push([Vec3A::from(ap_d), Vec3A::from(fold_d)]);
+                }
                 if arc_d.length_squared() > DELTA_EPS_SQ {
                     has_eng_arc = true;
                 }
                 if cubic_d.length_squared() > DELTA_EPS_SQ {
                     has_eng_cubic = true;
                 }
-                pf_pos_delta.push(pf_d);
-                bus_aperture_delta.push(ap_d);
-                bus_fold_delta.push(fold_d);
+                if quart_d.length_squared() > DELTA_EPS_SQ {
+                    has_eng_quartic = true;
+                }
+                if cross_d.length_squared() > DELTA_EPS_SQ {
+                    has_pf_eng_cross = true;
+                }
+                if cross_arc_d.length_squared() > DELTA_EPS_SQ {
+                    has_pf_eng_arc = true;
+                }
+                if cross_cub_d.length_squared() > DELTA_EPS_SQ {
+                    has_pf_eng_cubic = true;
+                }
+                if cross_qrt_d.length_squared() > DELTA_EPS_SQ {
+                    has_pf_eng_quartic = true;
+                }
                 let col = rest.colors.get(i).copied().unwrap_or([0.65, 0.46, 0.36]);
                 rest_color.push([
                     clean_range(col[0], 0.0, 1.0),
@@ -880,6 +1060,26 @@ impl PelvicLiveDriver {
             }
         }
 
+        // Drop whichever packed table is unused to halve resident RAM & keep L1/L2 lean.
+        if has_eng_quartic {
+            geom_eng3.clear();
+            geom_eng3.shrink_to_fit();
+            geom_eng_cub.clear();
+            geom_eng_cub.shrink_to_fit();
+        } else {
+            geom_eng5.clear();
+            geom_eng5.shrink_to_fit();
+            if !has_eng_cubic {
+                geom_eng_cub.clear();
+                geom_eng_cub.shrink_to_fit();
+            }
+        }
+
+        if !has_any_pf {
+            geom_pf5.clear();
+            geom_pf5.shrink_to_fit();
+        }
+
         Self {
             kind,
             scale: sc,
@@ -887,14 +1087,19 @@ impl PelvicLiveDriver {
             max_roi_index,
             has_eng_arc,
             has_eng_cubic,
+            has_eng_quartic,
+            has_pf_eng_cross,
+            has_pf_eng_arc,
+            has_pf_eng_cubic,
+            has_pf_eng_quartic,
             roi_indices,
-            rest_pos,
-            eng_pos_delta,
-            eng_arc_delta,
-            eng_cubic_delta,
-            pf_pos_delta,
-            bus_aperture_delta,
-            bus_fold_delta,
+            geom_roi,
+            geom_eng5,
+            geom_eng3,
+            geom_eng_cub,
+            geom_pf5,
+            bus_roi,
+            bus_ap_fold,
             rest_color,
             mucosa_weight,
             rest_mask,
@@ -940,27 +1145,35 @@ impl PelvicLiveDriver {
         let peak_pf = basis.build_archetype(cage, arch, true, &peak_pf_drive, opts);
 
         let driver = if kind == PelvicAnatomyKind::Male {
-            let low_drive = PelvicTissueDrive {
-                perfusion: 1.0 / 3.0,
-                engorgement: 1.0 / 3.0,
-                compliance_scale: 0.88,
-                moisture: 1.0 / 3.0,
-                temp_delta_c: 0.4,
-                color_shift: 1.0 / 3.0,
-                pelvic_floor_tone: 0.0,
+            let mk_drive = |e: f32, pf: f32| PelvicTissueDrive {
+                perfusion: e,
+                engorgement: e,
+                compliance_scale: 1.0 - 0.35 * e - 0.10 * pf,
+                moisture: e,
+                temp_delta_c: 1.2 * e,
+                color_shift: e,
+                pelvic_floor_tone: pf,
             };
-            let high_drive = PelvicTissueDrive {
-                perfusion: 2.0 / 3.0,
-                engorgement: 2.0 / 3.0,
-                compliance_scale: 0.76,
-                moisture: 2.0 / 3.0,
-                temp_delta_c: 0.8,
-                color_shift: 2.0 / 3.0,
-                pelvic_floor_tone: 0.0,
-            };
-            let low_eng = basis.build_archetype(cage, arch, true, &low_drive, opts);
-            let high_eng = basis.build_archetype(cage, arch, true, &high_drive, opts);
-            Self::from_rest_cubic_peak(&rest, &low_eng, &high_eng, &peak_eng, &peak_pf, kind)
+            let q25_eng = basis.build_archetype(cage, arch, true, &mk_drive(0.25, 0.0), opts);
+            let q50_eng = basis.build_archetype(cage, arch, true, &mk_drive(0.50, 0.0), opts);
+            let q75_eng = basis.build_archetype(cage, arch, true, &mk_drive(0.75, 0.0), opts);
+            let q25_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(0.25, 1.0), opts);
+            let q50_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(0.50, 1.0), opts);
+            let q75_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(0.75, 1.0), opts);
+            let peak_eng_pf = basis.build_archetype(cage, arch, true, &mk_drive(1.0, 1.0), opts);
+            Self::from_rest_quartic_peak_and_cross(
+                &rest,
+                &q25_eng,
+                &q50_eng,
+                &q75_eng,
+                &peak_eng,
+                &peak_pf,
+                &q25_eng_pf,
+                &q50_eng_pf,
+                &q75_eng_pf,
+                &peak_eng_pf,
+                kind,
+            )
         } else {
             let mid_eng_drive = PelvicTissueDrive {
                 perfusion: 0.5,
@@ -1023,91 +1236,173 @@ impl PelvicLiveDriver {
         } else {
             (base_eng, d.pelvic_floor_tone, 0.0, 0.0)
         };
+        let t_sym = 2.0 * eng_w - 1.0;
         let arc_w = if self.has_eng_arc {
             eng_w * (1.0 - eng_w)
         } else {
             0.0
         };
         let cubic_w = if self.has_eng_cubic {
-            arc_w * (2.0 * eng_w - 1.0)
+            arc_w * t_sym
+        } else {
+            0.0
+        };
+        let quart_w = if self.has_eng_quartic {
+            cubic_w * t_sym
+        } else {
+            0.0
+        };
+        let cross_w = if self.has_pf_eng_cross {
+            eng_w * pf_w
+        } else {
+            0.0
+        };
+        let cross_arc_w = if self.has_pf_eng_arc {
+            arc_w * pf_w
+        } else {
+            0.0
+        };
+        let cross_cub_w = if self.has_pf_eng_cubic {
+            cubic_w * pf_w
+        } else {
+            0.0
+        };
+        let cross_qrt_w = if self.has_pf_eng_quartic {
+            quart_w * pf_w
         } else {
             0.0
         };
 
         let roi = &self.roi_indices[..n];
-        let rest_p = &self.rest_pos[..n];
-        let eng_d = &self.eng_pos_delta[..n];
-        let arc_d = &self.eng_arc_delta[..n];
-        let cub_d = &self.eng_cubic_delta[..n];
-        let pf_d = &self.pf_pos_delta[..n];
-        let ap_d = &self.bus_aperture_delta[..n];
-        let fold_d = &self.bus_fold_delta[..n];
-
+        let g_roi = &self.geom_roi;
+        let g_len = g_roi.len();
         let pos_in_bounds = positions.len() > self.max_roi_index;
         let has_bus_geom = ap_w != 0.0 || fold_w != 0.0;
 
+        // Single fused NEON Vec3A pass (eliminates scattered RMW on `positions[]`!).
+        let has_pf = pf_w != 0.0 && !self.geom_pf5.is_empty();
         if pos_in_bounds {
-            if has_bus_geom {
-                for k in 0..n {
-                    let vi = roi[k] as usize;
-                    positions[vi] = rest_p[k]
-                        + eng_d[k] * eng_w
-                        + arc_d[k] * arc_w
-                        + cub_d[k] * cubic_w
-                        + pf_d[k] * pf_w
-                        + ap_d[k] * ap_w
-                        + fold_d[k] * fold_w;
-                }
-            } else if pf_w != 0.0 {
-                if cubic_w != 0.0 {
-                    for k in 0..n {
-                        let vi = roi[k] as usize;
-                        positions[vi] = rest_p[k]
-                            + eng_d[k] * eng_w
-                            + arc_d[k] * arc_w
-                            + cub_d[k] * cubic_w
-                            + pf_d[k] * pf_w;
-                    }
-                } else if arc_w != 0.0 {
-                    for k in 0..n {
-                        let vi = roi[k] as usize;
-                        positions[vi] =
-                            rest_p[k] + eng_d[k] * eng_w + arc_d[k] * arc_w + pf_d[k] * pf_w;
+            if self.has_eng_quartic {
+                let eng5 = &self.geom_eng5[..g_len];
+                if has_pf {
+                    let pf5 = &self.geom_pf5[..g_len];
+                    let pw0 = pf_w;
+                    let pw1 = cross_w;
+                    let pw2 = cross_arc_w;
+                    let pw3 = cross_cub_w;
+                    let pw4 = cross_qrt_w;
+                    for k in 0..g_len {
+                        let e = eng5[k];
+                        let q = pf5[k];
+                        let p = e[0]
+                            + e[1] * eng_w
+                            + e[2] * arc_w
+                            + e[3] * cubic_w
+                            + e[4] * quart_w
+                            + q[0] * pw0
+                            + q[1] * pw1
+                            + q[2] * pw2
+                            + q[3] * pw3
+                            + q[4] * pw4;
+                        positions[g_roi[k] as usize] = Vec3::from(p);
                     }
                 } else {
-                    for k in 0..n {
-                        let vi = roi[k] as usize;
-                        positions[vi] = rest_p[k] + eng_d[k] * eng_w + pf_d[k] * pf_w;
+                    for k in 0..g_len {
+                        let b = eng5[k];
+                        let p = b[0]
+                            + b[1] * eng_w
+                            + b[2] * arc_w
+                            + b[3] * cubic_w
+                            + b[4] * quart_w;
+                        positions[g_roi[k] as usize] = Vec3::from(p);
                     }
                 }
-            } else if cubic_w != 0.0 {
-                for k in 0..n {
-                    let vi = roi[k] as usize;
-                    positions[vi] =
-                        rest_p[k] + eng_d[k] * eng_w + arc_d[k] * arc_w + cub_d[k] * cubic_w;
+            } else if self.has_eng_cubic {
+                let eng3 = &self.geom_eng3[..g_len];
+                let ecub = &self.geom_eng_cub[..g_len];
+                if has_pf {
+                    let pf5 = &self.geom_pf5[..g_len];
+                    for k in 0..g_len {
+                        let b = eng3[k];
+                        let p = b[0]
+                            + b[1] * eng_w
+                            + b[2] * arc_w
+                            + ecub[k] * cubic_w
+                            + pf5[k][0] * pf_w;
+                        positions[g_roi[k] as usize] = Vec3::from(p);
+                    }
+                } else {
+                    for k in 0..g_len {
+                        let b = eng3[k];
+                        let p = b[0] + b[1] * eng_w + b[2] * arc_w + ecub[k] * cubic_w;
+                        positions[g_roi[k] as usize] = Vec3::from(p);
+                    }
+                }
+            } else if has_pf {
+                let eng3 = &self.geom_eng3[..g_len];
+                let pf5 = &self.geom_pf5[..g_len];
+                for k in 0..g_len {
+                    let b = eng3[k];
+                    let p = b[0] + b[1] * eng_w + b[2] * arc_w + pf5[k][0] * pf_w;
+                    positions[g_roi[k] as usize] = Vec3::from(p);
                 }
             } else if arc_w != 0.0 {
-                for k in 0..n {
-                    let vi = roi[k] as usize;
-                    positions[vi] = rest_p[k] + eng_d[k] * eng_w + arc_d[k] * arc_w;
+                let eng3 = &self.geom_eng3[..g_len];
+                for k in 0..g_len {
+                    let b = eng3[k];
+                    let p = b[0] + b[1] * eng_w + b[2] * arc_w;
+                    positions[g_roi[k] as usize] = Vec3::from(p);
                 }
             } else {
-                for k in 0..n {
-                    let vi = roi[k] as usize;
-                    positions[vi] = rest_p[k] + eng_d[k] * eng_w;
+                let eng3 = &self.geom_eng3[..g_len];
+                for k in 0..g_len {
+                    let b = eng3[k];
+                    positions[g_roi[k] as usize] = Vec3::from(b[0] + b[1] * eng_w);
+                }
+            }
+
+            // Compact bus articulation pass (only when active bus aperture/fold != 0).
+            if has_bus_geom && !self.bus_roi.is_empty() {
+                let b_roi = &self.bus_roi;
+                let b_len = b_roi.len();
+                let b_dat = &self.bus_ap_fold[..b_len];
+                for k in 0..b_len {
+                    let bf = b_dat[k];
+                    positions[b_roi[k] as usize] += Vec3::from(bf[0] * ap_w + bf[1] * fold_w);
                 }
             }
         } else {
-            for k in 0..n {
-                let vi = roi[k] as usize;
+            for k in 0..g_len {
+                let vi = g_roi[k] as usize;
                 if let Some(slot) = positions.get_mut(vi) {
-                    *slot = rest_p[k]
-                        + eng_d[k] * eng_w
-                        + arc_d[k] * arc_w
-                        + cub_d[k] * cubic_w
-                        + pf_d[k] * pf_w
-                        + ap_d[k] * ap_w
-                        + fold_d[k] * fold_w;
+                    let mut p = if self.has_eng_quartic {
+                        let b = self.geom_eng5[k];
+                        b[0] + b[1] * eng_w + b[2] * arc_w + b[3] * cubic_w + b[4] * quart_w
+                    } else if self.has_eng_cubic {
+                        let b = self.geom_eng3[k];
+                        b[0] + b[1] * eng_w + b[2] * arc_w + self.geom_eng_cub[k] * cubic_w
+                    } else {
+                        let b = self.geom_eng3[k];
+                        b[0] + b[1] * eng_w + b[2] * arc_w
+                    };
+                    if has_pf {
+                        let q = self.geom_pf5[k];
+                        p += q[0] * pf_w
+                            + q[1] * cross_w
+                            + q[2] * cross_arc_w
+                            + q[3] * cross_cub_w
+                            + q[4] * cross_qrt_w;
+                    }
+                    *slot = Vec3::from(p);
+                }
+            }
+            if has_bus_geom {
+                for k in 0..self.bus_roi.len() {
+                    let vi = self.bus_roi[k] as usize;
+                    if let Some(slot) = positions.get_mut(vi) {
+                        let bf = self.bus_ap_fold[k];
+                        *slot += Vec3::from(bf[0] * ap_w + bf[1] * fold_w);
+                    }
                 }
             }
         }
@@ -1667,6 +1962,79 @@ impl LivingPelvisRig {
             posed_nrm,
         );
         (drive, tel)
+    }
+
+    /// Drives both [`PelvicLiveDriver`] (on `human`) and [`PelvicMicroRig`] +
+    /// active thigh/belly soft-tissue collision (on already-posed `(posed_pos, posed_nrm)`)
+    /// directly from [`AnatomyActionOutputs`], [`HumanPose`], and [`PelvicTissueDrive`]
+    /// with **0 heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_action_and_apply_into(
+        &mut self,
+        dt_s: f32,
+        action: &AnatomyActionOutputs,
+        pose: &HumanPose,
+        drive: &PelvicTissueDrive,
+        bus_channels: Option<&AnatomyBusChannels>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        human: &mut GrownHuman,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> Option<PelvicMicroTelemetry> {
+        let base_d = drive.sanitized();
+        let p_cav_mean = if action.pressures.p_cavernosa_kpa.is_finite()
+            && action.pressures.pulse_delta_kpa.is_finite()
+        {
+            (action.pressures.p_cavernosa_kpa - action.pressures.pulse_delta_kpa).max(1.2)
+        } else {
+            1.35
+        };
+        let eng_from_action = ((p_cav_mean - 1.35) / 12.8).clamp(0.0, 1.0);
+        let pf_from_action = clean_range(action.bulbospongiosus, 0.0, 1.0)
+            .max(clean_range(action.levator_ani, 0.0, 1.0))
+            .max(clean_range(action.ischiocavernosus, 0.0, 1.0));
+        let moist_from_action = clean_range(action.moisture, 0.0, 1.0);
+        let perf_from_action = clean_range(action.pressures.tunica_tension, 0.0, 1.0);
+
+        let effective_drive = PelvicTissueDrive {
+            engorgement: base_d.engorgement.max(eng_from_action),
+            perfusion: base_d.perfusion.max(perf_from_action),
+            moisture: base_d.moisture.max(moist_from_action),
+            pelvic_floor_tone: base_d.pelvic_floor_tone.max(pf_from_action),
+            ..base_d
+        }
+        .sanitized();
+
+        let bus_targets = bus_channels.map(AnatomyBusChannels::to_bus_targets);
+        self.last_drive = effective_drive;
+        self.last_bus_targets = bus_targets;
+        self.driver.apply_to_human(&effective_drive, bus_targets.as_ref(), human);
+
+        let telemetry = self.micro_rig.as_mut().map(|micro| {
+            micro.apply_action_outputs_into(
+                dt_s,
+                pose,
+                &human.rest_heads,
+                &human.parents,
+                &effective_drive,
+                action,
+                bus_channels,
+                hip_coupling,
+                foreskin_retract,
+                posed_pos,
+                posed_nrm,
+            )
+        });
+        self.driver.apply_soft_tissue_collision_into(
+            pose,
+            &human.rest_heads,
+            &human.parents,
+            &effective_drive,
+            posed_pos,
+        );
+        self.last_micro_telemetry = telemetry;
+        telemetry
     }
 
     /// Re-applies the latest drive and optional bus targets onto `human` with 0 allocations.
