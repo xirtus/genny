@@ -10,10 +10,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::hint::black_box;
+use std::time::Instant;
 
 use bevy_math::{Quat, Vec3, vec3};
 
-use crate::cage::{BONE_COUNT, GrownHuman, HumanPose, measure_height};
+use crate::cage::{
+    BONE_COUNT, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind, SkinChartRegion,
+    measure_height,
+};
+use crate::hip_muscles::{HipMuscleCoupling, HipMuscleId, HipPelvisMuscleRig};
+use crate::pelvic_shading::compute_cavity_ao;
 use crate::tissue_physics::{StrainSample, SurfaceStrainSolver};
 
 /// Quantitative geometric quality metrics for a posed or rest pelvic ROI.
@@ -48,6 +55,18 @@ impl PelvicQaReport {
 /// Evaluates full pelvic ROI geometry QA for `human` under `pose` (or rest if `pose` is `None`).
 #[must_use]
 pub fn evaluate_pelvis_qa(human: &GrownHuman, pose: Option<&HumanPose>) -> PelvicQaReport {
+    evaluate_pelvis_qa_with_muscles(human, pose, None, 0.0).0
+}
+
+/// Evaluates full pelvic ROI geometry QA for `human` under `pose` with an
+/// optional live [`HipPelvisMuscleRig`] deformation pass applied in-place.
+#[must_use]
+pub fn evaluate_pelvis_qa_with_muscles(
+    human: &GrownHuman,
+    pose: Option<&HumanPose>,
+    muscles: Option<&HipPelvisMuscleRig>,
+    pf_tone: f32,
+) -> (PelvicQaReport, HipMuscleCoupling) {
     let topo = human.topology_stats();
     let h_m = measure_height(&human.rest_positions).unwrap_or(1.72);
     let sc = h_m / 1.72;
@@ -64,11 +83,30 @@ pub fn evaluate_pelvis_qa(human: &GrownHuman, pose: Option<&HumanPose>) -> Pelvi
         .filter_map(|(i, &b)| b.then_some(i as u32))
         .collect();
 
-    let (posed_pos, world_q) = if let Some(p) = pose {
-        let (pp, _) = human.posed(p);
-        (pp, compute_world_quats(human, p))
+    let (mut posed_pos, posed_nrm, world_q) = if let Some(p) = pose {
+        let (pp, pn) = human.posed(p);
+        (pp, pn, compute_world_quats(human, p))
     } else {
-        (human.positions.clone(), [Quat::IDENTITY; BONE_COUNT])
+        (
+            human.positions.clone(),
+            human.normals.clone(),
+            [Quat::IDENTITY; BONE_COUNT],
+        )
+    };
+
+    let coupling = if let Some(mrig) = muscles {
+        let rest_pose = HumanPose::default();
+        let active_pose = pose.unwrap_or(&rest_pose);
+        mrig.apply_hip_muscles_into(
+            active_pose,
+            &human.rest_heads,
+            &human.parents,
+            pf_tone,
+            &mut posed_pos,
+            &posed_nrm,
+        )
+    } else {
+        HipMuscleCoupling::default()
     };
 
     // Collect ROI triangles (any triangle with all 3 vertices in ROI).
@@ -168,18 +206,21 @@ pub fn evaluate_pelvis_qa(human: &GrownHuman, pose: Option<&HumanPose>) -> Pelvi
         min_stretch = 1.0;
     }
 
-    PelvicQaReport {
-        roi_vertices: roi_verts.len(),
-        roi_triangles: roi_tris.len(),
-        boundary_edges: topo.boundary_edges,
-        non_manifold_edges: topo.non_manifold_edges,
-        inverted_triangles,
-        self_intersections,
-        max_dihedral_deg,
-        min_stretch,
-        max_stretch,
-        min_signed_normal_dot,
-    }
+    (
+        PelvicQaReport {
+            roi_vertices: roi_verts.len(),
+            roi_triangles: roi_tris.len(),
+            boundary_edges: topo.boundary_edges,
+            non_manifold_edges: topo.non_manifold_edges,
+            inverted_triangles,
+            self_intersections,
+            max_dihedral_deg,
+            min_stretch,
+            max_stretch,
+            min_signed_normal_dot,
+        },
+        coupling,
+    )
 }
 
 fn compute_world_quats(human: &GrownHuman, pose: &HumanPose) -> [Quat; BONE_COUNT] {
@@ -365,4 +406,558 @@ pub fn standard_pelvis_stress_poses() -> Vec<(&'static str, HumanPose)> {
         ("WideAbduction", wide_abduct),
         ("HighLegLift", high_leg_lift),
     ]
+}
+
+// ============================================================================
+// Anatomical & Muscular Pelvic Fidelity Report (Moonshot Bet M5)
+// ============================================================================
+
+/// Quantitative anatomical, Crease AO, and surrounding hip-muscle fidelity
+/// report measured directly from rest, peak-arousal, and pelvic-floor
+/// contracted `GrownHuman` meshes + live [`HipPelvisMuscleRig`] poses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PelvicFidelityReport {
+    pub kind: PelvicAnatomyKind,
+    // Male anatomical metrics (`0.0` for non-Male)
+    pub shaft_glans_length_mm: f32,
+    pub corona_overhang_ratio: f32,
+    pub scrotal_width_mm: f32,
+    pub scrotal_lr_asymmetry_mm: f32,
+    pub cremaster_lift_mm: f32,
+    // Female anatomical metrics (`0.0` for non-Female)
+    pub majora_relief_mm: f32,
+    pub introitus_recess_depth_mm: f32,
+    pub pf_lift_displacement_mm: f32,
+    pub thigh_abduction_labial_spread: f32,
+    // Geometric Crease AO contrast (Both Sexes, via `compute_cavity_ao`)
+    pub crease_ao_contrast: f32,
+    pub sulcus_ao_p98: f32,
+    pub ridge_ao_p25: f32,
+    // Surrounding Muscles (Both Sexes, via `HipPelvisMuscleRig`)
+    pub gluteus_maximus_bulge_mm: f32,
+    pub rectus_femoris_bulge_mm: f32,
+    pub inguinal_furrow_mm: f32,
+    pub adductor_cord_mm: f32,
+    pub hip_muscle_p50_us: f64,
+}
+
+impl Default for PelvicFidelityReport {
+    fn default() -> Self {
+        Self {
+            kind: PelvicAnatomyKind::Neutral,
+            shaft_glans_length_mm: 0.0,
+            corona_overhang_ratio: 0.0,
+            scrotal_width_mm: 0.0,
+            scrotal_lr_asymmetry_mm: 0.0,
+            cremaster_lift_mm: 0.0,
+            majora_relief_mm: 0.0,
+            introitus_recess_depth_mm: 0.0,
+            pf_lift_displacement_mm: 0.0,
+            thigh_abduction_labial_spread: 0.0,
+            crease_ao_contrast: 0.0,
+            sulcus_ao_p98: 0.0,
+            ridge_ao_p25: 0.0,
+            gluteus_maximus_bulge_mm: 0.0,
+            rectus_femoris_bulge_mm: 0.0,
+            inguinal_furrow_mm: 0.0,
+            adductor_cord_mm: 0.0,
+            hip_muscle_p50_us: 0.0,
+        }
+    }
+}
+
+impl PelvicFidelityReport {
+    /// Strict production fidelity gate for Crease AO contrast and surrounding
+    /// musculature relief.
+    #[must_use]
+    pub fn passes_strict_fidelity_gate(&self) -> bool {
+        self.crease_ao_contrast >= 0.25
+            && self.gluteus_maximus_bulge_mm >= 3.0
+            && self.rectus_femoris_bulge_mm >= 2.5
+            && self.inguinal_furrow_mm >= 2.0
+            && self.adductor_cord_mm >= 2.0
+    }
+}
+
+/// Evaluates real anatomical, geometric Crease AO, and surrounding hip-muscle
+/// fidelity directly from `rest_human`, `peak_human`, and `pf_human` meshes.
+#[must_use]
+pub fn evaluate_pelvis_fidelity(
+    kind: PelvicAnatomyKind,
+    rest_human: &GrownHuman,
+    peak_human: &GrownHuman,
+    pf_human: &GrownHuman,
+) -> PelvicFidelityReport {
+    let mut report = PelvicFidelityReport {
+        kind,
+        ..PelvicFidelityReport::default()
+    };
+
+    let h_m = measure_height(&peak_human.rest_positions)
+        .unwrap_or(1.72)
+        .max(1.2);
+    let sc = h_m / 1.72;
+    let hip_y = peak_human.rest_heads[HumanBone::Pelvis as usize].y;
+    let crotch_y = (hip_y - 0.095 * sc).clamp(0.42 * h_m, 0.52 * h_m);
+
+    // 1. Real Geometric Crease AO Contrast via `crate::pelvic_shading::compute_cavity_ao`.
+    let cavity = compute_cavity_ao(
+        &peak_human.positions,
+        &peak_human.normals,
+        &peak_human.indices,
+    );
+    let mut roi_cav: Vec<f32> = peak_human
+        .rest_positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if p.x.abs() < 0.145 * sc && p.y > 0.37 * h_m && p.y < 0.57 * h_m {
+                cavity.get(i).copied().filter(|v| v.is_finite())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !roi_cav.is_empty() {
+        roi_cav.sort_by(f32::total_cmp);
+        let p25 = roi_cav[roi_cav.len() / 4];
+        let p98 = roi_cav[((roi_cav.len() * 98) / 100).min(roi_cav.len() - 1)];
+        report.ridge_ao_p25 = p25;
+        report.sulcus_ao_p98 = p98;
+        report.crease_ao_contrast = (p98 - p25).clamp(0.0, 1.0);
+    }
+
+    // 2. Surrounding Muscles (Both Sexes) via `HipPelvisMuscleRig`.
+    //    Build on canonical `rest_human` so erect male shaft geometry never shifts
+    //    `measure_body_envelope`'s anterior pubic wall measurement (`front_pelvis_z`),
+    //    then evaluate live muscle bulges & furrows on `peak_human`'s identical topology.
+    let muscles = HipPelvisMuscleRig::build(rest_human, 1.0);
+    let poses = standard_pelvis_stress_poses();
+
+    let mut glut_max_mm = 0.0f32;
+    let mut rf_max_mm = 0.0f32;
+    let mut ing_max_mm = 0.0f32;
+    let mut add_cord_max_mm = 0.0f32;
+    let mut abd_spread = 0.0f32;
+
+    for (pname, pose) in &poses {
+        let (mut p_pos, p_nrm) = peak_human.posed(pose);
+        let pre_pos = p_pos.clone();
+        // Exercise PFContract tone on Idle to measure maximal gluteus/core firming,
+        // and moderate active tone on dynamic locomotion/squat poses.
+        let pf_tone = if *pname == "Idle" {
+            1.0
+        } else if *pname == "DeepSquat" || *pname == "HighLegLift" {
+            0.35
+        } else {
+            0.20
+        };
+        let coupling = muscles.apply_hip_muscles_into(
+            pose,
+            &peak_human.rest_heads,
+            &peak_human.parents,
+            pf_tone,
+            &mut p_pos,
+            &p_nrm,
+        );
+        glut_max_mm = glut_max_mm.max(coupling.gluteus_bulge_mm);
+        rf_max_mm = rf_max_mm.max(coupling.rectus_femoris_bulge_mm);
+        add_cord_max_mm = add_cord_max_mm.max(coupling.adductor_cord_mm);
+        if *pname == "WideAbduction" {
+            abd_spread = coupling.thigh_abduction_labial_spread;
+        }
+        // Measure actual geometric inward inguinal furrow displacement on posed vertices.
+        for k in 0..muscles.vert_idx.len() {
+            let mid = muscles.muscle_id[k];
+            if mid == HipMuscleId::InguinalLigamentL as u8
+                || mid == HipMuscleId::InguinalLigamentR as u8
+            {
+                let vi = muscles.vert_idx[k] as usize;
+                if vi < p_pos.len() && vi < pre_pos.len() && vi < p_nrm.len() {
+                    let inward_mm = -(p_pos[vi] - pre_pos[vi]).dot(p_nrm[vi]) * 1000.0;
+                    if inward_mm.is_finite() {
+                        ing_max_mm = ing_max_mm.max(inward_mm);
+                    }
+                }
+            }
+        }
+    }
+
+    // Measure zero-allocation `HipPelvisMuscleRig::apply_hip_muscles_into` p50 latency (us).
+    let squat_pose = &poses[3].1;
+    let (base_sq_pos, base_sq_nrm) = peak_human.posed(squat_pose);
+    let mut scratch_pos = base_sq_pos.clone();
+    for _ in 0..5 {
+        scratch_pos.copy_from_slice(&base_sq_pos);
+        black_box(muscles.apply_hip_muscles_into(
+            black_box(squat_pose),
+            &peak_human.rest_heads,
+            &peak_human.parents,
+            0.35,
+            &mut scratch_pos,
+            &base_sq_nrm,
+        ));
+    }
+    let n_bench = 60usize;
+    let mut times_us = Vec::with_capacity(n_bench);
+    for _ in 0..n_bench {
+        scratch_pos.copy_from_slice(&base_sq_pos);
+        let t0 = Instant::now();
+        let c = muscles.apply_hip_muscles_into(
+            black_box(squat_pose),
+            &peak_human.rest_heads,
+            &peak_human.parents,
+            0.35,
+            &mut scratch_pos,
+            &base_sq_nrm,
+        );
+        black_box(c);
+        black_box(scratch_pos.first());
+        times_us.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    times_us.sort_by(f64::total_cmp);
+
+    report.gluteus_maximus_bulge_mm = glut_max_mm;
+    report.rectus_femoris_bulge_mm = rf_max_mm;
+    report.inguinal_furrow_mm = ing_max_mm;
+    report.adductor_cord_mm = add_cord_max_mm;
+    report.hip_muscle_p50_us = times_us[n_bench / 2];
+
+    // 3. Sex-specific real anatomical mesh measurements.
+    match kind {
+        PelvicAnatomyKind::Male => {
+            measure_male_fidelity(rest_human, peak_human, pf_human, crotch_y, sc, &mut report);
+        }
+        PelvicAnatomyKind::Female => {
+            report.thigh_abduction_labial_spread = abd_spread;
+            measure_female_fidelity(rest_human, peak_human, pf_human, crotch_y, sc, &mut report);
+        }
+        PelvicAnatomyKind::Neutral => {}
+    }
+
+    report
+}
+
+fn measure_male_fidelity(
+    rest_human: &GrownHuman,
+    peak_human: &GrownHuman,
+    pf_human: &GrownHuman,
+    crotch_y: f32,
+    sc: f32,
+    report: &mut PelvicFidelityReport,
+) {
+    let peak_pos = &peak_human.positions;
+    let rest_pos = &rest_human.positions;
+    let pf_pos = &pf_human.positions;
+    let nv = peak_pos.len().min(rest_pos.len()).min(pf_pos.len());
+    if nv == 0 {
+        return;
+    }
+
+    // Locate anterior pubic symphysis reference wall just superior to the shaft base.
+    let mut z_pubis_sum = 0.0f32;
+    let mut z_pubis_cnt = 0usize;
+    for &p in peak_pos {
+        if p.x.abs() < 0.028 * sc
+            && p.y > crotch_y + 0.055 * sc
+            && p.y < crotch_y + 0.095 * sc
+            && p.z > 0.04 * sc
+        {
+            z_pubis_sum += p.z;
+            z_pubis_cnt += 1;
+        }
+    }
+    let z_pubis = if z_pubis_cnt > 0 {
+        z_pubis_sum / z_pubis_cnt as f32
+    } else {
+        0.085 * sc
+    };
+
+    // Locate distal glans apex on erect peak_human (maximum +Z in midline shaft/glans region).
+    let mut p_tip = vec3(0.0, crotch_y, z_pubis);
+    let mut best_z = f32::MIN;
+    for (i, &p) in peak_pos.iter().enumerate() {
+        let is_mucosa = peak_human
+            .skin_masks
+            .get(i)
+            .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+        if p.x.abs() < 0.036 * sc
+            && p.y > crotch_y - 0.075 * sc
+            && p.y < crotch_y + 0.12 * sc
+            && (is_mucosa || p.z > z_pubis + 0.04 * sc)
+            && p.z > best_z
+        {
+            best_z = p.z;
+            p_tip = p;
+        }
+    }
+
+    // Locate shaft root center where shaft emerges from pubic wall.
+    let mut root_y_sum = 0.0f32;
+    let mut root_cnt = 0usize;
+    for &p in peak_pos {
+        if p.x.abs() < 0.026 * sc
+            && p.z > z_pubis + 0.005 * sc
+            && p.z < z_pubis + 0.026 * sc
+            && p.y > crotch_y - 0.025 * sc
+            && p.y < crotch_y + 0.055 * sc
+        {
+            root_y_sum += p.y;
+            root_cnt += 1;
+        }
+    }
+    let root_y = if root_cnt > 0 {
+        root_y_sum / root_cnt as f32
+    } else {
+        crotch_y + 0.012 * sc
+    };
+    let p_root = vec3(0.0, root_y, z_pubis);
+    let shaft_vec = p_tip - p_root;
+    let shaft_len = shaft_vec.length();
+    if shaft_len > 0.02 * sc {
+        report.shaft_glans_length_mm = shaft_len * 1000.0;
+        let axis = shaft_vec / shaft_len;
+
+        // Bin radial profile along the erect shaft/sulcus/corona/glans (`u in [0.55, 0.96]`)
+        // to measure true corona flare overhang relative to coronal sulcus.
+        const BINS: usize = 20;
+        let mut bin_radii: [Vec<f32>; BINS] = core::array::from_fn(|_| Vec::new());
+        for &p in peak_pos {
+            let rel = p - p_root;
+            let s = rel.dot(axis);
+            let u = s / shaft_len;
+            if !(0.52..=0.96).contains(&u) {
+                continue;
+            }
+            let r_perp = (rel - axis * s).length();
+            if r_perp < 0.004 * sc || r_perp > 0.036 * sc {
+                continue;
+            }
+            let bi = (((u - 0.52) / (0.96 - 0.52)) * BINS as f32) as usize;
+            let bi = bi.min(BINS - 1);
+            bin_radii[bi].push(r_perp);
+        }
+
+        let mut profile = [0.0f32; BINS];
+        for (bi, vals) in bin_radii.iter_mut().enumerate() {
+            if !vals.is_empty() {
+                vals.sort_by(f32::total_cmp);
+                // 85th percentile captures dorsal/lateral corona ridge cleanly.
+                let idx = ((vals.len() * 85) / 100).min(vals.len() - 1);
+                profile[bi] = vals[idx];
+            }
+        }
+
+        // Coronal sulcus sits around u in [0.64..0.82] (bins 5..=13); corona sits distal to it.
+        let mut sulcus_bi = 8usize;
+        let mut r_sulcus = f32::MAX;
+        for bi in 4..=13 {
+            if profile[bi] > 1e-4 && profile[bi] < r_sulcus {
+                r_sulcus = profile[bi];
+                sulcus_bi = bi;
+            }
+        }
+        let mut r_corona = 0.0f32;
+        for bi in (sulcus_bi + 1)..BINS.min(18) {
+            if profile[bi] > r_corona {
+                r_corona = profile[bi];
+            }
+        }
+        if r_sulcus < f32::MAX && r_sulcus > 1e-4 && r_corona > 1e-4 {
+            report.corona_overhang_ratio = (r_corona / r_sulcus).clamp(0.5, 2.5);
+        }
+    }
+
+    // Identify pure scrotal sac vertices on erect `peak_human` (Pelvis-weighted, below
+    // erect shaft base, anterior to perineum, strictly excluding ThighL/ThighR medial walls),
+    // then track the EXACT vertex indices across `rest_human` and `pf_human`!
+    let mut scrotal_verts: Vec<usize> = Vec::new();
+    for i in 0..nv {
+        let p = peak_pos[i];
+        let is_mucosa = peak_human
+            .skin_masks
+            .get(i)
+            .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+        let pelvis_dom = peak_human
+            .bones
+            .get(i)
+            .zip(peak_human.weights.get(i))
+            .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.55);
+        if pelvis_dom
+            && !is_mucosa
+            && p.x.abs() < 0.042 * sc
+            && p.y < crotch_y - 0.010 * sc
+            && p.y > crotch_y - 0.14 * sc
+            && p.z > 0.002 * sc
+            && p.z < z_pubis + 0.075 * sc
+        {
+            scrotal_verts.push(i);
+        }
+    }
+
+    if !scrotal_verts.is_empty() {
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut left_min_y = f32::MAX;
+        let mut right_min_y = f32::MAX;
+        let mut rest_ys: Vec<(f32, usize)> = Vec::with_capacity(scrotal_verts.len());
+
+        for &vi in &scrotal_verts {
+            let p = rest_pos[vi];
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            if p.x > 0.004 * sc {
+                left_min_y = left_min_y.min(p.y);
+            } else if p.x < -0.004 * sc {
+                right_min_y = right_min_y.min(p.y);
+            }
+            rest_ys.push((p.y, vi));
+        }
+
+        if max_x > min_x {
+            report.scrotal_width_mm = (max_x - min_x) * 1000.0;
+        }
+        if left_min_y < f32::MAX && right_min_y < f32::MAX {
+            report.scrotal_lr_asymmetry_mm = (right_min_y - left_min_y).abs() * 1000.0;
+        }
+
+        // Cremasteric lift (Rest -> PFContract) on the lowest 15% scrotal fundus vertices.
+        rest_ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let fundus_n = (rest_ys.len() / 6).max(6).min(rest_ys.len());
+        let mut lift_sum = 0.0f32;
+        for &(_, vi) in &rest_ys[..fundus_n] {
+            lift_sum += pf_pos[vi].y - rest_pos[vi].y;
+        }
+        report.cremaster_lift_mm = (lift_sum / fundus_n as f32) * 1000.0;
+    }
+}
+
+fn measure_female_fidelity(
+    rest_human: &GrownHuman,
+    peak_human: &GrownHuman,
+    pf_human: &GrownHuman,
+    crotch_y: f32,
+    sc: f32,
+    report: &mut PelvicFidelityReport,
+) {
+    let peak_pos = &peak_human.positions;
+    let rest_pos = &rest_human.positions;
+    let pf_pos = &pf_human.positions;
+    let nv = peak_pos.len().min(rest_pos.len()).min(pf_pos.len());
+    if nv == 0 {
+        return;
+    }
+
+    let out_ax = vec3(0.0, -0.82, 0.57).normalize();
+    let vest_in_dir = (-out_ax * 0.86 + vec3(0.0, 0.34, -0.38)).normalize();
+
+    // 1. Topological inward vestibule/introitus recess depth along `vest_in_dir`,
+    //    restricted to mucosal vertices inside a local cylinder around the introitus apex.
+    let mut best_in = f32::MIN;
+    let mut p_deep = Vec3::ZERO;
+    for i in 0..nv {
+        let is_mucosa = peak_human
+            .skin_masks
+            .get(i)
+            .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+        let p = peak_pos[i];
+        if is_mucosa
+            && p.x.abs() < 0.022 * sc
+            && p.y > crotch_y - 0.035 * sc
+            && p.y < crotch_y + 0.045 * sc
+            && p.z > -0.028 * sc
+        {
+            let d_in = p.dot(vest_in_dir);
+            if d_in > best_in {
+                best_in = d_in;
+                p_deep = p;
+            }
+        }
+    }
+    if best_in > f32::MIN {
+        let mut cyl_in = Vec::new();
+        for i in 0..nv {
+            let is_mucosa = peak_human
+                .skin_masks
+                .get(i)
+                .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+            if !is_mucosa {
+                continue;
+            }
+            let p = peak_pos[i];
+            let rel = p - p_deep;
+            let axial = rel.dot(vest_in_dir);
+            let radial = (rel - vest_in_dir * axial).length();
+            if radial < 0.018 * sc && axial <= 0.002 * sc && axial > -0.035 * sc {
+                cyl_in.push(p.dot(vest_in_dir));
+            }
+        }
+        if cyl_in.len() >= 4 {
+            cyl_in.sort_by(f32::total_cmp);
+            let rim = cyl_in[(cyl_in.len() * 5) / 100];
+            let deep = cyl_in[cyl_in.len() - 1];
+            report.introitus_recess_depth_mm = ((deep - rim) * 1000.0).max(0.0);
+        }
+    }
+
+    // 2. Labia majora cushion outward relief vs surface interlabial sulcus
+    //    within the central vulvar band (strictly excluding deep introitus floor
+    //    and lower thigh drop-off).
+    let mut majora_proj = Vec::new();
+    let mut sulcus_proj = Vec::new();
+    let cavity_cutoff = if best_in > f32::MIN {
+        best_in - 0.012 * sc
+    } else {
+        f32::MAX
+    };
+    for i in 0..nv {
+        let p = peak_pos[i];
+        if p.y < crotch_y - 0.018 * sc
+            || p.y > crotch_y + 0.042 * sc
+            || p.z < -0.005 * sc
+            || p.z > 0.042 * sc
+        {
+            continue;
+        }
+        let is_mucosa = peak_human
+            .skin_masks
+            .get(i)
+            .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+        let ax = p.x.abs();
+        let proj = p.dot(out_ax);
+        if !is_mucosa && ax >= 0.015 * sc && ax <= 0.035 * sc {
+            majora_proj.push(proj);
+        } else if ax >= 0.006 * sc && ax < 0.015 * sc && p.dot(vest_in_dir) < cavity_cutoff {
+            sulcus_proj.push(proj);
+        }
+    }
+    if !majora_proj.is_empty() && !sulcus_proj.is_empty() {
+        majora_proj.sort_by(f32::total_cmp);
+        sulcus_proj.sort_by(f32::total_cmp);
+        let crest = majora_proj[((majora_proj.len() * 90) / 100).min(majora_proj.len() - 1)];
+        let sulcus = sulcus_proj[sulcus_proj.len() / 2];
+        report.majora_relief_mm = ((crest - sulcus) * 1000.0).max(0.0);
+    }
+
+    // 3. Pelvic-floor levator lift displacement (`Rest -> PFContract`) across perineal/vulvar floor.
+    let mut lifts_mm = Vec::new();
+    for i in 0..nv {
+        let r = rest_pos[i];
+        if r.x.abs() < 0.042 * sc
+            && r.y > crotch_y - 0.042 * sc
+            && r.y < crotch_y + 0.032 * sc
+            && r.z > -0.065 * sc
+            && r.z < 0.028 * sc
+        {
+            let dy_mm = (pf_pos[i].y - r.y) * 1000.0;
+            if dy_mm.is_finite() {
+                lifts_mm.push(dy_mm);
+            }
+        }
+    }
+    if !lifts_mm.is_empty() {
+        lifts_mm.sort_by(f32::total_cmp);
+        let p98 = lifts_mm[((lifts_mm.len() * 98) / 100).min(lifts_mm.len() - 1)];
+        report.pf_lift_displacement_mm = p98.max(0.0);
+    }
 }

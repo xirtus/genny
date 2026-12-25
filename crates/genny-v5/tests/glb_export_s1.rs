@@ -842,3 +842,129 @@ fn export_pelvic_secondary_joints_25_with_color_0_and_pelvic_morph_alignment() {
         }
     }
 }
+
+#[test]
+fn export_pelvic_micro_rig_31_joints_male_and_female() {
+    use genny_v5::pelvic_micro_rig::{
+        FEMALE_MICRO_JOINT_NAMES, MALE_MICRO_JOINT_NAMES, MICRO_JOINT_COUNT,
+    };
+
+    // Backward compatibility: default must remain false (21 joints).
+    assert!(!GlbExportOptions::default().include_pelvic_micro_rig);
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let build_opts = BuildOptions::default();
+
+    for (arch, expected_names) in [
+        (Archetype::MuscularMale, &MALE_MICRO_JOINT_NAMES),
+        (Archetype::SlimAthleticFemale, &FEMALE_MICRO_JOINT_NAMES),
+    ] {
+        let human = basis.build_archetype(
+            cage,
+            arch,
+            true,
+            &PelvicTissueDrive::default(),
+            &build_opts,
+        );
+        let rig = FacialMuscleRig::build(&human);
+        let opts = GlbExportOptions {
+            include_pelvic_micro_rig: true,
+            ..GlbExportOptions::default()
+        };
+
+        let glb = export_rigged_glb(&human, Some(&rig), &[], &opts)
+            .expect("31-joint PelvicMicroRig GLB export must succeed");
+        let summary = validate_glb_bytes(&glb)
+            .expect("31-joint PelvicMicroRig GLB validation must pass");
+
+        assert_eq!(
+            summary.joint_count,
+            BONE_COUNT + MICRO_JOINT_COUNT,
+            "{}: expected 31 joints (21 + 10 PelvicMicroRig)",
+            arch.label()
+        );
+        assert_eq!(summary.joint_count, 31);
+        assert_eq!(summary.body_vertex_count, human.positions.len());
+
+        let (json_str, _) = glb_chunks(&glb);
+        for &jname in expected_names {
+            assert!(
+                json_str.contains(&format!(r#""name":"{jname}""#)),
+                "{}: missing 31-joint micro-rig node '{jname}'",
+                arch.label()
+            );
+        }
+
+        // Verify Pelvis (node 0) roots the micro-rig hierarchy.
+        let pelvis_start = json_str
+            .find(r#""nodes":[{"name":"Pelvis""#)
+            .expect("missing top-level nodes[0] Pelvis");
+        let pelvis_end = pelvis_start + json_str[pelvis_start..].find('}').unwrap();
+        let pelvis_node = &json_str[pelvis_start..=pelvis_end];
+        assert!(
+            pelvis_node.contains("21"),
+            "{}: Pelvis node must parent PelvisFloor (21): {pelvis_node}",
+            arch.label()
+        );
+
+        // Verify 31 exact finite IBMs.
+        let ibms = extract_skin_ibms(&glb);
+        assert_eq!(ibms.len(), 31);
+        for (ji, ibm) in ibms.iter().enumerate() {
+            assert!(
+                ibm.iter().all(|v| v.is_finite()),
+                "{}: non-finite IBM at joint {ji}",
+                arch.label()
+            );
+            assert!((ibm[0] - 1.0).abs() < 1e-6 && (ibm[5] - 1.0).abs() < 1e-6);
+            assert!((ibm[10] - 1.0).abs() < 1e-6 && (ibm[15] - 1.0).abs() < 1e-6);
+            if ji >= BONE_COUNT {
+                let head_y = -ibm[13];
+                assert!(
+                    (0.45..1.25).contains(&head_y),
+                    "{}: micro joint {ji} unexpected head_y={head_y}",
+                    arch.label()
+                );
+            }
+        }
+
+        // Verify smooth normalized vertex skin weights across the 10 micro-joints.
+        let (joints, weights) = extract_body_joints_and_weights(&glb);
+        assert_eq!(joints.len(), human.positions.len());
+        assert_eq!(weights.len(), human.positions.len());
+        let mut micro_counts = [0usize; MICRO_JOINT_COUNT];
+        for (vi, (j, w)) in joints.iter().zip(&weights).enumerate() {
+            let sum: f32 = w.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-3,
+                "{}: unnormalized weights sum={sum} at vertex {vi}",
+                arch.label()
+            );
+            for k in 0..4 {
+                assert!(
+                    usize::from(j[k]) < 31,
+                    "{}: joint index {} >= 31 at vertex {vi}",
+                    arch.label(),
+                    j[k]
+                );
+                if usize::from(j[k]) >= BONE_COUNT && w[k] > 0.02 {
+                    micro_counts[usize::from(j[k]) - BONE_COUNT] += 1;
+                }
+            }
+        }
+        println!(
+            "31-joint PelvicMicroRig ({}): {:?} -> counts {:?}",
+            arch.label(),
+            expected_names,
+            micro_counts
+        );
+        let covered_joints = micro_counts.iter().filter(|&&c| c >= 10).count();
+        assert_eq!(
+            covered_joints, MICRO_JOINT_COUNT,
+            "{}: all 10 micro-joints must smoothly weight >= 10 vertices, got {:?}",
+            arch.label(),
+            micro_counts
+        );
+    }
+}

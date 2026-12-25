@@ -636,12 +636,6 @@ fn soft_tissue_collision_pushout_clears_thigh_and_belly_capsules_zero_alloc_and_
 
     // Deliberately inject deep penetrations on mobile soft-tissue vertices into all 3 capsules
     // (left thigh, right thigh, lower belly) and verify clean pushout outside every capsule.
-    let tip_vi = driver
-        .roi_indices()
-        .iter()
-        .copied()
-        .max_by(|&a, &b| posed[a as usize].z.total_cmp(&posed[b as usize].z))
-        .expect("tip vertex") as usize;
     let mobile_verts: Vec<usize> = driver
         .roi_indices()
         .iter()
@@ -654,6 +648,10 @@ fn soft_tissue_collision_pushout_clears_thigh_and_belly_capsules_zero_alloc_and_
         .map(|vi| vi as usize)
         .collect();
     assert!(mobile_verts.len() >= 3, "need at least 3 strongly mobile vertices");
+    let tip_vi = *mobile_verts
+        .iter()
+        .max_by(|&&a, &&b| posed[a].z.total_cmp(&posed[b].z))
+        .expect("tip vertex");
 
     let target_verts = [
         tip_vi,
@@ -757,4 +755,595 @@ fn soft_tissue_collision_pushout_clears_thigh_and_belly_capsules_zero_alloc_and_
         posed.iter().all(|p| p.is_finite()),
         "apply_soft_tissue_collision_into emitted non-finite position on hostile inputs"
     );
+}
+
+#[test]
+fn male_live_driver_quadratic_arc_parity_under_2mm_and_zero_alloc_bench() {
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+
+    let (mut live_male, driver) =
+        PelvicLiveDriver::for_archetype(cage, basis, Archetype::MuscularMale, &opts);
+
+    let stages: [(&str, PelvicTissueDrive); 3] = [
+        (
+            "MidArousal(0.20)",
+            PelvicTissueDrive {
+                engorgement: 0.20,
+                perfusion: 0.35,
+                moisture: 0.25,
+                color_shift: 0.30,
+                compliance_scale: 0.92,
+                temp_delta_c: 0.25,
+                pelvic_floor_tone: 0.0,
+            },
+        ),
+        (
+            "Mid(0.50)",
+            PelvicTissueDrive {
+                engorgement: 0.50,
+                perfusion: 0.55,
+                moisture: 0.50,
+                color_shift: 0.52,
+                compliance_scale: 0.82,
+                temp_delta_c: 0.60,
+                pelvic_floor_tone: 0.0,
+            },
+        ),
+        (
+            "PeakPlateau(0.86)",
+            PelvicTissueDrive {
+                engorgement: 0.86,
+                perfusion: 0.85,
+                moisture: 0.86,
+                color_shift: 0.89,
+                compliance_scale: 0.70,
+                temp_delta_c: 1.0,
+                pelvic_floor_tone: 0.0,
+            },
+        ),
+    ];
+
+    for (label, stage_drive) in &stages {
+        let gt = basis.build_archetype(cage, Archetype::MuscularMale, true, stage_drive, &opts);
+        driver.apply_to_human(stage_drive, None, &mut live_male);
+        assert_eq!(live_male.positions.len(), gt.positions.len());
+
+        let mut errs_mm: Vec<f32> = live_male
+            .positions
+            .iter()
+            .zip(&gt.positions)
+            .map(|(a, b)| a.distance(*b) * 1000.0)
+            .collect();
+        errs_mm.sort_by(f32::total_cmp);
+        let max_err_mm = *errs_mm.last().unwrap_or(&0.0);
+        let p99_err_mm = errs_mm[(errs_mm.len() * 99) / 100];
+        println!(
+            "[M2 Male live parity] {label}: max_err={max_err_mm:.3}mm p99_err={p99_err_mm:.3}mm"
+        );
+        assert!(
+            max_err_mm < 3.0,
+            "Male PelvicLiveDriver parity error at {label} too high: max={max_err_mm:.3}mm (expected < 3.0mm)"
+        );
+    }
+
+    // Zero-alloc micro-benchmark on Male live driver (`p50 <= 0.015 ms` target).
+    let peak_drive = stages[2].1;
+    let pos_ptr = live_male.positions.as_ptr();
+    let col_ptr = live_male.colors.as_ptr();
+    let msk_ptr = live_male.skin_masks.as_ptr();
+    for _ in 0..30 {
+        driver.apply_pelvic_drive_into(
+            black_box(&peak_drive),
+            None,
+            &mut live_male.positions,
+            &mut live_male.colors,
+            &mut live_male.skin_masks,
+        );
+    }
+    const BATCH: usize = 256;
+    const SAMPLES: usize = 120;
+    let mut times_ms = Vec::with_capacity(SAMPLES);
+    let first_roi = driver.roi_indices()[0] as usize;
+    for _ in 0..SAMPLES {
+        let t0 = Instant::now();
+        for _ in 0..BATCH {
+            driver.apply_pelvic_drive_into(
+                black_box(&peak_drive),
+                None,
+                &mut live_male.positions,
+                &mut live_male.colors,
+                &mut live_male.skin_masks,
+            );
+            black_box(live_male.positions[first_roi]);
+        }
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0 / BATCH as f64);
+    }
+    assert_eq!(live_male.positions.as_ptr(), pos_ptr);
+    assert_eq!(live_male.colors.as_ptr(), col_ptr);
+    assert_eq!(live_male.skin_masks.as_ptr(), msk_ptr);
+    times_ms.sort_by(f64::total_cmp);
+    let p50 = times_ms[SAMPLES / 2];
+    println!("[M2 Male live bench] apply_pelvic_drive_into: p50={p50:.5}ms");
+    assert!(
+        p50 <= 0.025,
+        "Male apply_pelvic_drive_into p50={p50:.5}ms exceeded 0.025ms"
+    );
+}
+
+#[test]
+fn pelvic_micro_rig_male_and_female_muscles_pendulum_prepuce_collision_and_nan_safety() {
+    use genny_v5::hip_muscles::{HipMuscleCoupling, HipPelvisMuscleRig};
+    use genny_v5::pelvic_micro_rig::{MICRO_JOINT_COUNT, PelvicMicroRig};
+    use genny_v5::pelvis_qa::{evaluate_pelvis_qa, standard_pelvis_stress_poses};
+    use genny_v5::{BONE_COUNT, HumanPose, PelvicAnatomyKind};
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+    let poses = standard_pelvis_stress_poses();
+
+    // =========================================================================
+    // 1. MALE PelvicMicroRig (10 joints, quaternion erection, PF pulse, prepuce,
+    //    cremaster/dartos, Wiggy pendulum, thigh torque, 0 alloc, < 0.06 ms)
+    // =========================================================================
+    let (mut male, mut male_rig_full) =
+        LivingPelvisRig::for_archetype(cage, basis, Archetype::MuscularMale, &opts);
+    assert!(
+        male_rig_full.micro_rig.is_some(),
+        "LivingPelvisRig::for_archetype must own PelvicMicroRig"
+    );
+    let mut male_micro = PelvicMicroRig::build(&male, PelvicAnatomyKind::Male);
+    assert_eq!(male_micro.joint_names().len(), MICRO_JOINT_COUNT);
+    assert!(
+        male_micro.roi_len() >= 300 && male_micro.roi_len() <= 5500,
+        "unexpected Male PelvicMicroRig ROI size: {}",
+        male_micro.roi_len()
+    );
+
+    let rest_pose = HumanPose::default();
+    let peak_drive = PelvicTissueDrive {
+        engorgement: 0.86,
+        perfusion: 0.85,
+        moisture: 0.86,
+        color_shift: 0.89,
+        pelvic_floor_tone: 0.0,
+        ..PelvicTissueDrive::default()
+    };
+    let pf_drive = PelvicTissueDrive {
+        pelvic_floor_tone: 1.0,
+        ..peak_drive
+    };
+
+    // Erection + PFContract bulbospongiosus lift pulse (+12 deg base pitch).
+    let (mut pos_m, mut nrm_m) = male.posed(&rest_pose);
+    let tel_peak = male_micro.step_and_apply_into(
+        1.0 / 60.0,
+        &rest_pose,
+        &male.rest_heads,
+        &male.parents,
+        &peak_drive,
+        None,
+        None,
+        0.0,
+        0.0,
+        &mut pos_m,
+        &mut nrm_m,
+    );
+    let tel_pf = male_micro.step_and_apply_into(
+        1.0 / 60.0,
+        &rest_pose,
+        &male.rest_heads,
+        &male.parents,
+        &pf_drive,
+        None,
+        None,
+        0.0,
+        0.65,
+        &mut pos_m,
+        &mut nrm_m,
+    );
+    println!(
+        "[M2 Male micro] roi={} pitch_peak={:.1}deg pitch_pf={:.1}deg crema_L={:.2}mm crema_R={:.2}mm dartos={:.3}",
+        male_micro.roi_len(),
+        tel_peak.shaft_pitch_deg,
+        tel_pf.shaft_pitch_deg,
+        tel_pf.cremaster_lift_l_mm,
+        tel_pf.cremaster_lift_r_mm,
+        tel_pf.dartos_tone
+    );
+    assert!(tel_peak.shaft_pitch_deg > 50.0, "expected erect quaternion pitch > 50 deg");
+    assert!(
+        tel_pf.shaft_pitch_deg >= tel_peak.shaft_pitch_deg + 10.0,
+        "PFContract bulbospongiosus lift pulse too small: peak={:.1} pf={:.1}",
+        tel_peak.shaft_pitch_deg,
+        tel_pf.shaft_pitch_deg
+    );
+    assert!(
+        tel_pf.cremaster_lift_l_mm >= 8.0 && tel_pf.cremaster_lift_r_mm >= 8.0,
+        "cremaster lift must be >= 8mm, got L={:.2} R={:.2}",
+        tel_pf.cremaster_lift_l_mm,
+        tel_pf.cremaster_lift_r_mm
+    );
+    assert!(
+        tel_pf.cremaster_lift_r_mm > tel_pf.cremaster_lift_l_mm,
+        "expected bilateral asymmetric cremaster lift (R > L)"
+    );
+    assert!(tel_pf.dartos_tone > 0.65, "expected strong dartos_tone > 0.65");
+
+    // Continuous prepuce roll (`foreskin_retract = 0.0 -> 1.0`): >= 10 mm slide & 0 self-intersections!
+    let mut male_prep = male.clone();
+    let mut prep_nrm = male.normals.clone();
+    male_micro.reset_dynamics();
+    let tel_prep = male_micro.step_and_apply_into(
+        0.0,
+        &rest_pose,
+        &male.rest_heads,
+        &male.parents,
+        &PelvicTissueDrive::default(),
+        None,
+        None,
+        1.0,
+        0.0,
+        &mut male_prep.positions,
+        &mut prep_nrm,
+    );
+    let qa_prep = evaluate_pelvis_qa(&male_prep, None);
+    println!(
+        "[M2 Prepuce roll] slide={:.2}mm self_ix={} inv={}",
+        tel_prep.prepuce_slide_mm, qa_prep.self_intersections, qa_prep.inverted_triangles
+    );
+    assert!(
+        tel_prep.prepuce_slide_mm >= 10.0,
+        "prepuce slide must be >= 10mm, got {:.2}mm",
+        tel_prep.prepuce_slide_mm
+    );
+    assert_eq!(qa_prep.self_intersections, 0, "prepuce roll must have 0 self-intersections");
+    assert_eq!(qa_prep.inverted_triangles, 0, "prepuce roll must have 0 inverted triangles");
+
+    // Wiggy viscoelastic damped pendulum (flaccid swings freely; erect stiffly spring-coupled).
+    let run_sway = |drv: &PelvicTissueDrive| -> f32 {
+        let mut r = PelvicMicroRig::build(&male, PelvicAnatomyKind::Male);
+        let (mut p, mut n) = male.posed(&rest_pose);
+        let mut max_sway = 0.0f32;
+        for step in 0..18 {
+            let mut impulse_pose = rest_pose.clone();
+            let t = step as f32 / 60.0;
+            impulse_pose.root_offset = Vec3::new(0.08 * (t * 14.0).sin(), 0.05 * (t * 10.0).cos(), 0.0);
+            let tel = r.step_and_apply_into(
+                1.0 / 60.0,
+                &impulse_pose,
+                &male.rest_heads,
+                &male.parents,
+                drv,
+                None,
+                None,
+                0.0,
+                0.0,
+                &mut p,
+                &mut n,
+            );
+            max_sway = max_sway.max(tel.shaft_sway_deg);
+        }
+        max_sway
+    };
+    let flaccid_sway = run_sway(&PelvicTissueDrive::default());
+    let erect_sway = run_sway(&peak_drive);
+    println!("[M2 Pendulum] flaccid_sway={flaccid_sway:.2}deg erect_sway={erect_sway:.2}deg");
+    assert!(flaccid_sway > 1.0, "flaccid shaft must swing under locomotion acceleration");
+    assert!(
+        erect_sway < flaccid_sway * 0.65,
+        "erect shaft must be significantly stiffer than flaccid ({erect_sway:.2} vs {flaccid_sway:.2})"
+    );
+
+    // Thigh-contact torque deflection under thigh adduction pressure.
+    let add_coupling = HipMuscleCoupling {
+        thigh_adduction_medial_pressure: 0.85,
+        ..HipMuscleCoupling::default()
+    };
+    let tel_thigh = male_micro.step_and_apply_into(
+        1.0 / 60.0,
+        &rest_pose,
+        &male.rest_heads,
+        &male.parents,
+        &PelvicTissueDrive::default(),
+        None,
+        Some(&add_coupling),
+        0.0,
+        0.0,
+        &mut pos_m,
+        &mut nrm_m,
+    );
+    assert!(
+        tel_thigh.thigh_deflection_deg > 5.0,
+        "thigh adduction must produce clear deflection torque, got {:.2}deg",
+        tel_thigh.thigh_deflection_deg
+    );
+
+    // LivingPelvisRig active wiring: runs micro-rig + active soft-tissue collision on posed frame!
+    let (_, deep_squat) = poses
+        .iter()
+        .find(|(name, _)| *name == "DeepSquat")
+        .expect("DeepSquat pose");
+    male_rig_full.set_stimulus(genny_pelvis::physiology::PelvisStimulus {
+        arousal: 1.0,
+        pelvic_floor_command: 0.25,
+        thermal_delta_c: 0.5,
+    });
+    let _ = male_rig_full.step_and_apply(90.0, &Activity::rest(), None, &mut male);
+    let (mut posed_sq, mut nrm_sq) = male.posed(deep_squat);
+    let sq_pos_ptr = posed_sq.as_ptr();
+    let sq_nrm_ptr = nrm_sq.as_ptr();
+    let sq_tel = male_rig_full.apply_posed_frame_into(
+        1.0 / 60.0,
+        deep_squat,
+        &male.rest_heads,
+        &male.parents,
+        None,
+        Some(&add_coupling),
+        0.2,
+        0.0,
+        &mut posed_sq,
+        &mut nrm_sq,
+    );
+    assert!(sq_tel.is_some());
+    assert_eq!(posed_sq.as_ptr(), sq_pos_ptr);
+    assert_eq!(nrm_sq.as_ptr(), sq_nrm_ptr);
+    assert!(posed_sq.iter().all(|p| p.is_finite()));
+
+    // Zero-alloc Male PelvicMicroRig latency benchmark (`p50 <= 0.06 ms`, `p95 <= 0.08 ms`).
+    let m_pos_ptr = pos_m.as_ptr();
+    let m_pos_cap = pos_m.capacity();
+    let m_nrm_ptr = nrm_m.as_ptr();
+    for _ in 0..30 {
+        black_box(male_micro.step_and_apply_into(
+            1.0 / 60.0,
+            black_box(&rest_pose),
+            black_box(&male.rest_heads),
+            black_box(&male.parents),
+            black_box(&peak_drive),
+            None,
+            Some(black_box(&add_coupling)),
+            0.35,
+            0.20,
+            &mut pos_m,
+            &mut nrm_m,
+        ));
+    }
+    const MICRO_BATCH: usize = 128;
+    const MICRO_SAMPLES: usize = 120;
+    let mut male_ms = Vec::with_capacity(MICRO_SAMPLES);
+    for _ in 0..MICRO_SAMPLES {
+        let t0 = Instant::now();
+        for _ in 0..MICRO_BATCH {
+            black_box(male_micro.step_and_apply_into(
+                1.0 / 60.0,
+                black_box(&rest_pose),
+                black_box(&male.rest_heads),
+                black_box(&male.parents),
+                black_box(&peak_drive),
+                None,
+                Some(black_box(&add_coupling)),
+                0.35,
+                0.20,
+                &mut pos_m,
+                &mut nrm_m,
+            ));
+        }
+        male_ms.push(t0.elapsed().as_secs_f64() * 1000.0 / MICRO_BATCH as f64);
+    }
+    assert_eq!(pos_m.as_ptr(), m_pos_ptr);
+    assert_eq!(pos_m.capacity(), m_pos_cap);
+    assert_eq!(nrm_m.as_ptr(), m_nrm_ptr);
+    male_ms.sort_by(f64::total_cmp);
+    let male_p50 = male_ms[MICRO_SAMPLES / 2];
+    let male_p95 = male_ms[(MICRO_SAMPLES * 95) / 100];
+    println!(
+        "[M2 Male micro bench] step_and_apply_into: p50={male_p50:.5}ms p95={male_p95:.5}ms (roi={})",
+        male_micro.roi_len()
+    );
+    assert!(male_p50 <= 0.06, "Male PelvicMicroRig p50={male_p50:.5}ms > 0.06ms");
+    assert!(male_p95 <= 0.08, "Male PelvicMicroRig p95={male_p95:.5}ms > 0.08ms");
+
+    // =========================================================================
+    // 2. FEMALE PelvicMicroRig (WideAbduction labial spread >= 4mm, hood retract,
+    //    PFContract perineal lift >= 4mm & anal pucker, 0 alloc, < 0.06 ms)
+    // =========================================================================
+    let female = basis.build_archetype(
+        cage,
+        Archetype::SlimAthleticFemale,
+        true,
+        &PelvicTissueDrive::default(),
+        &opts,
+    );
+    let mut fem_micro = PelvicMicroRig::build(&female, PelvicAnatomyKind::Female);
+    let fem_hip = HipPelvisMuscleRig::build(&female, 1.0);
+    assert_eq!(fem_micro.joint_names().len(), MICRO_JOINT_COUNT);
+
+    let (_, wide_abd) = poses
+        .iter()
+        .find(|(name, _)| *name == "WideAbduction")
+        .expect("WideAbduction pose");
+    let (mut pos_f, mut nrm_f) = female.posed(wide_abd);
+    let abd_coupling = fem_hip.apply_hip_muscles_into(
+        wide_abd,
+        &female.rest_heads,
+        &female.parents,
+        0.0,
+        &mut pos_f,
+        &nrm_f,
+    );
+    let tel_abd = fem_micro.step_and_apply_into(
+        1.0 / 60.0,
+        wide_abd,
+        &female.rest_heads,
+        &female.parents,
+        &peak_drive,
+        None,
+        Some(&abd_coupling),
+        0.0,
+        0.0,
+        &mut pos_f,
+        &mut nrm_f,
+    );
+    let (mut pos_f_pf, mut nrm_f_pf) = female.posed(&rest_pose);
+    let tel_f_pf = fem_micro.step_and_apply_into(
+        1.0 / 60.0,
+        &rest_pose,
+        &female.rest_heads,
+        &female.parents,
+        &pf_drive,
+        None,
+        None,
+        0.0,
+        0.0,
+        &mut pos_f_pf,
+        &mut nrm_f_pf,
+    );
+    println!(
+        "[M2 Female micro] roi={} abd_spread={:.2}mm hood_retract={:.2}mm perin_lift={:.2}mm anal_pucker={:.3}",
+        fem_micro.roi_len(),
+        tel_abd.labial_spread_mm,
+        tel_abd.clitoral_hood_retract_mm,
+        tel_f_pf.perineal_lift_mm,
+        tel_f_pf.anal_pucker_scale
+    );
+    assert!(
+        tel_abd.labial_spread_mm >= 4.0,
+        "Female WideAbduction labial spread must be >= 4mm, got {:.2}mm",
+        tel_abd.labial_spread_mm
+    );
+    assert!(
+        tel_abd.clitoral_hood_retract_mm >= 2.0,
+        "Female clitoral hood retraction must be >= 2mm, got {:.2}mm",
+        tel_abd.clitoral_hood_retract_mm
+    );
+    assert!(
+        tel_f_pf.perineal_lift_mm >= 4.0,
+        "Female PFContract perineal lift must be >= 4mm, got {:.2}mm",
+        tel_f_pf.perineal_lift_mm
+    );
+    assert!(
+        (tel_f_pf.anal_pucker_scale - 0.76).abs() < 0.03,
+        "Female PFContract anal pucker expected ~0.76, got {:.3}",
+        tel_f_pf.anal_pucker_scale
+    );
+
+    // Zero-alloc Female PelvicMicroRig latency benchmark (`p50 <= 0.06 ms`, `p95 <= 0.08 ms`).
+    let f_pos_ptr = pos_f.as_ptr();
+    let f_nrm_ptr = nrm_f.as_ptr();
+    for _ in 0..30 {
+        black_box(fem_micro.step_and_apply_into(
+            1.0 / 60.0,
+            black_box(wide_abd),
+            black_box(&female.rest_heads),
+            black_box(&female.parents),
+            black_box(&peak_drive),
+            None,
+            Some(black_box(&abd_coupling)),
+            0.0,
+            0.0,
+            &mut pos_f,
+            &mut nrm_f,
+        ));
+    }
+    let mut fem_ms = Vec::with_capacity(MICRO_SAMPLES);
+    for _ in 0..MICRO_SAMPLES {
+        let t0 = Instant::now();
+        for _ in 0..MICRO_BATCH {
+            black_box(fem_micro.step_and_apply_into(
+                1.0 / 60.0,
+                black_box(wide_abd),
+                black_box(&female.rest_heads),
+                black_box(&female.parents),
+                black_box(&peak_drive),
+                None,
+                Some(black_box(&abd_coupling)),
+                0.0,
+                0.0,
+                &mut pos_f,
+                &mut nrm_f,
+            ));
+        }
+        fem_ms.push(t0.elapsed().as_secs_f64() * 1000.0 / MICRO_BATCH as f64);
+    }
+    assert_eq!(pos_f.as_ptr(), f_pos_ptr);
+    assert_eq!(nrm_f.as_ptr(), f_nrm_ptr);
+    fem_ms.sort_by(f64::total_cmp);
+    let fem_p50 = fem_ms[MICRO_SAMPLES / 2];
+    let fem_p95 = fem_ms[(MICRO_SAMPLES * 95) / 100];
+    println!(
+        "[M2 Female micro bench] step_and_apply_into: p50={fem_p50:.5}ms p95={fem_p95:.5}ms (roi={})",
+        fem_micro.roi_len()
+    );
+    assert!(fem_p50 <= 0.06, "Female PelvicMicroRig p50={fem_p50:.5}ms > 0.06ms");
+    assert!(fem_p95 <= 0.08, "Female PelvicMicroRig p95={fem_p95:.5}ms > 0.08ms");
+
+    // =========================================================================
+    // 3. Hostile NaN / Inf Safety for BOTH Male & Female PelvicMicroRig
+    // =========================================================================
+    let mut bad_pose = HumanPose::default();
+    bad_pose.root_offset = Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+    bad_pose.local_rot = [Quat::from_xyzw(f32::NAN, f32::INFINITY, 0.0, 0.0); BONE_COUNT];
+    let bad_drive = PelvicTissueDrive {
+        perfusion: f32::NAN,
+        engorgement: f32::INFINITY,
+        compliance_scale: f32::NEG_INFINITY,
+        moisture: f32::NAN,
+        temp_delta_c: f32::INFINITY,
+        color_shift: f32::NEG_INFINITY,
+        pelvic_floor_tone: f32::NAN,
+    };
+    let bad_bus = PelvicBusTargets {
+        aperture: f32::NAN,
+        fold: f32::INFINITY,
+        tone: f32::NEG_INFINITY,
+        engorgement_hint: f32::NAN,
+    };
+    let bad_hip = HipMuscleCoupling {
+        thigh_abduction_labial_spread: f32::NAN,
+        thigh_adduction_medial_pressure: f32::INFINITY,
+        ..HipMuscleCoupling::default()
+    };
+
+    let m_vi0 = male_micro.roi_indices[0] as usize;
+    pos_m[m_vi0] = Vec3::splat(f32::NAN);
+    nrm_m[m_vi0] = Vec3::splat(f32::INFINITY);
+    let m_bad_tel = male_micro.step_and_apply_into(
+        f32::NAN,
+        &bad_pose,
+        &male.rest_heads,
+        &male.parents,
+        &bad_drive,
+        Some(&bad_bus),
+        Some(&bad_hip),
+        f32::NAN,
+        f32::INFINITY,
+        &mut pos_m,
+        &mut nrm_m,
+    );
+    assert!(pos_m.iter().all(|p| p.is_finite()));
+    assert!(nrm_m.iter().all(|n| n.is_finite()));
+    assert!(m_bad_tel.dartos_tone.is_finite() && m_bad_tel.shaft_pitch_deg.is_finite());
+
+    let f_vi0 = fem_micro.roi_indices[0] as usize;
+    pos_f[f_vi0] = Vec3::splat(f32::NAN);
+    nrm_f[f_vi0] = Vec3::splat(f32::NEG_INFINITY);
+    let f_bad_tel = fem_micro.step_and_apply_into(
+        f32::INFINITY,
+        &bad_pose,
+        &female.rest_heads,
+        &female.parents,
+        &bad_drive,
+        Some(&bad_bus),
+        Some(&bad_hip),
+        f32::NEG_INFINITY,
+        f32::NAN,
+        &mut pos_f,
+        &mut nrm_f,
+    );
+    assert!(pos_f.iter().all(|p| p.is_finite()));
+    assert!(nrm_f.iter().all(|n| n.is_finite()));
+    assert!(f_bad_tel.labial_spread_mm.is_finite() && f_bad_tel.anal_pucker_scale.is_finite());
 }

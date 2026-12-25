@@ -17,10 +17,13 @@ pub mod fast_subd;
 pub mod fitter;
 pub mod glb_export;
 pub mod hair_groom;
+pub mod hip_muscles;
 pub mod living;
 pub mod oral;
 pub mod pelvic_live;
+pub mod pelvic_micro_rig;
 pub mod pelvic_sculpt;
+pub mod pelvic_shading;
 pub mod pelvis_qa;
 pub mod presets;
 pub mod retarget;
@@ -44,9 +47,24 @@ pub use glb_export::{
     ExtraSubmesh, GlbExportOptions, GlbSummary, export_rigged_glb, validate_glb_bytes,
 };
 pub use hair_groom::{FaceAndScalpGroom, HairColorPreset, HairMesh, HairStylePreset};
+pub use hip_muscles::{
+    HIP_MUSCLE_COUNT, HIP_MUSCLE_NAMES, HipMuscleCoupling, HipMuscleId, HipPelvisMuscleRig,
+};
 pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
 pub use pelvic_live::{LivingPelvisRig, PelvicBusTargets, PelvicLiveDriver};
+pub use pelvic_micro_rig::{
+    FEMALE_MICRO_JOINT_NAMES, MALE_MICRO_JOINT_NAMES, MICRO_JOINT_COUNT, PelvicFemaleJoint,
+    PelvicMaleJoint, PelvicMicroRig, PelvicMicroTelemetry,
+};
+pub use pelvic_shading::{
+    CavityAoGraph, DualLobeGgxSample, EPIDERMAL_F0, MAX_CAVITY_AO, MUCOSA_CLEARCOAT_F0,
+    PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
+    PelvicShadeBreakdown, PelvicZonalMaterial, classify_pelvic_micro_zone, compute_cavity_ao,
+    eval_dual_lobe_ggx, grade_pelvic_chromophores, grade_pelvic_chromophores_from_base,
+    modulate_cavity_live_into, multi_bounce_crease_ao_rgb, perturb_pelvic_micro_normal,
+    shade_pelvic_fragment, shade_pelvic_fragment_detailed,
+};
 pub use pelvis_qa::{PelvicQaReport, evaluate_pelvis_qa, standard_pelvis_stress_poses};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
 pub use retarget::{

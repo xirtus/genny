@@ -596,3 +596,158 @@ fn build_archetype_is_bit_exact_deterministic_and_crate_root_exports_pelvic_live
         );
     }
 }
+
+#[test]
+fn pelvis_fidelity_crease_ao_hip_muscles_and_zero_inversions_across_all_poses() {
+    use foreplay_physiology::{Activity, Physiology, Subject};
+    use genny_pelvis::{PelvisPhysiologyPlugin, PelvisStimulus};
+    use genny_v5::hip_muscles::HipPelvisMuscleRig;
+    use genny_v5::pelvis_qa::{
+        evaluate_pelvis_fidelity, evaluate_pelvis_qa_with_muscles, standard_pelvis_stress_poses,
+    };
+    use genny_v5::PelvicAnatomyKind;
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+
+    let mut phys = Physiology::new(Subject::default());
+    phys.advance(10.0 * 60.0, &Activity::rest());
+    let mut plugin = PelvisPhysiologyPlugin::new();
+    let d_rest = phys
+        .advance_with_plugins(30.0, &Activity::rest(), &mut [&mut plugin])
+        .expect("rest drive");
+    plugin.set_stimulus(PelvisStimulus {
+        arousal: 1.0,
+        pelvic_floor_command: 0.15,
+        thermal_delta_c: 0.4,
+    });
+    let d_peak = phys
+        .advance_with_plugins(180.0, &Activity::rest(), &mut [&mut plugin])
+        .expect("peak drive");
+    plugin.set_stimulus(PelvisStimulus {
+        arousal: 1.0,
+        pelvic_floor_command: 1.0,
+        thermal_delta_c: 0.4,
+    });
+    let d_pf = phys
+        .advance_with_plugins(12.0, &Activity::rest(), &mut [&mut plugin])
+        .expect("pf drive");
+
+    let poses = standard_pelvis_stress_poses();
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let kind = arch.default_pelvic_kind();
+        let h_rest = basis.build_archetype(cage, arch, true, &d_rest, &opts);
+        let h_peak = basis.build_archetype(cage, arch, true, &d_peak, &opts);
+        let h_pf = basis.build_archetype(cage, arch, true, &d_pf, &opts);
+
+        let fid = evaluate_pelvis_fidelity(kind, &h_rest, &h_peak, &h_pf);
+        eprintln!(
+            "[M5-FIDELITY] {arch:?}: ao={:.3} glut={:.2}mm rf={:.2}mm ing={:.2}mm add={:.2}mm p50={:.2}us",
+            fid.crease_ao_contrast,
+            fid.gluteus_maximus_bulge_mm,
+            fid.rectus_femoris_bulge_mm,
+            fid.inguinal_furrow_mm,
+            fid.adductor_cord_mm,
+            fid.hip_muscle_p50_us,
+        );
+        assert!(
+            fid.crease_ao_contrast >= 0.25,
+            "{arch:?}: expected crease_ao_contrast >= 0.25, got {:.4}",
+            fid.crease_ao_contrast
+        );
+        assert!(
+            fid.gluteus_maximus_bulge_mm >= 3.0,
+            "{arch:?}: expected gluteus_maximus_bulge_mm >= 3.0, got {:.2}",
+            fid.gluteus_maximus_bulge_mm
+        );
+        assert!(
+            fid.rectus_femoris_bulge_mm >= 2.5,
+            "{arch:?}: expected rectus_femoris_bulge_mm >= 2.5, got {:.2}",
+            fid.rectus_femoris_bulge_mm
+        );
+        assert!(
+            fid.inguinal_furrow_mm >= 2.0,
+            "{arch:?}: expected inguinal_furrow_mm >= 2.0, got {:.2}",
+            fid.inguinal_furrow_mm
+        );
+        assert!(
+            fid.adductor_cord_mm >= 2.0,
+            "{arch:?}: expected adductor_cord_mm >= 2.0, got {:.2}",
+            fid.adductor_cord_mm
+        );
+        assert!(
+            fid.passes_strict_fidelity_gate(),
+            "{arch:?}: expected strict fidelity gate pass, got {fid:?}"
+        );
+        assert!(
+            fid.hip_muscle_p50_us > 0.0 && fid.hip_muscle_p50_us < 1000.0,
+            "{arch:?}: expected sub-ms hip_muscle_p50_us, got {:.2}us",
+            fid.hip_muscle_p50_us
+        );
+
+        match kind {
+            PelvicAnatomyKind::Male => {
+                eprintln!(
+                    "[M5-MALE] shaft={:.1}mm corona={:.2}x scrotum_w={:.1}mm lr_asym={:.1}mm cremaster={:.1}mm",
+                    fid.shaft_glans_length_mm,
+                    fid.corona_overhang_ratio,
+                    fid.scrotal_width_mm,
+                    fid.scrotal_lr_asymmetry_mm,
+                    fid.cremaster_lift_mm,
+                );
+                assert!(fid.shaft_glans_length_mm > 65.0, "male shaft length too short: {:.1}", fid.shaft_glans_length_mm);
+                assert!(fid.corona_overhang_ratio > 1.0, "male corona must overhang sulcus: {:.3}", fid.corona_overhang_ratio);
+                assert!(fid.scrotal_width_mm > 25.0, "male scrotal width too small: {:.1}", fid.scrotal_width_mm);
+                assert!(fid.scrotal_lr_asymmetry_mm > 0.5, "male scrotal L/R asymmetry missing: {:.2}", fid.scrotal_lr_asymmetry_mm);
+                assert!(fid.cremaster_lift_mm > 1.0, "male cremaster lift missing: {:.2}", fid.cremaster_lift_mm);
+            }
+            PelvicAnatomyKind::Female => {
+                eprintln!(
+                    "[M5-FEMALE] majora={:.1}mm introitus={:.1}mm pf_lift={:.1}mm abd_spread={:.3}",
+                    fid.majora_relief_mm,
+                    fid.introitus_recess_depth_mm,
+                    fid.pf_lift_displacement_mm,
+                    fid.thigh_abduction_labial_spread,
+                );
+                assert!(fid.majora_relief_mm > 1.0, "female majora relief too low: {:.2}", fid.majora_relief_mm);
+                assert!(fid.introitus_recess_depth_mm > 10.0, "female introitus depth too shallow: {:.2}", fid.introitus_recess_depth_mm);
+                assert!(fid.pf_lift_displacement_mm > 1.0, "female pf lift missing: {:.2}", fid.pf_lift_displacement_mm);
+                assert!(fid.thigh_abduction_labial_spread > 0.10, "female abduction labial spread missing: {:.3}", fid.thigh_abduction_labial_spread);
+            }
+            PelvicAnatomyKind::Neutral => unreachable!(),
+        }
+
+        // Verify zero inverted triangles & zero self-intersections across all 6 stress poses
+        // WITH HipPelvisMuscleRig active!
+        let muscles = HipPelvisMuscleRig::build(&h_rest, 1.0);
+        for (pname, pose) in &poses {
+            let pf_tone = if *pname == "Idle" {
+                0.85
+            } else if *pname == "DeepSquat" || *pname == "HighLegLift" {
+                0.35
+            } else {
+                0.20
+            };
+            let (qa, _) = evaluate_pelvis_qa_with_muscles(&h_peak, Some(pose), Some(&muscles), pf_tone);
+            assert_eq!(qa.boundary_edges, 0, "{arch:?} {pname}: boundary_edges != 0");
+            assert_eq!(qa.non_manifold_edges, 0, "{arch:?} {pname}: non_manifold_edges != 0");
+            assert_eq!(
+                qa.inverted_triangles, 0,
+                "{arch:?} {pname} (with HipPelvisMuscleRig): expected 0 inverted tris, got {}",
+                qa.inverted_triangles
+            );
+            assert_eq!(
+                qa.self_intersections, 0,
+                "{arch:?} {pname} (with HipPelvisMuscleRig): expected 0 self-intersections, got {}",
+                qa.self_intersections
+            );
+            assert!(
+                qa.max_dihedral_deg <= 78.0,
+                "{arch:?} {pname} (with HipPelvisMuscleRig): expected max_dih <= 78.0, got {:.2}",
+                qa.max_dihedral_deg
+            );
+        }
+    }
+}
