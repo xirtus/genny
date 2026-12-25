@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod anatomy_action;
+pub mod anatomy_contracts;
 pub mod cage;
 pub mod face_muscles;
 pub mod fast_subd;
@@ -18,6 +20,7 @@ pub mod fitter;
 pub mod glb_export;
 pub mod hair_groom;
 pub mod hip_muscles;
+pub mod hydrostatic_tissue;
 pub mod living;
 pub mod oral;
 pub mod pelvic_live;
@@ -30,6 +33,12 @@ pub mod retarget;
 pub mod skin_synth;
 pub mod spectral_skin;
 pub mod tissue_physics;
+pub mod wiggy_xpbd;
+
+pub use anatomy_contracts::{
+    AnatomyActionId, AnatomyActionInputs, AnatomyActionOutputs, AnatomyPhysicsConfig,
+    AnatomyTelemetry, FidelityDefectMetrics, HydrostaticPressures,
+};
 
 pub use cage::{
     BONE_COUNT, BaseCage, BoneDef, BuildOptions, GrownHuman, HumanBone, HumanPose, HumanSkeleton,
