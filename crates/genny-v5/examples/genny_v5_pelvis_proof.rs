@@ -239,6 +239,33 @@ fn render_v5_tile(
     }
 }
 
+fn abduct_arms_clear(pose: &mut HumanPose) {
+    pose.local_rot[HumanBone::UpperArmL as usize] = Quat::from_rotation_z(0.62);
+    pose.local_rot[HumanBone::UpperArmR as usize] = Quat::from_rotation_z(-0.62);
+    pose.local_rot[HumanBone::ForearmL as usize] = Quat::from_rotation_x(-0.25);
+    pose.local_rot[HumanBone::ForearmR as usize] = Quat::from_rotation_x(-0.25);
+}
+
+fn make_inspect_pose() -> HumanPose {
+    let mut pose = HumanPose::default();
+    pose.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_z(0.32);
+    pose.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_z(-0.32);
+    abduct_arms_clear(&mut pose);
+    pose
+}
+
+fn make_lateral_pose() -> HumanPose {
+    let mut pose = HumanPose::default();
+    pose.local_rot[HumanBone::ThighL as usize] =
+        Quat::from_rotation_x(0.42) * Quat::from_rotation_z(0.14);
+    pose.local_rot[HumanBone::ShinL as usize] = Quat::from_rotation_x(0.18);
+    pose.local_rot[HumanBone::ThighR as usize] =
+        Quat::from_rotation_x(-0.28) * Quat::from_rotation_z(-0.14);
+    pose.local_rot[HumanBone::ShinR as usize] = Quat::from_rotation_x(0.18);
+    abduct_arms_clear(&mut pose);
+    pose
+}
+
 fn make_pose_suite() -> Vec<(&'static str, HumanPose)> {
     standard_pelvis_stress_poses()
 }
@@ -274,10 +301,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         phys.pooled_blood_l(), phys.blood.lost_l, d_peak.engorgement, d_peak.moisture, d_peak.color_shift, d_pf.pelvic_floor_tone
     );
 
-    // Slight leg parting (20 deg) so the full smooth watertight pelvic floor is visible.
-    let mut inspect_pose = HumanPose::default();
-    inspect_pose.local_rot[HumanBone::ThighL as usize] = Quat::from_rotation_z(0.32);
-    inspect_pose.local_rot[HumanBone::ThighR as usize] = Quat::from_rotation_z(-0.32);
+    // Slight leg parting + abducted arms so the pelvic floor is cleanly unobstructed.
+    let inspect_pose = make_inspect_pose();
+    let lateral_pose = make_lateral_pose();
 
     let tile = 320usize;
     let pad = 8usize;
@@ -338,28 +364,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 *pitch,
             );
             if col == 2 {
-                // Multi-angle close-up sheet: Front, 3/4 Grazing, Inferior/Perineal, Lateral.
-                let base_span = if row == 0 { 0.24 } else { 0.30 };
-                let angles: [(f32, f32, f32); 4] = [
-                    (0.0, if row == 0 { -16.0 } else { -8.0 }, base_span),
-                    (34.0, if row == 0 { -18.0 } else { -10.0 }, base_span),
-                    (0.0, -62.0, base_span * 0.96),
-                    (82.0, -8.0, base_span * 1.05),
+                // Multi-angle close-up sheet: Front, 3/4 Grazing, Inferior/Perineal, Lateral (unobstructed!).
+                let (lat_pos, lat_nrm) = human.posed(&lateral_pose);
+                let lat_cen = find_pelvis_center(&lat_pos, &human.rest_positions);
+                let base_span = if row == 0 { 0.24 } else { 0.31 };
+                let angles: [(f32, f32, f32, bool, Vec3); 4] = [
+                    (0.0, if row == 0 { -16.0 } else { -8.0 }, base_span, false, Vec3::ZERO),
+                    (
+                        34.0,
+                        if row == 0 { -18.0 } else { -10.0 },
+                        base_span * if row == 0 { 1.0 } else { 1.08 },
+                        false,
+                        if row == 0 { Vec3::ZERO } else { vec3(0.0, 0.0, 0.020) },
+                    ),
+                    (
+                        0.0,
+                        -62.0,
+                        base_span * if row == 0 { 0.96 } else { 1.20 },
+                        false,
+                        if row == 0 { Vec3::ZERO } else { vec3(0.0, 0.0, 0.028) },
+                    ),
+                    (
+                        if row == 0 { 64.0 } else { 66.0 },
+                        if row == 0 { -14.0 } else { -6.0 },
+                        base_span * if row == 0 { 1.12 } else { 1.24 },
+                        true,
+                        if row == 0 { Vec3::ZERO } else { vec3(0.0, 0.0, 0.032) },
+                    ),
                 ];
-                for (ac, &(yaw, apitch, aspan)) in angles.iter().enumerate() {
+                for (ac, &(yaw, apitch, aspan, use_lat, cen_off)) in angles.iter().enumerate() {
+                    let (rp, rn, rc) = if use_lat {
+                        (&lat_pos, &lat_nrm, lat_cen + cen_off)
+                    } else {
+                        (&p_pos, &p_nrm, cen + cen_off)
+                    };
                     render_v5_tile(
                         &mut multiangle_sheet,
                         pad + ac * (tile + pad),
                         pad + row * (tile + pad),
                         tile,
-                        &p_pos,
-                        &p_nrm,
+                        rp,
+                        rn,
                         &human.colors,
                         &human.skin_masks,
                         &human.indices,
                         None,
                         &burley,
-                        cen,
+                        rc,
                         aspan,
                         yaw,
                         apitch,
@@ -393,7 +444,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         for (ci, (pname, pose)) in poses.iter().enumerate() {
-            let (p_pos, p_nrm) = human.posed(pose);
+            let mut render_pose = pose.clone();
+            abduct_arms_clear(&mut render_pose);
+            let (p_pos, p_nrm) = human.posed(&render_pose);
             solver.solve_into(&p_pos, &mut samples);
             let mut min_s = f32::INFINITY;
             let mut max_s = 0.0f32;
