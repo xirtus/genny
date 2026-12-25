@@ -77,6 +77,14 @@ const BONE_NAMES: [&str; BONE_COUNT] = [
     "BreastR",
 ];
 
+const PELVIC_SECONDARY_JOINT_COUNT: usize = 4;
+const PELVIC_SECONDARY_JOINT_NAMES: [&str; PELVIC_SECONDARY_JOINT_COUNT] = [
+    "PelvisFloor",
+    "ShaftBase",
+    "ShaftTip",
+    "Scrotum",
+];
+
 const MORPH_TARGET_NAMES: [&str; 8] = [
     "smile",
     "big_smile",
@@ -100,6 +108,11 @@ pub struct GlbExportOptions {
     /// sparse pelvic physiology morph targets (`pelvis_engorgement`,
     /// `pelvis_floor_tone`, etc.) to the Body primitive.
     pub include_pelvic_morphs: bool,
+    /// When `true`, appends 4 optional pelvic secondary joints parented to
+    /// `Pelvis` (`PelvisFloor`, `ShaftBase`, `ShaftTip`, `Scrotum`) with exact
+    /// inverse bind matrices and smooth local vertex skin weights (`25` joints
+    /// total). Defaults to `false` for backward compatibility.
+    pub include_pelvic_secondary_joints: bool,
     pub embed_matsynth_textures: bool,
     pub texture_size: u32,
     pub iris_rgb: [f32; 3],
@@ -115,6 +128,7 @@ impl Default for GlbExportOptions {
             include_eyeballs: true,
             include_morph_targets: true,
             include_pelvic_morphs: true,
+            include_pelvic_secondary_joints: false,
             embed_matsynth_textures: true,
             texture_size: 256,
             iris_rgb: DEFAULT_IRIS_RGB,
@@ -368,6 +382,7 @@ impl BinBuilder {
         raw_bones: &[[u8; 4]],
         raw_weights: &[[f32; 4]],
         nv: usize,
+        joint_count: usize,
     ) -> (usize, usize) {
         self.align4();
         let joints_offset = self.bytes.len();
@@ -379,7 +394,7 @@ impl BinBuilder {
             let mut w = raw_weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
             let mut sum = 0.0f32;
             for k in 0..4 {
-                if usize::from(j[k]) >= BONE_COUNT {
+                if usize::from(j[k]) >= joint_count {
                     j[k] = 0;
                     w[k] = 0.0;
                 } else if !w[k].is_finite() || w[k] < 0.0 {
@@ -468,10 +483,11 @@ impl BinBuilder {
         Ok(acc)
     }
 
-    fn push_ibms(&mut self, rest_heads: &[Vec3; BONE_COUNT]) -> Result<usize, String> {
+    fn push_ibms(&mut self, rest_heads: &[Vec3]) -> Result<usize, String> {
         self.align4();
         let byte_offset = self.bytes.len();
-        self.bytes.reserve(BONE_COUNT * 64);
+        let joint_count = rest_heads.len();
+        self.bytes.reserve(joint_count * 64);
         for &h in rest_heads {
             if !h.is_finite() {
                 return Err(format!("non-finite bone rest head: {h:?}"));
@@ -491,14 +507,14 @@ impl BinBuilder {
         let bv = self.views.len();
         self.views.push(BufferViewMeta {
             byte_offset,
-            byte_length: BONE_COUNT * 64,
+            byte_length: joint_count * 64,
             target: None,
         });
         let acc = self.accessors.len();
         self.accessors.push(AccessorMeta {
             buffer_view: Some(bv),
             component_type: COMP_FLOAT,
-            count: BONE_COUNT,
+            count: joint_count,
             acc_type: "MAT4",
             min: None,
             max: None,
@@ -1233,9 +1249,212 @@ struct NodeMeta {
     skin: Option<usize>,
 }
 
-/// Exports a watertight, 21-bone rigged [`GrownHuman`] with optional 8 FACS
-/// morph targets, procedural eyeballs, extra submeshes, and embedded MatSynth
-/// PBR PNG textures into a self-contained binary glTF 2.0 (`.glb`) buffer.
+#[inline]
+fn glb_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn glb_gauss3(d: Vec3, s: Vec3) -> f32 {
+    let nx = d.x / s.x.max(1e-5);
+    let ny = d.y / s.y.max(1e-5);
+    let nz = d.z / s.z.max(1e-5);
+    (-0.5 * (nx * nx + ny * ny + nz * nz)).exp()
+}
+
+/// Computes the 4 optional pelvic secondary joint rest heads (`PelvisFloor`,
+/// `ShaftBase`, `ShaftTip`, `Scrotum`) parented to `Pelvis` (joint 0) and
+/// smoothly transfers local pelvic vertex skin weights from `Pelvis` to those
+/// secondary joints without disturbing hip/thigh or upper-body skinning.
+fn build_pelvic_secondary_rig(
+    human: &GrownHuman,
+    base_pos: &[Vec3],
+) -> ([Vec3; PELVIC_SECONDARY_JOINT_COUNT], Vec<[u8; 4]>, Vec<[f32; 4]>) {
+    let nv = base_pos.len();
+    let pelvis_head = human.rest_heads[0];
+    let h = measure_height(base_pos).unwrap_or(1.72).max(1.2);
+    let sc = h / 1.72;
+    // Derive anatomical pelvic-floor crotch height from Pelvis bone head (immune
+    // to hanging male scrotum shifting `measure_crotch_y` downward).
+    let measured_crotch = measure_crotch_y(base_pos, h).unwrap_or(0.46 * h);
+    let crotch_y = if pelvis_head.y.is_finite() && pelvis_head.y > 0.4 * h {
+        (pelvis_head.y - 0.095 * sc).clamp(0.40 * h, 0.55 * h)
+    } else {
+        measured_crotch
+    };
+
+    // Midline anteroposterior center at pelvic-floor crotch level.
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
+    for &p in base_pos {
+        if p.x.abs() < 0.018 * sc && (p.y - crotch_y).abs() < 0.028 * sc {
+            z_min = z_min.min(p.z);
+            z_max = z_max.max(p.z);
+        }
+    }
+    let pelvis_z = if z_max > z_min { 0.5 * (z_min + z_max) } else { 0.0 };
+
+    // Probe anterior protrusion (male shaft) and inferior hanging sac (scrotum).
+    let mut max_z_pt = vec3(0.0, crotch_y + 0.015 * sc, pelvis_z + 0.045 * sc);
+    let mut min_y_scrotum = vec3(0.0, crotch_y, pelvis_z + 0.025 * sc);
+    for &p in base_pos {
+        if p.x.abs() < 0.036 * sc && p.y > crotch_y - 0.16 * sc && p.y < pelvis_head.y {
+            if p.z > max_z_pt.z {
+                max_z_pt = p;
+            }
+            if p.z > pelvis_z - 0.015 * sc && p.y < min_y_scrotum.y {
+                min_y_scrotum = p;
+            }
+        }
+    }
+
+    let head_pf = vec3(0.0, crotch_y + 0.006 * sc, pelvis_z + 0.008 * sc);
+    let has_male_shaft = max_z_pt.z > pelvis_z + 0.085 * sc;
+    let head_sb = if has_male_shaft {
+        vec3(0.0, crotch_y + 0.024 * sc, pelvis_z + 0.056 * sc)
+    } else {
+        vec3(0.0, crotch_y + 0.020 * sc, pelvis_z + 0.044 * sc)
+    };
+    let head_st = if has_male_shaft && max_z_pt.z > head_sb.z + 0.020 * sc {
+        vec3(0.0, max_z_pt.y, max_z_pt.z - 0.008 * sc)
+    } else {
+        head_sb + vec3(0.0, -0.018 * sc, 0.030 * sc)
+    };
+    let has_scrotum = min_y_scrotum.y < crotch_y - 0.018 * sc;
+    let head_sc = if has_scrotum {
+        vec3(
+            0.0,
+            (0.45 * crotch_y + 0.55 * min_y_scrotum.y).min(crotch_y - 0.018 * sc),
+            min_y_scrotum.z.max(pelvis_z + 0.022 * sc),
+        )
+    } else {
+        vec3(0.0, crotch_y - 0.020 * sc, pelvis_z + 0.024 * sc)
+    };
+
+    let sec_heads = [head_pf, head_sb, head_st, head_sc];
+    let shaft_seg = head_st - head_sb;
+    let shaft_len_sq = shaft_seg.length_squared().max(1e-6);
+
+    let mut out_bones = Vec::with_capacity(nv);
+    let mut out_weights = Vec::with_capacity(nv);
+
+    for i in 0..nv {
+        let j_orig = human.bones.get(i).copied().unwrap_or([0, 0, 0, 0]);
+        let w_orig = human.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        let p = base_pos[i];
+
+        // Only consider vertices in the compact pelvic volume with Pelvis ownership.
+        let mut pel_w = 0.0f32;
+        for k in 0..4 {
+            if j_orig[k] == 0 {
+                pel_w += w_orig[k].max(0.0);
+            }
+        }
+        let in_box = pel_w > 0.12
+            && p.x.abs() < 0.070 * sc
+            && p.y > crotch_y - 0.16 * sc
+            && p.y < pelvis_head.y + 0.03 * sc
+            && p.z > pelvis_z - 0.095 * sc
+            && p.z < pelvis_z + 0.30 * sc;
+
+        if !in_box {
+            out_bones.push(j_orig);
+            out_weights.push(w_orig);
+            continue;
+        }
+
+        let mucosa_boost = human
+            .skin_masks
+            .get(i)
+            .filter(|m| m.chart == SkinChartRegion::PelvicMucosa)
+            .map_or(1.0f32, |_| 1.25);
+
+        let w_pf = (0.68 * mucosa_boost * glb_gauss3(p - head_pf, vec3(0.028, 0.030, 0.040) * sc))
+            .clamp(0.0, 0.85);
+
+        let rel_sb = p - head_sb;
+        let t_shaft = (rel_sb.dot(shaft_seg) / shaft_len_sq).clamp(0.0, 1.0);
+        let closest_shaft = head_sb + shaft_seg * t_shaft;
+        let r_perp = p.distance(closest_shaft);
+        let ant_gate = glb_smoothstep(pelvis_z + 0.032 * sc, pelvis_z + 0.058 * sc, p.z);
+        let shaft_env = (-0.5 * (r_perp / (0.032 * sc)).powi(2)).exp() * ant_gate;
+        let (w_sb, w_st) = if has_male_shaft {
+            (0.75 * shaft_env * (1.0 - t_shaft), 0.82 * shaft_env * t_shaft)
+        } else {
+            // Subtle anterior pubic/vestibular secondary influence on female/neutral.
+            (0.22 * shaft_env * (1.0 - t_shaft), 0.14 * shaft_env * t_shaft)
+        };
+
+        let sc_gate = glb_smoothstep(crotch_y + 0.010 * sc, crotch_y - 0.016 * sc, p.y);
+        let w_sc = if has_scrotum {
+            0.78 * glb_gauss3(p - head_sc, vec3(0.034, 0.034, 0.036) * sc) * sc_gate
+        } else {
+            0.12 * glb_gauss3(p - head_sc, vec3(0.024, 0.022, 0.024) * sc) * sc_gate
+        };
+
+        let sec_raw = [w_pf, w_sb, w_st, w_sc];
+        let sec_sum: f32 = sec_raw.iter().sum();
+        if sec_sum <= 0.015 {
+            out_bones.push(j_orig);
+            out_weights.push(w_orig);
+            continue;
+        }
+
+        // Smoothly transfer a bounded fraction of Pelvis weight to local secondary joints.
+        let transfer_frac = sec_sum.clamp(0.0, 0.85);
+        let transfer_w = pel_w * transfer_frac;
+        let remain_pel_w = pel_w - transfer_w;
+
+        let mut pairs: Vec<(u8, f32)> = Vec::with_capacity(8);
+        for k in 0..4 {
+            let b = j_orig[k];
+            let w = if b == 0 { remain_pel_w } else { w_orig[k] };
+            if w > 1e-5 {
+                if let Some(existing) = pairs.iter_mut().find(|(eb, _)| *eb == b) {
+                    existing.1 += w;
+                } else {
+                    pairs.push((b, w));
+                }
+            }
+        }
+        for (si, &sw) in sec_raw.iter().enumerate() {
+            let scaled = transfer_w * (sw / sec_sum);
+            if scaled > 1e-4 {
+                pairs.push(((BONE_COUNT + si) as u8, scaled));
+            }
+        }
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(4);
+
+        let mut j_new = [0u8; 4];
+        let mut w_new = [0.0f32; 4];
+        let mut norm_sum = 0.0f32;
+        for (k, &(b, w)) in pairs.iter().enumerate() {
+            j_new[k] = b;
+            w_new[k] = w;
+            norm_sum += w;
+        }
+        if norm_sum > 1e-8 {
+            let inv = 1.0 / norm_sum;
+            for wk in &mut w_new {
+                *wk *= inv;
+            }
+        } else {
+            j_new = [0, 0, 0, 0];
+            w_new = [1.0, 0.0, 0.0, 0.0];
+        }
+        out_bones.push(j_new);
+        out_weights.push(w_new);
+    }
+
+    (sec_heads, out_bones, out_weights)
+}
+
+/// Exports a watertight, 21-bone (or 25-bone with optional pelvic secondary
+/// joints) rigged [`GrownHuman`] with optional 8 FACS + pelvic morph targets,
+/// procedural eyeballs, extra submeshes, and embedded MatSynth PBR PNG textures
+/// into a self-contained binary glTF 2.0 (`.glb`) buffer.
 pub fn export_rigged_glb(
     human: &GrownHuman,
     rig: Option<&FacialMuscleRig>,
@@ -1276,6 +1495,24 @@ pub fn export_rigged_glb(
         return Err("skeleton has no root bone".to_string());
     }
 
+    let joint_count = if opts.include_pelvic_secondary_joints {
+        BONE_COUNT + PELVIC_SECONDARY_JOINT_COUNT
+    } else {
+        BONE_COUNT
+    };
+    let mut all_rest_heads = Vec::with_capacity(joint_count);
+    all_rest_heads.extend_from_slice(&human.rest_heads);
+    let secondary_rig = if opts.include_pelvic_secondary_joints {
+        let (sec_heads, sec_bones, sec_weights) = build_pelvic_secondary_rig(human, base_pos);
+        all_rest_heads.extend_from_slice(&sec_heads);
+        for si in 0..PELVIC_SECONDARY_JOINT_COUNT {
+            bone_children[0].push(BONE_COUNT + si);
+        }
+        Some((sec_heads, sec_bones, sec_weights))
+    } else {
+        None
+    };
+
     let mut bin = BinBuilder::new(nv * 96 + if opts.embed_matsynth_textures { 768_000 } else { 0 });
 
     // Body mesh normals (matching rest_positions).
@@ -1303,8 +1540,11 @@ pub fn export_rigged_glb(
     let uv_acc = bin.push_vec2_f32(uvs, Some(TARGET_ARRAY_BUFFER));
     let body_colors = build_body_vertex_colors(human, nv, opts.embed_matsynth_textures);
     let body_color_acc = bin.push_rgb_f32(&body_colors, Some(TARGET_ARRAY_BUFFER))?;
-    let (joints_acc, weights_acc) =
-        bin.push_joints_u8_and_weights_f32(&human.bones, &human.weights, nv);
+    let (joints_acc, weights_acc) = if let Some((_, ref sec_bones, ref sec_weights)) = secondary_rig {
+        bin.push_joints_u8_and_weights_f32(sec_bones, sec_weights, nv, joint_count)
+    } else {
+        bin.push_joints_u8_and_weights_f32(&human.bones, &human.weights, nv, joint_count)
+    };
     let body_indices_acc = bin.push_indices_u32(&human.indices, nv)?;
 
     // 8 FACS sparse morph targets + optional sparse pelvic physiology morph targets.
@@ -1341,7 +1581,7 @@ pub fn export_rigged_glb(
     }
 
     // Skeleton IBMs.
-    let ibm_acc = bin.push_ibms(&human.rest_heads)?;
+    let ibm_acc = bin.push_ibms(&all_rest_heads)?;
 
     // Materials & optional embedded MatSynth PNGs.
     let mut materials = Vec::with_capacity(2 + extras.len());
@@ -1361,7 +1601,7 @@ pub fn export_rigged_glb(
     });
 
     // Nodes & meshes.
-    let mut nodes = Vec::with_capacity(BONE_COUNT + 2 + extras.len());
+    let mut nodes = Vec::with_capacity(joint_count + 2 + extras.len());
     for i in 0..BONE_COUNT {
         let t = match human.parents[i] {
             Some(p) => human.rest_heads[i] - human.rest_heads[usize::from(p)],
@@ -1377,6 +1617,25 @@ pub fn export_rigged_glb(
             mesh: None,
             skin: None,
         });
+    }
+    if let Some((sec_heads, _, _)) = &secondary_rig {
+        let pelvis_head = human.rest_heads[0];
+        for (si, &sh) in sec_heads.iter().enumerate() {
+            let t = sh - pelvis_head;
+            if !t.is_finite() {
+                return Err(format!(
+                    "non-finite translation for pelvic secondary joint '{}': {t:?}",
+                    PELVIC_SECONDARY_JOINT_NAMES[si]
+                ));
+            }
+            nodes.push(NodeMeta {
+                name: PELVIC_SECONDARY_JOINT_NAMES[si].to_string(),
+                translation: Some([t.x, t.y, t.z]),
+                children: Vec::new(),
+                mesh: None,
+                skin: None,
+            });
+        }
     }
 
     let mut scene_nodes = root_bones;
@@ -1560,8 +1819,14 @@ pub fn export_rigged_glb(
     }
     json.push_str(r#"],"skins":[{"name":"HumanSkeleton","inverseBindMatrices":"#);
     let _ = write!(json, "{ibm_acc}");
-    let _ = write!(json, r#","skeleton":{},"joints":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]"#, scene_nodes[0]);
-    json.push_str(r#"}],"materials":["#);
+    let _ = write!(json, r#","skeleton":{},"joints":["#, scene_nodes[0]);
+    for ji in 0..joint_count {
+        if ji > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "{ji}");
+    }
+    json.push_str(r#"]}],"materials":["#);
     for (i, mat) in materials.iter().enumerate() {
         if i > 0 {
             json.push(',');

@@ -6,8 +6,8 @@ use std::time::Instant;
 use bevy_math::{Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::glb_export::{
-    ExtraSubmesh, GlbExportOptions, compute_pelvic_morph_targets, export_rigged_glb,
-    validate_glb_bytes,
+    ExtraSubmesh, GlbExportOptions, compute_pelvic_morph_targets,
+    compute_pelvic_morph_targets_for_human, export_rigged_glb, validate_glb_bytes,
 };
 use genny_v5::{
     Archetype, BONE_COUNT, BaseCage, BuildOptions, FacialMuscleRig, GennyV5Basis, GrownHuman,
@@ -579,6 +579,264 @@ fn export_rigged_glb_with_pelvic_morph_targets_female_and_male() {
             assert!(
                 max_disp > min_disp && max_disp < max_bound,
                 "{}/{tname}: unexpected max_disp={max_disp} (expected {min_disp}..{max_bound})",
+                arch.label()
+            );
+        }
+    }
+}
+
+fn extract_body_joints_and_weights(glb: &[u8]) -> (Vec<[u8; 4]>, Vec<[f32; 4]>) {
+    let (json_str, bin) = glb_chunks(glb);
+    let meshes_pos = json_str.find(r#""meshes":["#).unwrap();
+    let body_slice = &json_str[meshes_pos..];
+
+    let j_key = r#""JOINTS_0":"#;
+    let j_pos = body_slice.find(j_key).expect("missing JOINTS_0") + j_key.len();
+    let j_acc_idx: usize = body_slice[j_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let j_acc = extract_accessor_json(json_str, j_acc_idx);
+    let j_bv_pos = j_acc.find(r#""bufferView":"#).unwrap() + r#""bufferView":"#.len();
+    let j_bv: usize = j_acc[j_bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (j_off, j_len) = parse_buffer_view(json_str, j_bv);
+    let joints: Vec<[u8; 4]> = bin[j_off..j_off + j_len]
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
+
+    let w_key = r#""WEIGHTS_0":"#;
+    let w_pos = body_slice.find(w_key).expect("missing WEIGHTS_0") + w_key.len();
+    let w_acc_idx: usize = body_slice[w_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let w_acc = extract_accessor_json(json_str, w_acc_idx);
+    let w_bv_pos = w_acc.find(r#""bufferView":"#).unwrap() + r#""bufferView":"#.len();
+    let w_bv: usize = w_acc[w_bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (w_off, w_len) = parse_buffer_view(json_str, w_bv);
+    let weights: Vec<[f32; 4]> = bin[w_off..w_off + w_len]
+        .chunks_exact(16)
+        .map(|c| {
+            [
+                f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                f32::from_le_bytes(c[8..12].try_into().unwrap()),
+                f32::from_le_bytes(c[12..16].try_into().unwrap()),
+            ]
+        })
+        .collect();
+
+    (joints, weights)
+}
+
+fn extract_skin_ibms(glb: &[u8]) -> Vec<[f32; 16]> {
+    let (json_str, bin) = glb_chunks(glb);
+    let ibm_key = r#""inverseBindMatrices":"#;
+    let ibm_pos = json_str.find(ibm_key).expect("missing inverseBindMatrices") + ibm_key.len();
+    let acc_idx: usize = json_str[ibm_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let acc_obj = extract_accessor_json(json_str, acc_idx);
+    let bv_pos = acc_obj.find(r#""bufferView":"#).unwrap() + r#""bufferView":"#.len();
+    let bv_idx: usize = acc_obj[bv_pos..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (off, len) = parse_buffer_view(json_str, bv_idx);
+    assert_eq!(len % 64, 0, "IBM MAT4 byte length must be multiple of 64");
+    bin[off..off + len]
+        .chunks_exact(64)
+        .map(|chunk| {
+            let mut m = [0.0f32; 16];
+            for k in 0..16 {
+                m[k] = f32::from_le_bytes(chunk[k * 4..k * 4 + 4].try_into().unwrap());
+            }
+            m
+        })
+        .collect()
+}
+
+#[test]
+fn export_pelvic_secondary_joints_25_with_color_0_and_pelvic_morph_alignment() {
+    // Backward compatibility: default must remain false (21 joints).
+    assert!(!GlbExportOptions::default().include_pelvic_secondary_joints);
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let build_opts = BuildOptions::default();
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let human = basis.build_archetype(
+            cage,
+            arch,
+            true,
+            &PelvicTissueDrive::default(),
+            &build_opts,
+        );
+        let rig = FacialMuscleRig::build(&human);
+        let pelvic_morphs =
+            compute_pelvic_morph_targets_for_human(&human, cage, basis, arch, &build_opts);
+
+        let opts = GlbExportOptions {
+            include_pelvic_secondary_joints: true,
+            pelvic_morph_targets: pelvic_morphs,
+            ..GlbExportOptions::default()
+        };
+        let glb = export_rigged_glb(&human, Some(&rig), &[], &opts)
+            .expect("25-joint pelvic GLB export must succeed");
+        let summary = validate_glb_bytes(&glb).expect("25-joint pelvic GLB validation must pass");
+
+        assert_eq!(
+            summary.joint_count,
+            BONE_COUNT + 4,
+            "{}: expected 25 joints (21 + 4 pelvic secondary)",
+            arch.label()
+        );
+        assert_eq!(summary.joint_count, 25);
+        assert_eq!(summary.morph_target_count, 10);
+        assert_eq!(summary.body_vertex_count, human.positions.len());
+
+        let (json_str, _) = glb_chunks(&glb);
+        for jname in ["PelvisFloor", "ShaftBase", "ShaftTip", "Scrotum"] {
+            assert!(
+                json_str.contains(&format!(r#""name":"{jname}""#)),
+                "{}: missing secondary joint node '{jname}'",
+                arch.label()
+            );
+        }
+
+        // Verify node 0 (Pelvis) parents all 4 secondary joints (21, 22, 23, 24).
+        let pelvis_start = json_str
+            .find(r#""nodes":[{"name":"Pelvis""#)
+            .expect("missing top-level nodes[0] Pelvis");
+        let pelvis_end = pelvis_start + json_str[pelvis_start..].find('}').unwrap();
+        let pelvis_node = &json_str[pelvis_start..=pelvis_end];
+        for sec_idx in ["21", "22", "23", "24"] {
+            assert!(
+                pelvis_node.contains(sec_idx),
+                "{}: Pelvis node must parent secondary joint {sec_idx}: {pelvis_node}",
+                arch.label()
+            );
+        }
+
+        // Verify 25 exact finite IBMs.
+        let ibms = extract_skin_ibms(&glb);
+        assert_eq!(ibms.len(), 25);
+        for (ji, ibm) in ibms.iter().enumerate() {
+            assert!(
+                ibm.iter().all(|v| v.is_finite()),
+                "{}: non-finite IBM at joint {ji}",
+                arch.label()
+            );
+            assert!((ibm[0] - 1.0).abs() < 1e-6 && (ibm[5] - 1.0).abs() < 1e-6);
+            assert!((ibm[10] - 1.0).abs() < 1e-6 && (ibm[15] - 1.0).abs() < 1e-6);
+            if ji >= BONE_COUNT {
+                // Pelvic secondary joints must have reasonable world Y around crotch/pelvis (~0.5..1.1 m).
+                let head_y = -ibm[13];
+                assert!(
+                    (0.45..1.25).contains(&head_y),
+                    "{}: secondary joint {ji} unexpected head_y={head_y}",
+                    arch.label()
+                );
+            }
+        }
+
+        // Verify smooth local vertex skin weights on secondary joints.
+        let (joints, weights) = extract_body_joints_and_weights(&glb);
+        assert_eq!(joints.len(), human.positions.len());
+        assert_eq!(weights.len(), human.positions.len());
+        let mut sec_counts = [0usize; 4];
+        for (vi, (j, w)) in joints.iter().zip(&weights).enumerate() {
+            let sum: f32 = w.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-3,
+                "{}: unnormalized weights sum={sum} at vertex {vi}",
+                arch.label()
+            );
+            for k in 0..4 {
+                assert!(
+                    usize::from(j[k]) < 25,
+                    "{}: joint index {} >= 25 at vertex {vi}",
+                    arch.label(),
+                    j[k]
+                );
+                if usize::from(j[k]) >= BONE_COUNT && w[k] > 0.02 {
+                    sec_counts[usize::from(j[k]) - BONE_COUNT] += 1;
+                }
+            }
+        }
+        println!(
+            "Secondary pelvic joints ({}): counts [PelvisFloor={}, ShaftBase={}, ShaftTip={}, Scrotum={}]",
+            arch.label(),
+            sec_counts[0],
+            sec_counts[1],
+            sec_counts[2],
+            sec_counts[3]
+        );
+        assert!(
+            sec_counts[0] >= 20,
+            "{}: PelvisFloor should smoothly weight >= 20 vertices, got {}",
+            arch.label(),
+            sec_counts[0]
+        );
+        if arch == Archetype::MuscularMale {
+            assert!(
+                sec_counts[1] >= 15 && sec_counts[2] >= 15 && sec_counts[3] >= 15,
+                "MuscularMale: ShaftBase/ShaftTip/Scrotum must each weight >= 15 vertices, got {:?}",
+                sec_counts
+            );
+        }
+
+        // Verify COLOR_0 alignment & distinctness alongside 25-joint rig.
+        let cols = extract_body_color_0(&glb);
+        assert_eq!(cols.len(), human.positions.len());
+        let (body_rgb, body_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::Body);
+        let (muc_rgb, muc_n) = mean_rgb_for_chart(&human, &cols, SkinChartRegion::PelvicMucosa);
+        assert!(body_n > 1000 && muc_n > 50);
+        assert!(
+            rgb_dist(body_rgb, muc_rgb) > 0.08,
+            "{}: COLOR_0 PelvicMucosa must stay distinct from Body",
+            arch.label()
+        );
+
+        // Verify pelvis_engorgement & pelvis_floor_tone sparse morph vertex alignment:
+        // every displaced vertex must lie strictly inside the anatomical pelvic envelope.
+        let h = genny_v5::measure_height(&human.rest_positions).unwrap_or(1.72);
+        for tname in ["pelvis_engorgement", "pelvis_floor_tone"] {
+            let sparse = extract_named_morph_sparse_deltas(&glb, tname);
+            assert!(sparse.len() >= 16);
+            let mut misaligned = 0usize;
+            for &(vi, delta) in &sparse {
+                let p = human.rest_positions[vi as usize];
+                assert!(delta.is_finite());
+                // Strictly inside pelvic region (no head/arm/foot bleed from index permutation).
+                if p.x.abs() > 0.16 || p.y < 0.28 * h || p.y > 0.64 * h {
+                    misaligned += 1;
+                }
+            }
+            assert_eq!(
+                misaligned, 0,
+                "{}/{tname}: found {misaligned} morph delta vertices outside pelvic envelope!",
                 arch.label()
             );
         }
