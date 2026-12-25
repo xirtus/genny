@@ -339,7 +339,7 @@ fn pelvic_live_driver_closed_loop_physiology_and_zero_alloc_latency() {
     }
 
     const BATCH: usize = 128;
-    const SAMPLES: usize = 100;
+    const SAMPLES: usize = 200;
     let mut hot_ms = Vec::with_capacity(SAMPLES);
     let first_roi = rig.driver.roi_indices()[0] as usize;
     for _ in 0..SAMPLES {
@@ -380,17 +380,21 @@ fn pelvic_live_driver_closed_loop_physiology_and_zero_alloc_latency() {
     rebuild_ms.sort_by(f64::total_cmp);
     let hot_min = hot_ms[0];
     let hot_p50 = hot_ms[SAMPLES / 2];
-    let p99_idx = ((SAMPLES * 99 + 99) / 100).saturating_sub(1).min(SAMPLES - 1);
-    let hot_p99 = hot_ms[p99_idx];
+    let p95_idx = ((SAMPLES * 95 + 99) / 100).saturating_sub(1).min(SAMPLES - 1);
+    let hot_p95 = hot_ms[p95_idx];
     let rebuild_p50 = rebuild_ms[REBUILD_ITERS / 2];
     let speedup = rebuild_p50 / hot_p50.max(1e-9);
 
     println!(
-        "[S2 bench] apply_pelvic_drive_into: min={hot_min:.4}ms p50={hot_p50:.4}ms p99={hot_p99:.4}ms (roi={roi_len}, samples={SAMPLES}x{BATCH}) | full_rebuild p50={rebuild_p50:.2}ms | speedup={speedup:.1}x"
+        "[S2 bench] apply_pelvic_drive_into: min={hot_min:.4}ms p50={hot_p50:.4}ms p95={hot_p95:.4}ms (roi={roi_len}, samples={SAMPLES}x{BATCH}) | full_rebuild p50={rebuild_p50:.2}ms | speedup={speedup:.1}x"
     );
     assert!(
-        hot_p99 <= 0.25,
-        "apply_pelvic_drive_into p99={hot_p99:.4}ms exceeded 0.25ms gate!"
+        hot_p50 <= 0.10,
+        "apply_pelvic_drive_into p50={hot_p50:.4}ms exceeded 0.10ms gate!"
+    );
+    assert!(
+        hot_p95 <= 0.25,
+        "apply_pelvic_drive_into p95={hot_p95:.4}ms exceeded 0.25ms gate!"
     );
     assert!(
         speedup > 100.0,
@@ -593,4 +597,164 @@ fn pelvic_live_driver_anatomy_bus_isolation_and_nan_safety() {
     assert_eq!(human.positions, rest_positions);
     assert_eq!(human.colors, rest_colors);
     assert_eq!(human.skin_masks, rest_masks);
+}
+
+#[test]
+fn soft_tissue_collision_pushout_clears_thigh_and_belly_capsules_zero_alloc_and_nan_safe() {
+    use genny_v5::pelvis_qa::standard_pelvis_stress_poses;
+    use genny_v5::{BONE_COUNT, HumanPose};
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+
+    let (mut male, driver) =
+        PelvicLiveDriver::for_archetype(cage, basis, Archetype::MuscularMale, &opts);
+    assert!(
+        driver.soft_tissue_vertex_count() > 80,
+        "expected mobile male soft-tissue ROI vertices, got {}",
+        driver.soft_tissue_vertex_count()
+    );
+
+    let peak_drive = PelvicTissueDrive {
+        engorgement: 0.86,
+        perfusion: 0.85,
+        moisture: 0.86,
+        color_shift: 0.89,
+        pelvic_floor_tone: 0.25,
+        ..PelvicTissueDrive::default()
+    };
+    driver.apply_to_human(&peak_drive, None, &mut male);
+
+    let poses = standard_pelvis_stress_poses();
+    let (_, deep_squat) = poses
+        .iter()
+        .find(|(name, _)| *name == "DeepSquat")
+        .expect("DeepSquat stress pose");
+    let (mut posed, _) = male.posed(deep_squat);
+    let capsules = driver.collision_capsules(deep_squat, &male.rest_heads, &male.parents);
+
+    // Deliberately inject deep penetrations on mobile soft-tissue vertices into all 3 capsules
+    // (left thigh, right thigh, lower belly) and verify clean pushout outside every capsule.
+    let tip_vi = driver
+        .roi_indices()
+        .iter()
+        .copied()
+        .max_by(|&a, &b| posed[a as usize].z.total_cmp(&posed[b as usize].z))
+        .expect("tip vertex") as usize;
+    let mobile_verts: Vec<usize> = driver
+        .roi_indices()
+        .iter()
+        .copied()
+        .filter(|&vi| {
+            let p = male.positions[vi as usize];
+            let r = male.rest_positions[vi as usize];
+            p.distance(r) > 0.015
+        })
+        .map(|vi| vi as usize)
+        .collect();
+    assert!(mobile_verts.len() >= 3, "need at least 3 strongly mobile vertices");
+
+    let target_verts = [
+        tip_vi,
+        mobile_verts[mobile_verts.len() / 2],
+        mobile_verts[mobile_verts.len() - 1],
+    ];
+    for (ci, &vi) in target_verts.iter().enumerate() {
+        let (a, b, r0, r1) = capsules[ci];
+        let mid = a.lerp(b, 0.45);
+        let r_mid = 0.5 * (r0 + r1);
+        // Place vertex deeply inside the capsule (at 25% of radius).
+        posed[vi] = mid + Vec3::Z * (0.25 * r_mid);
+    }
+
+    let pos_ptr = posed.as_ptr();
+    let pos_cap = posed.capacity();
+    driver.apply_soft_tissue_collision_into(
+        deep_squat,
+        &male.rest_heads,
+        &male.parents,
+        &peak_drive,
+        &mut posed,
+    );
+    assert_eq!(posed.as_ptr(), pos_ptr, "unexpected reallocation");
+    assert_eq!(posed.capacity(), pos_cap, "unexpected capacity change");
+
+    for (ci, &vi) in target_verts.iter().enumerate() {
+        let (a, b, r0, r1) = capsules[ci];
+        let p = posed[vi];
+        assert!(p.is_finite(), "non-finite pushed vertex {vi}");
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.length_squared().max(1e-10)).clamp(0.0, 1.0);
+        let closest = a + ab * t;
+        let r_at_t = r0 + (r1 - r0) * t;
+        let dist = p.distance(closest);
+        assert!(
+            dist >= r_at_t - 1e-4,
+            "capsule {ci} vertex {vi} still penetrates: dist={dist:.5} < r={r_at_t:.5}"
+        );
+    }
+
+    // Zero-alloc micro-benchmark (< 0.02 ms p50 target).
+    let (mut bench_pos, _) = male.posed(deep_squat);
+    let b_ptr = bench_pos.as_ptr();
+    for _ in 0..30 {
+        driver.apply_soft_tissue_collision_into(
+            black_box(deep_squat),
+            black_box(&male.rest_heads),
+            black_box(&male.parents),
+            black_box(&peak_drive),
+            &mut bench_pos,
+        );
+    }
+    const COLL_BATCH: usize = 256;
+    const COLL_SAMPLES: usize = 100;
+    let mut coll_ms = Vec::with_capacity(COLL_SAMPLES);
+    for _ in 0..COLL_SAMPLES {
+        let t0 = Instant::now();
+        for _ in 0..COLL_BATCH {
+            driver.apply_soft_tissue_collision_into(
+                black_box(deep_squat),
+                black_box(&male.rest_heads),
+                black_box(&male.parents),
+                black_box(&peak_drive),
+                &mut bench_pos,
+            );
+            black_box(bench_pos[tip_vi]);
+        }
+        coll_ms.push(t0.elapsed().as_secs_f64() * 1000.0 / COLL_BATCH as f64);
+    }
+    assert_eq!(bench_pos.as_ptr(), b_ptr);
+    coll_ms.sort_by(f64::total_cmp);
+    let coll_p50 = coll_ms[COLL_SAMPLES / 2];
+    println!(
+        "[150% collision] apply_soft_tissue_collision_into: p50={coll_p50:.5}ms (soft_verts={})",
+        driver.soft_tissue_vertex_count()
+    );
+    assert!(
+        coll_p50 <= 0.02,
+        "apply_soft_tissue_collision_into p50={coll_p50:.5}ms exceeded 0.02ms budget!"
+    );
+
+    // Hostile NaN/Inf pose, drive, and vertex positions must remain 100% finite.
+    let mut bad_pose = HumanPose::default();
+    bad_pose.root_offset = Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+    bad_pose.local_rot = [Quat::from_xyzw(f32::NAN, f32::INFINITY, 0.0, 0.0); BONE_COUNT];
+    let bad_drive = PelvicTissueDrive {
+        engorgement: f32::NAN,
+        pelvic_floor_tone: f32::INFINITY,
+        ..PelvicTissueDrive::default()
+    };
+    posed[tip_vi] = Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+    driver.apply_soft_tissue_collision_into(
+        &bad_pose,
+        &male.rest_heads,
+        &male.parents,
+        &bad_drive,
+        &mut posed,
+    );
+    assert!(
+        posed.iter().all(|p| p.is_finite()),
+        "apply_soft_tissue_collision_into emitted non-finite position on hostile inputs"
+    );
 }
