@@ -487,9 +487,17 @@ fn pelvis_rigging_zero_inverted_tris_and_fast_zero_alloc_pose_into() {
             "Female {name}: expected 0 self-intersections, got {}",
             qa.self_intersections
         );
+        if *name == "Idle" {
+            assert!(
+                (qa.min_stretch - 1.0).abs() < 1e-3 && (qa.max_stretch - 1.0).abs() < 1e-3,
+                "Female Idle must have zero arm-swing pelvis stretch, got [{:.4}..{:.4}]",
+                qa.min_stretch,
+                qa.max_stretch
+            );
+        }
     }
 
-    // Also measure Male before G2 collar rebuild (verifies hip-fin elimination on Male too).
+    // Verify Male has ZERO inverted triangles & ZERO self-intersections across ALL 6 extreme poses!
     let male = basis.build_archetype(cage, Archetype::MuscularMale, true, &drive, &opts);
     for (name, pose) in &poses {
         let qa = evaluate_pelvis_qa(&male, Some(pose));
@@ -497,6 +505,24 @@ fn pelvis_rigging_zero_inverted_tris_and_fast_zero_alloc_pose_into() {
             "[QA-S2] Male   {name:<13}: inv={:<3} self_ix={:<3} max_dih={:<5.1} stretch=[{:.3}..{:.3}]",
             qa.inverted_triangles, qa.self_intersections, qa.max_dihedral_deg, qa.min_stretch, qa.max_stretch
         );
+        assert_eq!(
+            qa.inverted_triangles, 0,
+            "Male {name}: expected 0 inverted tris, got {}",
+            qa.inverted_triangles
+        );
+        assert_eq!(
+            qa.self_intersections, 0,
+            "Male {name}: expected 0 self-intersections, got {}",
+            qa.self_intersections
+        );
+        if *name == "Idle" {
+            assert!(
+                (qa.min_stretch - 1.0).abs() < 1e-3 && (qa.max_stretch - 1.0).abs() < 1e-3,
+                "Male Idle must have zero arm-swing pelvis stretch, got [{:.4}..{:.4}]",
+                qa.min_stretch,
+                qa.max_stretch
+            );
+        }
     }
 
     // Zero-alloc `pose_into` micro-benchmark (warmup + 40 iters, black_box).
@@ -525,4 +551,48 @@ fn pelvis_rigging_zero_inverted_tris_and_fast_zero_alloc_pose_into() {
         "[BENCH-S2] GrownHuman::pose_into ({}v, DQS+PSD, 0 alloc): min={min_ms:.3} ms | p50={p50_ms:.3} ms | p99={p99_ms:.3} ms",
         female.positions.len()
     );
+}
+
+#[test]
+fn build_archetype_is_bit_exact_deterministic_and_crate_root_exports_pelvic_live() {
+    // Verify P1-1 crate-root re-exports compile cleanly.
+    let _bus = genny_v5::PelvicBusTargets::default();
+    let _: fn(
+        &BaseCage,
+        &GennyV5Basis,
+        Archetype,
+        &BuildOptions,
+    ) -> (genny_v5::GrownHuman, genny_v5::PelvicLiveDriver) =
+        genny_v5::PelvicLiveDriver::for_archetype;
+    let _: fn(
+        &BaseCage,
+        &GennyV5Basis,
+        Archetype,
+        &BuildOptions,
+    ) -> (genny_v5::GrownHuman, genny_v5::LivingPelvisRig) =
+        genny_v5::LivingPelvisRig::for_archetype;
+
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+    let drive = PelvicTissueDrive::default();
+
+    // Verify P1-2: Red-Green refined builds are 100% bit-exact deterministic across invocations.
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let a = basis.build_archetype(cage, arch, true, &drive, &opts);
+        let b = basis.build_archetype(cage, arch, true, &drive, &opts);
+        assert_eq!(
+            a.positions.len(),
+            b.positions.len(),
+            "{arch:?}: vertex count mismatch across repeated builds"
+        );
+        assert_eq!(
+            a.indices, b.indices,
+            "{arch:?}: triangle indices diverged across repeated builds"
+        );
+        assert_eq!(
+            a.positions, b.positions,
+            "{arch:?}: vertex positions diverged across repeated builds"
+        );
+    }
 }

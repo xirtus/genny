@@ -46,6 +46,7 @@ pub use glb_export::{
 pub use hair_groom::{FaceAndScalpGroom, HairColorPreset, HairMesh, HairStylePreset};
 pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
+pub use pelvic_live::{LivingPelvisRig, PelvicBusTargets, PelvicLiveDriver};
 pub use pelvis_qa::{PelvicQaReport, evaluate_pelvis_qa, standard_pelvis_stress_poses};
 pub use presets::{Archetype, ArchetypeBasisEntry, GennyV5Basis};
 pub use retarget::{
