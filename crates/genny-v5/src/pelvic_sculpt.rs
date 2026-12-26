@@ -1179,8 +1179,8 @@ pub(crate) fn extrude_male_genitalia(
     );
 
     let mut prev_ring = shaft_loop;
-    let mut ring0_ventral = Vec3::ZERO;
-    let mut ring1_ventral = Vec3::ZERO;
+    let mut ring0_ventral_row = [Vec3::ZERO; 5];
+    let mut ring1_ventral_row = [Vec3::ZERO; 5];
     let mut ring_pts = vec![Vec3::ZERO; k_shaft];
 
     for ri in 0..12 {
@@ -1289,11 +1289,11 @@ pub(crate) fn extrude_male_genitalia(
             locked_pelvis.insert(id);
             cur_ring.push(id);
 
-            if ii == 2 {
+            if ii < 5 {
                 if ri == 0 {
-                    ring0_ventral = p;
+                    ring0_ventral_row[ii] = p;
                 } else if ri == 1 {
-                    ring1_ventral = p;
+                    ring1_ventral_row[ii] = p;
                 }
             }
         }
@@ -1395,9 +1395,9 @@ pub(crate) fn extrude_male_genitalia(
     // organically out of the groin with ZERO rubber-band neck and <= 65° dihedrals.
     for r in 4..=9 {
         let row_w = match r {
-            4 => 0.35,
-            5 => 0.85,
-            6 | 7 => 1.0,
+            4 => 0.44,
+            5 => 0.96,
+            6 | 7 => 1.00,
             8 => 0.72,
             _ => 0.30,
         };
@@ -1408,7 +1408,7 @@ pub(crate) fn extrude_male_genitalia(
                 verts[vi] += vec3(
                     side * 0.0030 * row_w * sc,
                     -0.0014 * row_w * sc,
-                    0.0012 * row_w * sc,
+                    0.0015 * row_w * sc,
                 );
             }
         }
@@ -1418,14 +1418,22 @@ pub(crate) fn extrude_male_genitalia(
             verts[vi] += vec3(
                 side * 0.0026 * row_w * sc,
                 -0.0006 * row_w * sc,
-                0.0008 * row_w * sc,
+                0.0012 * row_w * sc,
             );
         }
     }
+    // Round only the posterior corners (`0, 4`) gently (`0.93`) and feather the anterior
+    // penoscrotal corners (`8, 12`) very softly (`0.98`) so they never pinch inward while
+    // keeping the groin-collar transition smooth in DeepSquat & HighLegLift.
     for &ci in &[0usize, 4, 8, 12] {
         let vi = scro_loop[ci] as usize;
         let d = verts[vi] - scro_c_raw;
-        verts[vi] = vec3(scro_c_raw.x + d.x * 0.92, verts[vi].y, scro_c_raw.z + d.z * 0.92);
+        let k_round = if ci == 8 || ci == 12 { 0.98 } else { 0.93 };
+        verts[vi] = vec3(
+            scro_c_raw.x + d.x * k_round,
+            verts[vi].y,
+            scro_c_raw.z + d.z * k_round,
+        );
     }
 
     let scro_host_pts: Vec<Vec3> = scro_loop.iter().map(|&vi| verts[vi as usize]).collect();
@@ -1462,28 +1470,102 @@ pub(crate) fn extrude_male_genitalia(
     // Natural ~4 mm left-lower asymmetry (`TestisL` at `x > 0` hangs lower than `TestisR`).
     let left_asym = 0.0040 * (1.0 - 0.38 * pf_tone) * ss * sc;
 
-    // Continuous broad Hermite penoscrotal web (`r = 5, c = 1..=5`) bridging the
-    // ventral shaft root smoothly into the broad anterior scrotal wall — ZERO tie-off crease!
-    let scro_ant_mid = scro_c + vec3(0.0, -0.06 * drop, 0.72 * z_fwd + 0.017 * sc);
+    // Continuous, plump, column-aligned penoscrotal web (`r = 4..=5, c = 1..=5`) bridging the
+    // ventral shaft collar (`ring0_ventral_row[0..5]` / `ring1_ventral_row[0..5]`) smoothly
+    // through `r = 4` (ventral root lip) and `r = 5` (anterior scrotal root) into `scro_rings[0..=1]`
+    // — ZERO lateral X-pinch and ZERO inward V-notch across Rest, MidArousal, and PeakPlateau!
+    let outer_x_r5_l = verts[patch.grid[5][patch.cols] as usize].x.abs();
+    let outer_x_r5_r = verts[patch.grid[5][0] as usize].x.abs();
+    let outer_x_r5 = outer_x_r5_l.min(outer_x_r5_r);
+    let mut r5_c1_dz = 0.0f32;
+    let mut r5_c5_dz = 0.0f32;
+
+    // First gently pull the ventral shaft-root seam row (`r = 4, c = 1..=5`) forward & outward
+    // toward `ring0_ventral_row` so `r = 4` never stays pinned back in a deflated V-crease
+    // between the elevated shaft (`ring0`) and the plump anterior scrotal web (`r = 5`).
+    let mut r4_c1_dz = 0.0f32;
+    let mut r4_c5_dz = 0.0f32;
+    for c in 1..=5 {
+        let vi4 = patch.grid[4][c] as usize;
+        let p4_cur = verts[vi4];
+        let r0_col = ring0_ventral_row[c - 1];
+        let col_u = (c as f32 - 3.0) / 2.0;
+        let x_norm = col_u.abs();
+        let w4 = (0.34 + 0.14 * eng) * (1.0 - 0.62 * x_norm * x_norm);
+        let mut p4_next = p4_cur + (r0_col - p4_cur) * w4;
+        if c != 3 {
+            let side = col_u.signum();
+            let outer_x_r4 = verts[patch.grid[4][if c < 3 { 0 } else { patch.cols }] as usize].x.abs();
+            let min_x = p4_cur.x.abs();
+            let max_x = if c == 1 || c == 5 {
+                (outer_x_r4 * 0.82).max(min_x)
+            } else {
+                (outer_x_r4 * 0.56).max(min_x)
+            };
+            p4_next.x = side * p4_next.x.abs().clamp(min_x, max_x);
+        }
+        if c == 1 {
+            r4_c1_dz = (p4_next.z - p4_cur.z).max(0.0);
+        } else if c == 5 {
+            r4_c5_dz = (p4_next.z - p4_cur.z).max(0.0);
+        }
+        verts[vi4] = p4_next;
+    }
+    verts[patch.grid[4][0] as usize].z += 0.34 * r4_c1_dz;
+    verts[patch.grid[4][patch.cols] as usize].z += 0.34 * r4_c5_dz;
+
     for c in 1..=5 {
         let vi = patch.grid[5][c] as usize;
         let p_shaft = verts[patch.grid[4][c] as usize];
         let p_cur = verts[vi];
-        let x_norm = ((c as f32 - 3.0) / 2.0).abs();
-        let center_w = 1.0 - 0.36 * x_norm * x_norm;
-        let lat_blend = if c == 1 || c == 5 {
-            vec3(if c == 1 { -0.0012 } else { 0.0012 } * sc, -0.0014 * sc, 0.0018 * sc)
+        let r0_col = ring0_ventral_row[c - 1];
+        let r1_col = ring1_ventral_row[c - 1];
+        let col_u = (c as f32 - 3.0) / 2.0; // -1.0 .. +1.0
+        let x_norm = col_u.abs();
+        // Keep `c = 2, 3, 4` plumply bridged into the elevated ventral shaft collar while
+        // smoothly tapering Z/Y pull at `c = 1, 5` so the outer inguinal border (`c = 0, 6`)
+        // never develops a steep fold in DeepSquat/HighLegLift.
+        let center_w = 1.0 - 0.50 * x_norm * x_norm;
+
+        // Column-aligned anterior scrotal wall anchor preserving full lateral width (never
+        // collapsing `c = 1, 2, 4, 5` toward `x = 0`!) and projecting smoothly with `eng`.
+        let scro_ant_x = col_u * (0.0250 * dartos_neck * sc * 0.80);
+        let scro_ant_col = scro_c
+            + vec3(
+                scro_ant_x,
+                -0.052 * drop + (0.0014 + 0.0032 * eng) * sc * center_w,
+                0.72 * z_fwd + (0.0175 + 0.0038 * eng) * sc * center_w,
+            );
+        let target = p_shaft * 0.20 + r0_col * 0.30 + r1_col * 0.12 + scro_ant_col * 0.38;
+        let blend_w = (0.54 + 0.12 * eng) * center_w;
+        let mut p_next = p_cur + (target - p_cur) * blend_w;
+
+        // Guarantee monotonic outward lateral fullness (never squeeze narrower than `p_cur.x`,
+        // while staying cleanly inside the outer `c = 0, 6` groin boundary!).
+        if c != 3 {
+            let side = col_u.signum();
+            let min_abs_x = p_cur.x.abs().max(p_shaft.x.abs() * 0.94);
+            let max_abs_x = if c == 1 || c == 5 {
+                (outer_x_r5 * 0.80).max(min_abs_x)
+            } else {
+                (outer_x_r5 * 0.54).max(min_abs_x)
+            };
+            let target_abs_x = p_next.x.abs().clamp(min_abs_x, max_abs_x);
+            p_next.x = side * target_abs_x;
         } else {
-            Vec3::ZERO
-        };
-        let target = p_shaft * 0.14 + ring0_ventral * 0.34 + ring1_ventral * 0.10 + scro_ant_mid * 0.42;
-        let raphe_groove = if c == 3 {
-            vec3(0.0, 0.0, -0.00010 * sc)
-        } else {
-            Vec3::ZERO
-        };
-        verts[vi] = p_cur + (target - p_cur) * (0.50 * center_w) + lat_blend + raphe_groove;
+            // Ultra-subtle median raphe continuity without creating a recessed crease.
+            p_next.z -= 0.00008 * sc;
+        }
+        if c == 1 {
+            r5_c1_dz = (p_next.z - p_cur.z).max(0.0);
+        } else if c == 5 {
+            r5_c5_dz = (p_next.z - p_cur.z).max(0.0);
+        }
+        verts[vi] = p_next;
     }
+    // Gently feather `c = 0, 6` at `r = 5` forward to stay coplanar with the widened web edge.
+    verts[patch.grid[5][0] as usize].z += 0.36 * r5_c1_dz;
+    verts[patch.grid[5][patch.cols] as usize].z += 0.36 * r5_c5_dz;
     let scro_host_pts: Vec<Vec3> = scro_loop.iter().map(|&vi| verts[vi as usize]).collect();
 
     // 7 full-bodied natural adult ovoid scrotal rings (`K = 16` -> `32`-sided post-CC) + `4 × 4` dome cap:
@@ -1547,18 +1629,47 @@ pub(crate) fn extrude_male_genitalia(
                 + v_ax * (rz_asym * sp * bilat_z - 0.65 * raphe_indent * sp)
                 + down_ax * (lobe_drop + asym_drop);
 
-            let p = if host_b > 0.0 {
+            let mut p = if host_b > 0.0 {
                 let hp = scro_host_pts[ii];
                 let d_h = hp - scro_c;
+                // Keep anterior-midline web (`sp > 0.55`) full-width & forward without
+                // overhanging lateral groin corners (`ii = 8, 12`) past `c = 1, 5`.
+                let ant_host = smoothstep(0.45, 0.96, sp);
+                let host_sx = 0.94 + (0.04 + 0.02 * eng) * ant_host;
+                let host_sz = 0.94 + (0.08 + 0.03 * eng) * ant_host;
                 let p_host_drop = vec3(
-                    scro_c.x + d_h.x * 0.94,
+                    scro_c.x + d_h.x * host_sx,
                     hp.y - y_drop,
-                    scro_c.z + d_h.z * 0.94 + zf * z_fwd,
+                    scro_c.z + d_h.z * host_sz + zf * z_fwd,
                 );
                 p_host_drop * host_b + p_ideal * (1.0 - host_b)
             } else {
                 p_ideal
             };
+
+            // Anterior penoscrotal continuity flare on `scro_rings[0]` and `scro_rings[1]`
+            // (`sp > 0.15`): smoothly projects forward, lifts gently under the ventral shaft
+            // collar (`ring0_ventral` / `ring1_ventral`), and stays laterally plump across
+            // `Rest`, `MidArousal`, and `PeakPlateau` without folding the lateral groin corners.
+            if ri <= 1 && sp > 0.15 {
+                let ant_q = smoothstep(0.15, 0.95, sp);
+                let mid_q = smoothstep(0.58, 0.98, sp);
+                let ring_w = if ri == 0 { 1.0f32 } else { 0.65f32 };
+                // Gentle upward web bridge concentrated along the anterior ventral face
+                // (`sp > 0.58`) + smooth forward/lateral fullness across the full anterior arc.
+                let lift_y = (0.0014 + 0.0032 * eng) * sc * mid_q * ring_w;
+                let fwd_z = (0.0022 + 0.0038 * eng) * sc * (0.35 * ant_q + 0.65 * mid_q) * ring_w;
+                let flare_x = cp.signum()
+                    * (0.0008 + 0.0009 * eng)
+                    * sc
+                    * mid_q
+                    * cp.abs()
+                    * ring_w;
+                let max_y = scro_host_pts[ii].y - if ri == 0 { 0.0042 * sc } else { 0.0105 * sc };
+                p.x += flare_x;
+                p.y = (p.y + lift_y).min(max_y);
+                p.z += fwd_z;
+            }
 
             let id = verts.len() as u32;
             verts.push(p);
@@ -2772,6 +2883,103 @@ mod tests {
         assert!(
             c_rest_peak > 0.08,
             "expected clear Female Rest->Peak mucosa blush, got {c_rest_peak}"
+        );
+    }
+
+    #[test]
+    fn male_penoscrotal_web_stays_continuous_and_unpinched_across_arousal() {
+        let cage = BaseCage::builtin_ref();
+        let basis = GennyV5Basis::builtin_ref();
+        let opts = BuildOptions::default();
+
+        let drives = [
+            ("Rest", PelvicTissueDrive::default()),
+            (
+                "MidArousal",
+                PelvicTissueDrive {
+                    engorgement: 0.45,
+                    perfusion: 0.45,
+                    moisture: 0.40,
+                    color_shift: 0.45,
+                    ..PelvicTissueDrive::default()
+                },
+            ),
+            (
+                "PeakPlateau",
+                PelvicTissueDrive {
+                    engorgement: 0.86,
+                    perfusion: 0.85,
+                    moisture: 0.86,
+                    color_shift: 0.89,
+                    pelvic_floor_tone: 0.15,
+                    compliance_scale: 1.35,
+                    ..PelvicTissueDrive::default()
+                },
+            ),
+        ];
+
+        let mut ant_web_z = Vec::new();
+        for (label, drv) in &drives {
+            let h = basis.build_archetype(cage, Archetype::MuscularMale, true, drv, &opts);
+            let st = h.topology_stats();
+            assert_eq!(st.boundary_edges, 0, "{label}: boundary edges");
+            assert_eq!(st.non_manifold_edges, 0, "{label}: non-manifold edges");
+
+            // Measure the anterior penoscrotal web collar ring (`scro_rings[0]` at `uv_v = 0.525 + 0.036*(0.45/7.0) ≈ 0.5273`)
+            // across its anterior half (`z > median_z`): verify full un-pinched lateral width (>= 34 mm)
+            // and smooth forward progression from Rest -> MidArousal -> PeakPlateau.
+            let target_v = 0.525 + 0.036 * (0.45 / 7.0);
+            let ring0: Vec<bevy_math::Vec3> = h
+                .positions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| {
+                    let uv = h.uvs[i];
+                    let pel = h.bones[i][0] == crate::HumanBone::Pelvis as u8
+                        && h.weights[i][0] > 0.70;
+                    if pel
+                        && p.x.abs() < 0.045
+                        && p.y > 0.78
+                        && p.y < 0.96
+                        && p.z > 0.0
+                        && uv[0] >= 0.50
+                        && (uv[1] - target_v).abs() < 0.0014
+                    {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(
+                ring0.len() >= 16,
+                "{label}: expected >= 16 penoscrotal collar ring0 verts, got {}",
+                ring0.len()
+            );
+            let z_mean = ring0.iter().map(|p| p.z).sum::<f32>() / ring0.len() as f32;
+            let ant_pts: Vec<bevy_math::Vec3> =
+                ring0.iter().copied().filter(|p| p.z >= z_mean).collect();
+            let min_x = ant_pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let max_x = ant_pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+            let ant_width_mm = (max_x - min_x) * 1000.0;
+            let max_z_mm = ant_pts
+                .iter()
+                .map(|p| p.z)
+                .fold(f32::NEG_INFINITY, f32::max)
+                * 1000.0;
+            println!(
+                "  [S1-WEB] {label:<11}: ant_ring0_w={ant_width_mm:.2}mm max_z={max_z_mm:.2}mm (n={})",
+                ant_pts.len()
+            );
+            assert!(
+                ant_width_mm >= 34.0,
+                "{label}: penoscrotal web pinched laterally ({ant_width_mm:.2}mm < 34.0mm)"
+            );
+            ant_web_z.push(max_z_mm);
+        }
+        assert!(
+            ant_web_z[1] > ant_web_z[0] + 1.0 && ant_web_z[2] > ant_web_z[1] + 1.0,
+            "penoscrotal web anterior projection must follow shaft elevation smoothly Rest->Mid->Peak: {ant_web_z:?}"
         );
     }
 }

@@ -15,9 +15,10 @@ use bevy_math::{Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::anatomy_contracts::HydrostaticPressures;
 use genny_v5::pelvic_shading::{
-    CavityAoGraph, GLANS_SSS_SCALE_M, MAX_CAVITY_AO, MAX_CLEARCOAT_WEIGHT,
-    PELVIC_SSS_RADIUS_RATIO, PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams,
-    PelvicMicroZone, SHAFT_SSS_SCALE_M, aces_filmic_tonemap_exposed, aces_filmic_tonemap_rgb,
+    CavityAoGraph, DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE, GLANS_SSS_SCALE_M, MAX_CAVITY_AO,
+    MAX_CLEARCOAT_WEIGHT, MatsynthPelvicAtlas, MatsynthPelvicSample, PELVIC_SSS_RADIUS_RATIO,
+    PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
+    SHAFT_SSS_SCALE_M, aces_filmic_tonemap_exposed, aces_filmic_tonemap_rgb,
     blend_collar_host_normals, blend_pelvic_zonal_material, classify_pelvic_micro_zone,
     compute_cavity_ao, eval_dual_lobe_ggx, grade_pelvic_chromophores, modulate_cavity_live_into,
     multi_bounce_crease_ao_rgb, perturb_dorsal_vein_normal, perturb_pelvic_micro_normal,
@@ -903,4 +904,308 @@ fn nyquist_band_limiting_suppresses_subpixel_moire_and_preserves_macro_folds() {
         0.0012,
     );
     assert!(seam_n.dot(base_n) < 0.99999, "macro perineal raphe ridge must persist at 1.2mm");
+}
+
+#[test]
+fn grazing_angle_silhouette_and_terminator_have_zero_salmon_jump() {
+    let drive = PelvicTissueDrive {
+        perfusion: 0.75,
+        engorgement: 0.75,
+        moisture: 0.55,
+        color_shift: 0.75,
+        ..PelvicTissueDrive::default()
+    };
+    let lights = PelvicLightRig::studio_for_camera(Vec3::X, Vec3::Y, Vec3::Z);
+    let view_dir = Vec3::Z;
+
+    // 1. Sweep `n · v` smoothly across `[-0.15, +0.15]` along a grazing silhouette edge
+    //    facing away from the key light (inner thigh / groin fold / shaft silhouette).
+    //    Old `if n.dot(v) < 0.0 { n = -n; }` flips `n · l` from negative to bright positive,
+    //    producing a razor-sharp salmon-orange stripe (`max_step >> 0.035`).
+    let steps = 120usize;
+    let mut worst_lum_step = 0.0f32;
+    let mut worst_chroma_step = 0.0f32;
+
+    for zone in [
+        PelvicMicroZone::DrySkin,
+        PelvicMicroZone::ScrotalRugae,
+        PelvicMicroZone::GlansCorona,
+    ] {
+        let mat = grade_pelvic_chromophores(2, zone, &drive);
+        let burley = mat.to_burley_profile();
+        // Silhouette tangent direction pointing away from `lights.key_dir` in XY.
+        let away_xy = vec3(-lights.key_dir.x, -lights.key_dir.y, 0.0).normalize();
+
+        let mut prev_mapped: Option<[f32; 3]> = None;
+        for s in 0..=steps {
+            let ndv = -0.15 + 0.30 * (s as f32 / steps as f32);
+            let sin_t = (1.0 - ndv * ndv).max(0.0).sqrt();
+            let n = (away_xy * sin_t + view_dir * ndv).normalize();
+            let br = shade_pelvic_fragment_detailed(
+                &PelvicFragmentInput {
+                    normal: n,
+                    view_dir,
+                    albedo_rgb: mat.albedo_rgb,
+                    roughness: mat.roughness,
+                    moisture: mat.moisture,
+                    cavity: 0.08,
+                    thickness_norm: mat.thickness_norm,
+                    flush: mat.flush,
+                },
+                &lights,
+                &burley,
+            );
+            let mapped = aces_filmic_tonemap_rgb(br.rgb);
+            assert!(mapped.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+            if let Some(prev) = prev_mapped {
+                let d_lum = (rel_luminance(mapped) - rel_luminance(prev)).abs();
+                let d_ch = (mapped[0] - prev[0])
+                    .abs()
+                    .max((mapped[1] - prev[1]).abs())
+                    .max((mapped[2] - prev[2]).abs());
+                worst_lum_step = worst_lum_step.max(d_lum);
+                worst_chroma_step = worst_chroma_step.max(d_ch);
+            }
+            prev_mapped = Some(mapped);
+        }
+    }
+
+    // 2. Also sweep `n · l_key` smoothly across `[-0.15, +0.15]` at the light terminator
+    //    while `n · v > 0.25` to verify zero discontinuous `k_diffuse` / SSS wrap jump.
+    let key_l = lights.key_dir.normalize();
+    let ortho_l = (view_dir - key_l * view_dir.dot(key_l)).normalize();
+    let mut worst_term_step = 0.0f32;
+    for zone in [PelvicMicroZone::DrySkin, PelvicMicroZone::GlansCorona] {
+        let mat = grade_pelvic_chromophores(2, zone, &drive);
+        let burley = mat.to_burley_profile();
+        let mut prev_mapped: Option<[f32; 3]> = None;
+        for s in 0..=steps {
+            let ndl = -0.15 + 0.30 * (s as f32 / steps as f32);
+            let sin_t = (1.0 - ndl * ndl).max(0.0).sqrt();
+            let n = (ortho_l * sin_t + key_l * ndl).normalize();
+            let br = shade_pelvic_fragment_detailed(
+                &PelvicFragmentInput {
+                    normal: n,
+                    view_dir,
+                    albedo_rgb: mat.albedo_rgb,
+                    roughness: mat.roughness,
+                    moisture: mat.moisture,
+                    cavity: 0.04,
+                    thickness_norm: mat.thickness_norm,
+                    flush: mat.flush,
+                },
+                &lights,
+                &burley,
+            );
+            let mapped = aces_filmic_tonemap_rgb(br.rgb);
+            if let Some(prev) = prev_mapped {
+                let d_ch = (mapped[0] - prev[0])
+                    .abs()
+                    .max((mapped[1] - prev[1]).abs())
+                    .max((mapped[2] - prev[2]).abs());
+                worst_term_step = worst_term_step.max(d_ch);
+            }
+            prev_mapped = Some(mapped);
+        }
+    }
+
+    eprintln!(
+        "[S1-GRAZING] silhouette max_lum_step={worst_lum_step:.5} max_ch_step={worst_chroma_step:.5} | terminator max_ch_step={worst_term_step:.5}"
+    );
+    assert!(
+        worst_lum_step < 0.035 && worst_chroma_step < 0.035,
+        "grazing silhouette luminance/chromaticity jump detected: lum={worst_lum_step:.5} ch={worst_chroma_step:.5}"
+    );
+    assert!(
+        worst_term_step < 0.035,
+        "light terminator subsurface jump detected: term_ch={worst_term_step:.5}"
+    );
+
+    // 3. Verify pixel-scale back-facing silhouette (`ndv = -0.10`) never flips 180 deg into
+    //    bright direct key illumination compared to adjacent front-facing grazing (`ndv = +0.10`).
+    let mat_skin = grade_pelvic_chromophores(2, PelvicMicroZone::DrySkin, &drive);
+    let burley_skin = mat_skin.to_burley_profile();
+    let away_xy = vec3(-lights.key_dir.x, -lights.key_dir.y, 0.0).normalize();
+    let n_front = (away_xy * (1.0f32 - 0.01).sqrt() + view_dir * 0.10).normalize();
+    let n_back = (away_xy * (1.0f32 - 0.01).sqrt() - view_dir * 0.10).normalize();
+    let rgb_front = aces_filmic_tonemap_rgb(
+        shade_pelvic_fragment(
+            &PelvicFragmentInput {
+                normal: n_front,
+                view_dir,
+                albedo_rgb: mat_skin.albedo_rgb,
+                roughness: mat_skin.roughness,
+                moisture: mat_skin.moisture,
+                cavity: 0.04,
+                thickness_norm: mat_skin.thickness_norm,
+                flush: mat_skin.flush,
+            },
+            &lights,
+            &burley_skin,
+        ),
+    );
+    let rgb_back = aces_filmic_tonemap_rgb(
+        shade_pelvic_fragment(
+            &PelvicFragmentInput {
+                normal: n_back,
+                view_dir,
+                albedo_rgb: mat_skin.albedo_rgb,
+                roughness: mat_skin.roughness,
+                moisture: mat_skin.moisture,
+                cavity: 0.04,
+                thickness_norm: mat_skin.thickness_norm,
+                flush: mat_skin.flush,
+            },
+            &lights,
+            &burley_skin,
+        ),
+    );
+    let lum_front = rel_luminance(rgb_front);
+    let lum_back = rel_luminance(rgb_back);
+    assert!(
+        (lum_back - lum_front).abs() < 0.06 && lum_back <= lum_front + 0.02,
+        "back-facing grazing silhouette flipped bright: front={lum_front:.4} back={lum_back:.4}"
+    );
+}
+
+#[test]
+fn matsynth_pelvic_atlas_deterministic_nyquist_filtered_and_energy_safe() {
+    let atlas_a = MatsynthPelvicAtlas::default();
+    let atlas_b = MatsynthPelvicAtlas::default();
+    assert_eq!(atlas_a.body.size, DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE);
+    assert_eq!(atlas_a.mucosa.size, DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE);
+
+    let custom = MatsynthPelvicAtlas::new(64, 0x1234_5678);
+    assert_eq!(custom.body.size, 64);
+    assert_eq!(custom.mucosa.size, 64);
+
+    let lights = PelvicLightRig::studio_for_camera(Vec3::X, Vec3::Y, Vec3::Z);
+    let half_key = (lights.key_dir + Vec3::Z).normalize();
+    let peak_drive = PelvicTissueDrive {
+        perfusion: 0.85,
+        engorgement: 0.85,
+        moisture: 1.0,
+        color_shift: 0.85,
+        ..PelvicTissueDrive::default()
+    };
+
+    for zone in [
+        PelvicMicroZone::DrySkin,
+        PelvicMicroZone::ScrotalRugae,
+        PelvicMicroZone::LabiaMinoraMucosa,
+        PelvicMicroZone::GlansCorona,
+    ] {
+        let mut alb_r_min = f32::INFINITY;
+        let mut alb_r_max = f32::NEG_INFINITY;
+        let mut rough_min = f32::INFINITY;
+        let mut rough_max = f32::NEG_INFINITY;
+        let mut dev_close = 0.0f32;
+        let mut dev_mid = 0.0f32;
+        let mut dev_far = 0.0f32;
+        let mut count = 0usize;
+
+        let mat = grade_pelvic_chromophores(2, zone, &peak_drive);
+        let burley = mat.to_burley_profile();
+
+        for iy in 0..12 {
+            for ix in 0..12 {
+                let pos = vec3(
+                    -0.03 + 0.06 * (ix as f32 / 11.0),
+                    -0.03 + 0.06 * (iy as f32 / 11.0),
+                    0.015 + 0.02 * ((ix + iy) as f32 / 22.0),
+                );
+                let n = vec3(
+                    (ix as f32 - 5.5) * 0.08,
+                    (iy as f32 - 5.5) * 0.08,
+                    1.0,
+                )
+                .normalize();
+
+                let s_a = atlas_a.sample_pelvic_matsynth_modulation(pos, n, zone, 0.0);
+                let s_b = atlas_b.sample_pelvic_matsynth_modulation(pos, n, zone, 0.0);
+                assert_eq!(s_a, s_b, "{zone:?}: atlas sampling must be bit-deterministic");
+
+                let s_mid = atlas_a.sample_pelvic_matsynth_modulation(pos, n, zone, 0.0022);
+                let s_far = atlas_a.sample_pelvic_matsynth_modulation(pos, n, zone, 0.030);
+
+                // Strictly finite, bounded, subtle realistic micro-variation (no blown highlights or dark mud).
+                for ch in 0..3 {
+                    assert!(s_a.albedo_mul[ch].is_finite());
+                    assert!(
+                        (0.88..=1.12).contains(&s_a.albedo_mul[ch]),
+                        "{zone:?}: albedo_mul out of subtle range: {:?}",
+                        s_a.albedo_mul
+                    );
+                }
+                assert!(s_a.rough_delta.is_finite() && (-0.06..=0.06).contains(&s_a.rough_delta));
+                assert!(
+                    s_a.normal_tangent_xy[0].is_finite()
+                        && s_a.normal_tangent_xy[1].is_finite()
+                        && (s_a.normal_tangent_xy[0].hypot(s_a.normal_tangent_xy[1]) <= 0.141)
+                );
+                assert!(s_a.ao_mul.is_finite() && (0.90..=1.0).contains(&s_a.ao_mul));
+
+                alb_r_min = alb_r_min.min(s_a.albedo_mul[0]);
+                alb_r_max = alb_r_max.max(s_a.albedo_mul[0]);
+                rough_min = rough_min.min(s_a.rough_delta);
+                rough_max = rough_max.max(s_a.rough_delta);
+
+                let deviation = |s: MatsynthPelvicSample| {
+                    (s.albedo_mul[0] - 1.0).abs()
+                        + s.rough_delta.abs()
+                        + s.normal_tangent_xy[0].abs()
+                        + s.normal_tangent_xy[1].abs()
+                        + (1.0 - s.ao_mul)
+                };
+                dev_close += deviation(s_a);
+                dev_mid += deviation(s_mid);
+                dev_far += deviation(s_far);
+                count += 1;
+
+                // Applying modulation to wet GlansCorona preserves velvety non-plastic ACES ceiling (< 0.84).
+                if zone == PelvicMicroZone::GlansCorona {
+                    let base_in = PelvicFragmentInput {
+                        normal: half_key,
+                        view_dir: Vec3::Z,
+                        albedo_rgb: mat.albedo_rgb,
+                        roughness: mat.roughness,
+                        moisture: mat.moisture,
+                        cavity: 0.0,
+                        thickness_norm: mat.thickness_norm,
+                        flush: mat.flush,
+                    };
+                    let mod_in = s_a.apply_to_fragment(&base_in);
+                    let mapped = aces_filmic_tonemap_rgb(shade_pelvic_fragment(&mod_in, &lights, &burley));
+                    assert!(
+                        mapped.iter().all(|&c| c.is_finite() && c < 0.84),
+                        "MatSynth-modulated wet glans blew out ACES velvety cap: {mapped:?}"
+                    );
+                }
+            }
+        }
+
+        let d_close = dev_close / count as f32;
+        let d_mid = dev_mid / count as f32;
+        let d_far = dev_far / count as f32;
+        eprintln!(
+            "[S1-MATSYNTH] {zone:?}: alb_r=[{alb_r_min:.3}, {alb_r_max:.3}] rough_d=[{rough_min:.4}, {rough_max:.4}] dev_close={d_close:.4} dev_mid={d_mid:.4} dev_far={d_far:.5}"
+        );
+        assert!(
+            alb_r_max - alb_r_min > 0.008 && rough_max - rough_min > 0.004,
+            "{zone:?}: expected subtle non-flat micro-variation"
+        );
+        assert!(
+            d_close > d_mid && d_mid > d_far && d_far < 1e-4,
+            "{zone:?}: expected monotonic Nyquist attenuation toward neutral: close={d_close:.4} mid={d_mid:.4} far={d_far:.5}"
+        );
+    }
+
+    // NaN / Inf safety check.
+    let bad = atlas_a.sample_pelvic_matsynth_modulation(
+        vec3(f32::NAN, f32::INFINITY, 0.0),
+        vec3(f32::NAN, 0.0, f32::NEG_INFINITY),
+        PelvicMicroZone::DrySkin,
+        f32::NAN,
+    );
+    assert_eq!(bad, MatsynthPelvicSample::NEUTRAL);
 }
