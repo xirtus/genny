@@ -2091,8 +2091,11 @@ impl LivingPelvisRig {
         self.last_bus_targets = bus_targets;
         self.driver.apply_to_human(&effective_drive, bus_targets.as_ref(), human);
 
+        // Single-owner erection: `PelvicLiveDriver` owns macroscopic erection length, girth,
+        // and elevation angle; `PelvicMicroRig::apply_action_delta_into` layers only dynamic
+        // delta motion (distributed Kegel pulse, sway, prepuce slide, thigh torque, folds).
         let telemetry = self.micro_rig.as_mut().map(|micro| {
-            micro.apply_action_outputs_into(
+            micro.apply_action_delta_into(
                 dt_s,
                 pose,
                 &human.rest_heads,
