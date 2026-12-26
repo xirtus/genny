@@ -42,7 +42,8 @@ pub use anatomy_action::{
 };
 pub use anatomy_contracts::{
     AnatomyActionId, AnatomyActionInputs, AnatomyActionOutputs, AnatomyPhysicsConfig,
-    AnatomyTelemetry, FidelityDefectMetrics, HydrostaticPressures,
+    AnatomyTelemetry, FidelityDefectMetrics, HydrostaticPressures, PELVIS_INSTINCT_INPUT_DIM,
+    PELVIS_INSTINCT_OUTPUT_DIM, PelvisInstinctFeatures, PelvisInstinctMetrics,
 };
 
 pub use cage::{
