@@ -4369,6 +4369,22 @@ fn cmd_train_pelvis_instinct(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_showcase(args: &[String]) -> Result<(), String> {
+    if let Some(dir) = flag_val(args, "--export-dir")? {
+        let path = PathBuf::from(&dir);
+        genny_v5::export_showcase_static(&path)?;
+        println!("Exported static Three.js showcase bundle -> {}", path.display());
+        return Ok(());
+    }
+    let port = match flag_val(args, "--port")? {
+        Some(raw) => raw
+            .parse::<u16>()
+            .map_err(|e| format!("invalid --port `{raw}`: {e}"))?,
+        None => 8765,
+    };
+    genny_v5::run_showcase_server(port)
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -4378,6 +4394,7 @@ fn main() -> Result<(), String> {
         Some("train-pelvis-instinct") => cmd_train_pelvis_instinct(&args[1..]),
         Some("speak") => cmd_speak(&args[1..]),
         Some("qa-pelvis") => cmd_qa_pelvis(&args[1..]),
+        Some("showcase") => cmd_showcase(&args[1..]),
         Some("bench") => cmd_bench(),
         _ => {
             println!(
@@ -4389,6 +4406,7 @@ fn main() -> Result<(), String> {
                    genny-v5 train-pelvis-instinct [--clips <dir-or-file>] --out <path.fipack> [--seed N] [--epochs N] [--name <str>] [--json]\n  \
                    genny-v5 speak --text \"<phrase>\" [--duration F] [--fps F] --out <path.csv>\n  \
                    genny-v5 qa-pelvis --out <dir> [--fidelity] [--strict]\n  \
+                   genny-v5 showcase [--port 8765 | --export-dir <dir>]\n  \
                    genny-v5 bench"
             );
             Ok(())
