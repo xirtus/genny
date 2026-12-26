@@ -24,6 +24,7 @@ pub mod hydrostatic_tissue;
 pub mod living;
 pub mod oral;
 pub mod pelvic_instinct;
+pub mod pelvic_instinct_bridge;
 pub mod pelvic_live;
 pub mod pelvic_micro_rig;
 pub mod pelvic_sculpt;
@@ -81,13 +82,19 @@ pub use pelvic_instinct::{
     load_pelvis_instinct_from_fpack02, predict_pelvis_channels_checked,
     predict_pelvis_channels_direct, save_fpack02_file, train_pelvis_instinct,
 };
+pub use pelvic_instinct_bridge::{
+    KINEMATICS_MAX_DT_S, KINEMATICS_MIN_DT_S, PelvisBridgeFrame, PelvisBridgeStepOutput,
+    PelvisInstinctBridge, PelvisKinematicsTracker, anatomy_channels_to_action_outputs,
+    anatomy_channels_to_bus_targets, decode_anatomy_bus_output,
+};
 pub use pelvic_live::{LivingPelvisRig, PelvicBusTargets, PelvicLiveDriver};
 pub use pelvic_micro_rig::{
     FEMALE_MICRO_JOINT_NAMES, MALE_MICRO_JOINT_NAMES, MICRO_JOINT_COUNT, PelvicFemaleJoint,
     PelvicMaleJoint, PelvicMicroRig, PelvicMicroTelemetry,
 };
 pub use pelvic_shading::{
-    CavityAoGraph, DualLobeGgxSample, EPIDERMAL_F0, MAX_CAVITY_AO, MUCOSA_CLEARCOAT_F0,
+    CavityAoGraph, DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE, DualLobeGgxSample, EPIDERMAL_F0,
+    MAX_CAVITY_AO, MUCOSA_CLEARCOAT_F0, MatsynthPelvicAtlas, MatsynthPelvicSample,
     PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
     PelvicShadeBreakdown, PelvicZonalMaterial, aces_filmic_tonemap_exposed,
     aces_filmic_tonemap_rgb, blend_collar_host_normals, blend_pelvic_zonal_material,
