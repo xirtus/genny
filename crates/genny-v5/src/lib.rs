@@ -75,12 +75,14 @@ pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
 pub use pelvic_instinct::{
     AnimationClipInput, ClipFrameInput, DEFAULT_HOLDOUT_SUBJECT_START, DEFAULT_SUBJECT_COUNT,
-    IngestedClipBundle, PELVIS_INSTINCT_TIPS, PelvisInstinctDataset, PelvisInstinctSample,
-    PelvisTrainConfig, RigBonePartition, TrainedPelvisInstinct, build_neutral_sibling_bus,
-    build_pelvis_instinct_schema, build_shareable_fpack02, classify_extra_rig_bones,
-    decode_pelvis_output, ingest_clip_frames, load_fpack02_file,
-    load_pelvis_instinct_from_fpack02, predict_pelvis_channels_checked,
-    predict_pelvis_channels_direct, save_fpack02_file, train_pelvis_instinct,
+    FolderIngestSummary, IngestedClipBundle, PELVIS_INSTINCT_TIPS, PelvisInstinctDataset,
+    PelvisInstinctSample, PelvisPackOptions, PelvisTrainConfig, RigBonePartition,
+    TrainedFolderPack, TrainedPelvisInstinct, build_neutral_sibling_bus,
+    build_pelvis_instinct_schema, build_shareable_fpack02, build_shareable_fpack02_with_options,
+    classify_extra_rig_bones, decode_pelvis_output, ingest_clip_frames,
+    load_animation_clips_from_path, load_fpack02_file, load_pelvis_instinct_from_fpack02,
+    predict_pelvis_channels_checked, predict_pelvis_channels_direct, save_fpack02_file,
+    train_pelvis_instinct, train_pelvis_instinct_from_folder,
 };
 pub use pelvic_instinct_bridge::{
     KINEMATICS_MAX_DT_S, KINEMATICS_MIN_DT_S, PelvisBridgeFrame, PelvisBridgeStepOutput,

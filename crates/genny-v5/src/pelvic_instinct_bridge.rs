@@ -1454,21 +1454,32 @@ impl PelvisInstinctBridge {
                 .driver
                 .collision_capsules(pose, &human.rest_heads, &human.parents);
             for (ci, &(a, b, r0, r1)) in caps.iter().enumerate() {
+                // `SoftCollider::Capsule` is uniform-radius; use the conservative
+                // distal-biased radius (`r1`) so bilateral thighs never bilaterally
+                // crush the scrotum at the crotch apex during scissor-stride poses.
                 self.xpbd_colliders[ci] = SoftCollider::Capsule {
                     a,
                     b,
-                    radius: 0.5 * (r0 + r1),
+                    radius: r0.min(r1) * 0.88,
                 };
             }
 
+            let bend_scale = if rig.driver.kind() == PelvicAnatomyKind::Male {
+                1.0
+            } else {
+                action_outputs
+                    .pressures
+                    .bending_stiffness_ratio()
+                    .clamp(1.0, 2.5)
+            };
             let step_in = WiggyStepInput {
-                dt_s: safe_dt,
+                dt_s: safe_dt.min(1.0 / 90.0),
                 targets: &self.xpbd_targets[..n],
-                gravity: vec3(0.0, -GRAVITY_MPS2, 0.0),
+                gravity: Vec3::ZERO,
                 external_accel: Vec3::ZERO,
                 external_impulse: action_outputs.inertial_impulse,
                 colliders: &self.xpbd_colliders,
-                bending_stiffness_scale: action_outputs.pressures.bending_stiffness_ratio(),
+                bending_stiffness_scale: bend_scale,
             };
             let tel = solver.step_into(step_in, &mut self.xpbd_out[..n]);
             solver.apply_to_host_into(posed_pos);
@@ -1495,7 +1506,15 @@ impl PelvisInstinctBridge {
 
         // Single-apply rest-space driver (preserving sex-aware `bus_targets`) +
         // posed-space micro-rig delta + analytical soft-tissue collision.
-        let effective_retract = clean_unit(frame.foreskin_retract).max(channels.hood_retraction);
+        // Note: `channels.hood_retraction` is the female clitoral hood channel;
+        // on Male, `PelvicLiveDriver` owns erection prepuce retraction so only
+        // explicit `frame.foreskin_retract` drives extra manual prepuce slide.
+        let effective_retract = match kind {
+            PelvicAnatomyKind::Male => clean_unit(frame.foreskin_retract),
+            PelvicAnatomyKind::Female | PelvicAnatomyKind::Neutral => {
+                clean_unit(frame.foreskin_retract).max(channels.hood_retraction)
+            }
+        };
         let micro_telemetry = rig.step_action_with_targets_into(
             safe_dt,
             &action_outputs,
@@ -1557,7 +1576,12 @@ impl PelvisInstinctBridge {
 
         // 3. Layer 10-joint `PelvicMicroRig` deltas + analytical thigh/belly soft-tissue collision
         //    (without re-running `PelvicLiveDriver::apply_to_human`).
-        let effective_retract = clean_unit(frame.foreskin_retract).max(channels.hood_retraction);
+        let effective_retract = match kind {
+            PelvicAnatomyKind::Male => clean_unit(frame.foreskin_retract),
+            PelvicAnatomyKind::Female | PelvicAnatomyKind::Neutral => {
+                clean_unit(frame.foreskin_retract).max(channels.hood_retraction)
+            }
+        };
         let micro_telemetry = rig.apply_action_posed_only_into(
             safe_dt,
             &action_outputs,
