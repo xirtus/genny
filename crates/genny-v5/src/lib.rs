@@ -82,8 +82,9 @@ pub use pelvic_shading::{
     aces_filmic_tonemap_rgb, blend_collar_host_normals, blend_pelvic_zonal_material,
     classify_pelvic_micro_zone, compute_cavity_ao, eval_dual_lobe_ggx, grade_pelvic_chromophores,
     grade_pelvic_chromophores_from_base, modulate_cavity_live_into, multi_bounce_crease_ao_rgb,
-    perturb_dorsal_vein_normal, perturb_pelvic_micro_normal, shade_pelvic_barycentric,
-    shade_pelvic_fragment, shade_pelvic_fragment_detailed,
+    perturb_dorsal_vein_normal, perturb_pelvic_micro_normal, perturb_pelvic_micro_normal_filtered,
+    shade_pelvic_barycentric, shade_pelvic_barycentric_filtered, shade_pelvic_fragment,
+    shade_pelvic_fragment_detailed,
 };
 pub use pelvis_qa::{
     PelvicFidelityReport, PelvicQaReport, evaluate_pelvis_fidelity, evaluate_pelvis_qa,

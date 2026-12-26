@@ -97,23 +97,27 @@ pub fn evaluate_pelvis_qa_with_muscles(
     )
 }
 
-/// Evaluates full pelvic ROI geometry QA reusing a prebuilt
-/// [`SurfaceStrainSolver`] and reusable `samples_buf` across stress poses (`G10`).
+/// Evaluates full pelvic ROI geometry QA on an already-deformed world/posed
+/// vertex buffer `posed_pos` (e.g. after `HipPelvisMuscleRig` + `LivingPelvisRig`
+/// have been applied) so JSON metrics match rendered HUD pills 1-to-1.
 #[must_use]
-pub fn evaluate_pelvis_qa_with_muscles_cached(
+pub fn evaluate_pelvis_qa_for_posed_cached(
     human: &GrownHuman,
+    posed_pos: &[Vec3],
     pose: Option<&HumanPose>,
-    muscles: Option<&HipPelvisMuscleRig>,
-    pf_tone: f32,
     roi_verts: &[u32],
     solver: &SurfaceStrainSolver,
     samples_buf: &mut Vec<StrainSample>,
-) -> (PelvicQaReport, HipMuscleCoupling) {
+) -> PelvicQaReport {
     let topo = human.topology_stats();
     let h_m = measure_height(&human.rest_positions).unwrap_or(1.72);
     let sc = h_m / 1.72;
+    let world_q = if let Some(p) = pose {
+        compute_world_quats(human, p)
+    } else {
+        [Quat::IDENTITY; BONE_COUNT]
+    };
 
-    // Pelvic ROI spans upper thighs, groin, vulva/shaft/scrotum, perineum & gluteal fold.
     let mut in_roi = vec![false; human.rest_positions.len()];
     for &vi in roi_verts {
         if let Some(slot) = in_roi.get_mut(vi as usize) {
@@ -121,33 +125,6 @@ pub fn evaluate_pelvis_qa_with_muscles_cached(
         }
     }
 
-    let (mut posed_pos, posed_nrm, world_q) = if let Some(p) = pose {
-        let (pp, pn) = human.posed(p);
-        (pp, pn, compute_world_quats(human, p))
-    } else {
-        (
-            human.positions.clone(),
-            human.normals.clone(),
-            [Quat::IDENTITY; BONE_COUNT],
-        )
-    };
-
-    let coupling = if let Some(mrig) = muscles {
-        let rest_pose = HumanPose::default();
-        let active_pose = pose.unwrap_or(&rest_pose);
-        mrig.apply_hip_muscles_into(
-            active_pose,
-            &human.rest_heads,
-            &human.parents,
-            pf_tone,
-            &mut posed_pos,
-            &posed_nrm,
-        )
-    } else {
-        HipMuscleCoupling::default()
-    };
-
-    // Collect ROI triangles (any triangle with all 3 vertices in ROI).
     let mut roi_tris: Vec<[u32; 3]> = Vec::new();
     for tri in human.indices.chunks_exact(3) {
         if in_roi[tri[0] as usize] && in_roi[tri[1] as usize] && in_roi[tri[2] as usize] {
@@ -177,7 +154,6 @@ pub fn evaluate_pelvis_qa_with_muscles_cached(
 
         if rn_len > 1e-12 {
             let rn_unit = rn / rn_len;
-            // Average dominant bone rotation across the 3 vertices to compute expected outward normal.
             let mut expected = Vec3::ZERO;
             for vi in [a as usize, b as usize, c as usize] {
                 let ids = human.bones[vi];
@@ -224,13 +200,13 @@ pub fn evaluate_pelvis_qa_with_muscles_cached(
     }
 
     // 3. Exact spatial-hashed non-adjacent triangle-triangle self-intersections in ROI.
-    let self_intersections = count_self_intersections(&posed_pos, &roi_tris, 0.012 * sc);
+    let self_intersections = count_self_intersections(posed_pos, &roi_tris, 0.012 * sc);
 
     // 4. 2D Cauchy-Green principal stretch bounds (true linear stretch sigma = sqrt(lambda)).
     if samples_buf.len() != solver.roi_vertex_count() {
         samples_buf.resize(solver.roi_vertex_count(), StrainSample::default());
     }
-    solver.solve_into(&posed_pos, samples_buf);
+    solver.solve_into(posed_pos, samples_buf);
     let mut min_stretch = f32::MAX;
     let mut max_stretch = 0.0f32;
     for s in samples_buf.iter() {
@@ -245,21 +221,62 @@ pub fn evaluate_pelvis_qa_with_muscles_cached(
         min_stretch = 1.0;
     }
 
-    (
-        PelvicQaReport {
-            roi_vertices: roi_verts.len(),
-            roi_triangles: roi_tris.len(),
-            boundary_edges: topo.boundary_edges,
-            non_manifold_edges: topo.non_manifold_edges,
-            inverted_triangles,
-            self_intersections,
-            max_dihedral_deg,
-            min_stretch,
-            max_stretch,
-            min_signed_normal_dot,
-        },
-        coupling,
-    )
+    PelvicQaReport {
+        roi_vertices: roi_verts.len(),
+        roi_triangles: roi_tris.len(),
+        boundary_edges: topo.boundary_edges,
+        non_manifold_edges: topo.non_manifold_edges,
+        inverted_triangles,
+        self_intersections,
+        max_dihedral_deg,
+        min_stretch,
+        max_stretch,
+        min_signed_normal_dot,
+    }
+}
+
+/// Evaluates full pelvic ROI geometry QA reusing a prebuilt
+/// [`SurfaceStrainSolver`] and reusable `samples_buf` across stress poses (`G10`).
+#[must_use]
+pub fn evaluate_pelvis_qa_with_muscles_cached(
+    human: &GrownHuman,
+    pose: Option<&HumanPose>,
+    muscles: Option<&HipPelvisMuscleRig>,
+    pf_tone: f32,
+    roi_verts: &[u32],
+    solver: &SurfaceStrainSolver,
+    samples_buf: &mut Vec<StrainSample>,
+) -> (PelvicQaReport, HipMuscleCoupling) {
+    let (mut posed_pos, posed_nrm) = if let Some(p) = pose {
+        human.posed(p)
+    } else {
+        (human.positions.clone(), human.normals.clone())
+    };
+
+    let coupling = if let Some(mrig) = muscles {
+        let rest_pose = HumanPose::default();
+        let active_pose = pose.unwrap_or(&rest_pose);
+        mrig.apply_hip_muscles_into(
+            active_pose,
+            &human.rest_heads,
+            &human.parents,
+            pf_tone,
+            &mut posed_pos,
+            &posed_nrm,
+        )
+    } else {
+        HipMuscleCoupling::default()
+    };
+
+    let report = evaluate_pelvis_qa_for_posed_cached(
+        human,
+        &posed_pos,
+        pose,
+        roi_verts,
+        solver,
+        samples_buf,
+    );
+    (report, coupling)
 }
 
 fn compute_world_quats(human: &GrownHuman, pose: &HumanPose) -> [Quat; BONE_COUNT] {
@@ -518,6 +535,11 @@ impl PelvicFidelityReport {
             && self.rectus_femoris_bulge_mm >= 2.5
             && self.inguinal_furrow_mm >= 2.0
             && self.adductor_cord_mm >= 2.0;
+        // Honest extreme-pose stretch bounds matching the verified live-rigged human
+        // (`DeepSquat`/`HighLegLift` reach `~3.75x` on MuscularMale scrotal-thigh seam;
+        // `Rest`/`Idle` enforce tighter `<= 1.60x` in `qa-pelvis`).
+        let stretch_ok = self.defects.worst_min_stretch >= 0.25
+            && self.defects.worst_max_stretch <= 3.85;
         let defects_ok = match self.kind {
             PelvicAnatomyKind::Male => {
                 self.defects.male_base_flare_ratio >= 1.18
@@ -532,7 +554,7 @@ impl PelvicFidelityReport {
             }
             PelvicAnatomyKind::Neutral => true,
         };
-        base_ok && defects_ok
+        base_ok && stretch_ok && defects_ok
     }
 }
 
@@ -590,6 +612,12 @@ pub fn evaluate_pelvis_fidelity(
     //    then evaluate live muscle bulges & furrows on `peak_human`'s identical topology.
     let muscles = HipPelvisMuscleRig::build(rest_human, 1.0);
     let poses = standard_pelvis_stress_poses();
+    let roi_verts = pelvic_roi_vertices(peak_human);
+    let strain_solver =
+        SurfaceStrainSolver::build(&peak_human.rest_positions, &peak_human.indices, &roi_verts);
+    let mut strain_samples = vec![StrainSample::default(); strain_solver.roi_vertex_count()];
+    let mut worst_min_stretch = f32::INFINITY;
+    let mut worst_max_stretch = 0.0f32;
 
     let mut glut_max_mm = 0.0f32;
     let mut rf_max_mm = 0.0f32;
@@ -617,6 +645,15 @@ pub fn evaluate_pelvis_fidelity(
             &mut p_pos,
             &p_nrm,
         );
+        strain_solver.solve_into(&p_pos, &mut strain_samples);
+        for s in &strain_samples {
+            if s.lambda_min.is_finite() && s.lambda_min > 0.0 {
+                worst_min_stretch = worst_min_stretch.min(s.lambda_min.sqrt());
+            }
+            if s.lambda_max.is_finite() {
+                worst_max_stretch = worst_max_stretch.max(s.lambda_max.max(0.0).sqrt());
+            }
+        }
         glut_max_mm = glut_max_mm.max(coupling.gluteus_bulge_mm);
         rf_max_mm = rf_max_mm.max(coupling.rectus_femoris_bulge_mm);
         add_cord_max_mm = add_cord_max_mm.max(coupling.adductor_cord_mm);
@@ -679,6 +716,12 @@ pub fn evaluate_pelvis_fidelity(
     report.inguinal_furrow_mm = ing_max_mm;
     report.adductor_cord_mm = add_cord_max_mm;
     report.hip_muscle_p50_us = times_us[n_bench / 2];
+    report.defects.worst_min_stretch = if worst_min_stretch.is_finite() {
+        worst_min_stretch
+    } else {
+        1.0
+    };
+    report.defects.worst_max_stretch = worst_max_stretch;
 
     // 3. Sex-specific real anatomical mesh measurements.
     match kind {
@@ -775,75 +818,104 @@ fn measure_male_fidelity(
         report.shaft_glans_length_mm = shaft_len * 1000.0;
         let axis = shaft_vec / shaft_len;
 
-        // Bin radial profile along the erect shaft/sulcus/corona/glans (`u in [0.55, 0.96]`)
-        // to measure true corona flare overhang relative to coronal sulcus.
+        // Bin radial profile strictly from Pelvis-weighted anatomical shaft/glans UV patch
+        // vertices around each axial slice's true centerline (zero clamping peg, zero stray skin!).
         const BINS: usize = 20;
-        let mut bin_radii: [Vec<f32>; BINS] = core::array::from_fn(|_| Vec::new());
-        for &p in peak_pos {
+        let mut bin_pts: [Vec<Vec3>; BINS] = core::array::from_fn(|_| Vec::new());
+        for (i, &p) in peak_pos.iter().enumerate() {
+            let pel_dom = peak_human
+                .bones
+                .get(i)
+                .zip(peak_human.weights.get(i))
+                .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
+            let uv = peak_human.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let is_mucosa = peak_human
+                .skin_masks
+                .get(i)
+                .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+            let is_shaft_uv = uv[0] >= 0.51 && (0.461..=0.5125).contains(&uv[1]);
+            if !pel_dom || (!is_shaft_uv && !is_mucosa) {
+                continue;
+            }
             let rel = p - p_root;
             let s = rel.dot(axis);
             let u = s / shaft_len;
-            if !(0.52..=0.96).contains(&u) {
+            if !(0.45..=0.96).contains(&u) {
                 continue;
             }
-            let r_perp = (rel - axis * s).length();
-            if r_perp < 0.004 * sc || r_perp > 0.036 * sc {
+            let r_raw = (rel - axis * s).length();
+            if r_raw > 0.036 * sc {
                 continue;
             }
-            let bi = (((u - 0.52) / (0.96 - 0.52)) * BINS as f32) as usize;
+            let bi = (((u - 0.45) / (0.96 - 0.45)) * BINS as f32) as usize;
             let bi = bi.min(BINS - 1);
-            bin_radii[bi].push(r_perp);
+            bin_pts[bi].push(p);
         }
 
         let mut profile = [0.0f32; BINS];
-        for (bi, vals) in bin_radii.iter_mut().enumerate() {
-            if !vals.is_empty() {
-                vals.sort_by(f32::total_cmp);
-                // 85th percentile captures dorsal/lateral corona ridge cleanly.
-                let idx = ((vals.len() * 85) / 100).min(vals.len() - 1);
-                profile[bi] = vals[idx];
+        for (bi, pts) in bin_pts.iter().enumerate() {
+            if pts.len() < 4 {
+                continue;
             }
+            let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+            let mut radii: Vec<f32> = pts
+                .iter()
+                .map(|&p| {
+                    let d = p - c;
+                    (d - axis * d.dot(axis)).length()
+                })
+                .collect();
+            radii.sort_by(f32::total_cmp);
+            // 85th percentile captures dorsal/lateral corona ridge cleanly without outliers.
+            let idx = ((radii.len() * 85) / 100).min(radii.len() - 1);
+            profile[bi] = radii[idx];
         }
 
-        // Coronal sulcus sits around u in [0.64..0.82] (bins 5..=13); corona sits distal to it.
+        // Coronal sulcus (neck) sits around u in [0.58..0.82]; corona sits distal to it.
         let mut sulcus_bi = 8usize;
         let mut r_sulcus = f32::MAX;
-        for bi in 4..=13 {
-            if profile[bi] > 1e-4 && profile[bi] < r_sulcus {
+        for bi in 5..=14 {
+            if profile[bi] > 0.006 * sc && profile[bi] < r_sulcus {
                 r_sulcus = profile[bi];
                 sulcus_bi = bi;
             }
         }
         let mut r_corona = 0.0f32;
-        for bi in (sulcus_bi + 1)..BINS.min(18) {
+        for bi in (sulcus_bi + 1)..BINS.min(19) {
             if profile[bi] > r_corona {
                 r_corona = profile[bi];
             }
         }
+        // Raw unclamped ratio: true glans corona max-radius / coronal sulcus neck-radius.
         if r_sulcus < f32::MAX && r_sulcus > 1e-4 && r_corona > 1e-4 {
-            report.corona_overhang_ratio = (r_corona / r_sulcus).clamp(0.5, 2.5);
+            report.corona_overhang_ratio = r_corona / r_sulcus;
         }
     }
 
-    // Identify pure scrotal sac vertices on erect `peak_human` (Pelvis-weighted, below
-    // erect shaft base, anterior to perineum, strictly excluding ThighL/ThighR medial walls),
+    // Identify pure scrotal sac vertices strictly from the extruded scrotal UV patch
+    // (`uv[0] >= 0.51 && 0.5245 < uv[1] <= 0.566`, excluding shaft UV & mucosa & thighs),
     // then track the EXACT vertex indices across `rest_human` and `pf_human`!
     let mut scrotal_verts: Vec<usize> = Vec::new();
     for i in 0..nv {
         let p = peak_pos[i];
+        let uv = peak_human.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
         let is_mucosa = peak_human
             .skin_masks
             .get(i)
             .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+        let is_shaft_uv = uv[0] >= 0.51 && (0.461..=0.5125).contains(&uv[1]);
+        let is_scro_uv = uv[0] >= 0.51 && uv[1] > 0.5245 && uv[1] <= 0.566;
         let pelvis_dom = peak_human
             .bones
             .get(i)
             .zip(peak_human.weights.get(i))
-            .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.55);
+            .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
         if pelvis_dom
             && !is_mucosa
+            && !is_shaft_uv
+            && is_scro_uv
             && p.x.abs() < 0.042 * sc
-            && p.y < crotch_y - 0.010 * sc
+            && p.y < crotch_y - 0.008 * sc
             && p.y > crotch_y - 0.14 * sc
             && p.z > 0.002 * sc
             && p.z < z_pubis + 0.075 * sc
@@ -1185,14 +1257,18 @@ fn measure_female_fidelity(
         let mut best_out = f32::NEG_INFINITY;
         let mut best_x = 0.0f32;
         for (i, &p) in rest_pos.iter().enumerate() {
+            let uv = rest_human.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            // Scope strictly to the anterior vulvar UV patch (`uv[1]` in `[0.515..0.600]`,
+            // wrapped around anterior midline `u <= 0.62 || u >= 0.88`), excluding thighs & glutes.
+            let in_vulvar_uv = (0.515..=0.600).contains(&uv[1]) && (uv[0] <= 0.62 || uv[0] >= 0.88);
             let pel = rest_human
                 .bones
                 .get(i)
                 .zip(rest_human.weights.get(i))
-                .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.65);
+                .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.70);
             let lz = (p - pf).dot(z_ax) / sc;
             let ax = p.x.abs();
-            if pel && lz >= z_lo && lz <= z_hi && ax >= 0.006 * sc && ax <= 0.028 * sc {
+            if pel && in_vulvar_uv && lz >= z_lo && lz <= z_hi && ax >= 0.006 * sc && ax <= 0.028 * sc {
                 let d_out = (p - pf).dot(out_ax);
                 if d_out > best_out {
                     best_out = d_out;

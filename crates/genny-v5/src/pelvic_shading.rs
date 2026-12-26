@@ -991,38 +991,26 @@ pub fn perturb_dorsal_vein_normal(
     let rel = rest_pos - shaft_origin;
     let s = rel.dot(ax);
     let u = rel.dot(lat);
-    let axial_env = smoothstep(0.006, 0.022, s) * (1.0 - smoothstep(0.095, 0.125, s));
+    let axial_env = smoothstep(0.010, 0.028, s) * (1.0 - smoothstep(0.082, 0.112, s));
     let env = dorsal_align * axial_env;
     if env <= 1e-5 {
         return n;
     }
 
-    // Peak apparent relief: 0.0 .. 0.85 mm.
-    let h_max = 0.00085 * relief * env;
-
-    // Primary superficial dorsal vein with organic S-meander along the midline.
-    let w1 = TAU / 0.055;
-    let w2 = TAU / 0.029;
-    let c1 = 0.0018 * (w1 * s).sin() + 0.0007 * (w2 * s + 1.1).sin();
-    let dc1_ds = 0.0018 * w1 * (w1 * s).cos() + 0.0007 * w2 * (w2 * s + 1.1).cos();
+    // Single subtle, organic superficial dorsal vein (`<= 6 deg` soft normal roll,
+    // zero high-frequency axial harmonics or secondary branches).
+    let h_max = 0.00050 * relief * env;
+    let w1 = TAU / 0.095;
+    let c1 = 0.0014 * (w1 * s).sin();
+    let dc1_ds = 0.0014 * w1 * (w1 * s).cos();
     let d1 = u - c1;
-    let sig1_sq = 0.0019 * 0.0019;
+    let sig1_sq = 0.0030 * 0.0030;
     let g1 = (-0.5 * d1 * d1 / sig1_sq).exp();
     let dh1_du = -h_max * (d1 / sig1_sq) * g1;
     let dh1_ds = -dh1_du * dc1_ds;
 
-    // Subtle secondary dorso-lateral tributary branch.
-    let wt = TAU / 0.044;
-    let c2 = 0.0065 + 0.0012 * (wt * s - 0.8).sin();
-    let dc2_ds = 0.0012 * wt * (wt * s - 0.8).cos();
-    let d2 = u - c2;
-    let sig2_sq = 0.0014 * 0.0014;
-    let g2 = (-0.5 * d2 * d2 / sig2_sq).exp();
-    let dh2_du = -0.42 * h_max * (d2 / sig2_sq) * g2;
-    let dh2_ds = -dh2_du * dc2_ds;
-
-    let grad_3d = lat * (dh1_du + dh2_du) + ax * (dh1_ds + dh2_ds);
-    let max_slope = 22.0_f32.to_radians().tan();
+    let grad_3d = lat * dh1_du + ax * dh1_ds;
+    let max_slope = 6.0_f32.to_radians().tan();
     let tang_grad = grad_3d - n * grad_3d.dot(n);
     let gm = tang_grad.length();
     let clamped_grad = if gm > max_slope && gm > 1e-6 {
@@ -1818,6 +1806,7 @@ pub fn blend_pelvic_zonal_material(
 /// corner materials, cavities, normals, and micro-normal zones (eliminating per-triangle
 /// dominant-vertex snapping across glans corona, labial slit, and perianal boundaries).
 ///
+/// Delegates to [`shade_pelvic_barycentric_filtered`] with `filter_width_m = 0.0`.
 /// Returns linear-light [`PelvicShadeBreakdown`]; pass `.rgb` through
 /// [`aces_filmic_tonemap_rgb`] before display encoding.
 #[allow(clippy::too_many_arguments)]
@@ -1834,6 +1823,39 @@ pub fn shade_pelvic_barycentric(
     lights: &PelvicLightRig,
     burley: &BurleyDiffusionProfile,
 ) -> PelvicShadeBreakdown {
+    shade_pelvic_barycentric_filtered(
+        mats,
+        corner_normals,
+        corner_cavities,
+        corner_zones,
+        frag_rest_pos,
+        view_dir,
+        bary,
+        micro_params,
+        lights,
+        burley,
+        0.0,
+    )
+}
+
+/// Nyquist band-limited counterpart to [`shade_pelvic_barycentric`], passing the
+/// exact rasterized pixel footprint `filter_width_m` (meters) into
+/// [`perturb_pelvic_micro_normal_filtered`] to eliminate sub-pixel halftone stipple.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn shade_pelvic_barycentric_filtered(
+    mats: &[PelvicZonalMaterial; 3],
+    corner_normals: &[Vec3; 3],
+    corner_cavities: &[f32; 3],
+    corner_zones: &[PelvicMicroZone; 3],
+    frag_rest_pos: Vec3,
+    view_dir: Vec3,
+    bary: [f32; 3],
+    micro_params: &PelvicMicroNormalParams,
+    lights: &PelvicLightRig,
+    burley: &BurleyDiffusionProfile,
+    filter_width_m: f32,
+) -> PelvicShadeBreakdown {
     let w = normalize_barycentric(bary);
     let mat = blend_pelvic_zonal_material(mats, w);
     let n_macro = sanitize_unit(
@@ -1847,19 +1869,26 @@ pub fn shade_pelvic_barycentric(
         0.0,
     );
 
-    // Smoothly blend micro-normal perturbations across zone corners when a triangle
-    // straddles a boundary; take the fast single-call path inside uniform zones.
+    // Smoothly blend Nyquist-filtered micro-normal perturbations across zone corners when
+    // a triangle straddles a boundary; take the fast single-call path inside uniform zones.
     let n_shaded = if corner_zones[0] == corner_zones[1] && corner_zones[1] == corner_zones[2] {
-        perturb_pelvic_micro_normal(frag_rest_pos, n_macro, corner_zones[0], micro_params)
+        perturb_pelvic_micro_normal_filtered(
+            frag_rest_pos,
+            n_macro,
+            corner_zones[0],
+            micro_params,
+            filter_width_m,
+        )
     } else {
         let mut n_acc = Vec3::ZERO;
         for i in 0..3 {
             if w[i] > 1e-4 {
-                n_acc += perturb_pelvic_micro_normal(
+                n_acc += perturb_pelvic_micro_normal_filtered(
                     frag_rest_pos,
                     n_macro,
                     corner_zones[i],
                     micro_params,
+                    filter_width_m,
                 ) * w[i];
             }
         }

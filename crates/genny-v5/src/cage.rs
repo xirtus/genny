@@ -1681,18 +1681,21 @@ fn classify_skin_masks(
         }
 
         // Pelvic mucosa routing driven by `sculpt_native_pelvis` weights + live physiology drive.
-        // Smooth C1 ramp eliminates the hard jump in flush/roughness/moisture at `mw == 0.12`
-        // while preserving `PelvicMucosa` vertex classification counts.
+        // Tighten the C1 transition cleanly inside the vestibule/glans so outer pubic,
+        // thigh, labia-majora, and shaft margins never receive raw red-orange mucosa blotches,
+        // while preserving true resting glans/vestibule mucosa classification (`mw > 0.18`).
         let mw = mucosa_weights[i];
-        if mw > 0.01 {
-            let ramp = smoothstep(0.02, 0.65, mw);
-            if mw > 0.12 {
+        if mw > 0.08 {
+            let ramp = smoothstep(0.14, 0.72, mw);
+            if mw > 0.18 {
                 chart = SkinChartRegion::PelvicMucosa;
             }
-            flush = flush.max((0.45 + 0.35 * d.perfusion) * ramp);
-            roughness = (roughness * (1.0 - ramp) + (0.28 - 0.14 * d.moisture) * ramp)
-                .clamp(0.12, 0.90);
-            moisture = moisture.max((0.25 + 0.70 * d.moisture) * ramp);
+            let target_flush = 0.36 + 0.34 * d.perfusion;
+            let target_rough = 0.36 - 0.10 * d.moisture;
+            let target_moist = 0.18 + 0.72 * d.moisture;
+            flush = flush * (1.0 - ramp) + target_flush.max(flush) * ramp;
+            roughness = (roughness * (1.0 - ramp) + target_rough * ramp).clamp(0.18, 0.90);
+            moisture = moisture * (1.0 - ramp) + target_moist.max(moisture) * ramp;
         }
 
         out.push(SkinSurfaceMask {
