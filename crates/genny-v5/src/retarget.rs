@@ -19,8 +19,11 @@ use foreplay_motion::rig_instinct::{InstinctBus, RigClass, RigError};
 use foreplay_motion::skeleton::Skeleton;
 use foreplay_skin::Drive;
 
+use crate::anatomy_action::AnatomyBusChannels;
+use crate::anatomy_contracts::PelvisInstinctFeatures;
 use crate::cage::{BONE_COUNT, HumanBone, HumanPose};
 use crate::living::LivingHuman;
+use crate::pelvic_instinct_bridge::decode_anatomy_bus_output;
 
 /// Canonical OSC namespace for the humanoid core rig bus.
 pub const CORE_NAMESPACE: &str = "/rig/biped/core";
@@ -363,6 +366,29 @@ impl GennyInstinctRouter {
                 .collect();
             Ok(net.answer(&clean))
         }
+    }
+
+    /// Evaluates `/rig/biped/anatomy` via [`Self::route_bus_checked`] and decodes
+    /// the sanitized 14-channel [`AnatomyBusChannels`] payload.
+    ///
+    /// Enforces [`RigError::ClassMismatch`] for any `class != RigClass::BipedAnatomy`
+    /// and [`RigError::BusMuted`] while `!self.enable_anatomy`.
+    pub fn route_anatomy_channels_checked(
+        &self,
+        class: &RigClass,
+        features: &PelvisInstinctFeatures,
+        expected_hash: Option<u64>,
+    ) -> Result<AnatomyBusChannels, RigError> {
+        if class != &RigClass::BipedAnatomy {
+            return Err(RigError::ClassMismatch {
+                expected: RigClass::BipedAnatomy,
+                got: class.clone(),
+            });
+        }
+        let input = features.to_array();
+        let raw = self.route_bus_checked(class, ANATOMY_NAMESPACE, expected_hash, &input)?;
+        let net = self.bus.as_ref().and_then(|b| b.get(ANATOMY_NAMESPACE));
+        Ok(decode_anatomy_bus_output(net, &raw))
     }
 
     /// Current isolated 65-channel facial muscle state.

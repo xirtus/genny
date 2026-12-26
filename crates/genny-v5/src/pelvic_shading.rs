@@ -15,6 +15,7 @@ use bevy_math::{Vec3, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 
 use crate::cage::{PelvicAnatomyKind, SkinChartRegion, SkinSurfaceMask};
+use crate::skin_synth::{MatsynthSkinSpec, MatsynthSkinTextures, SkinSwatch};
 use crate::spectral_skin::{BiophysicalChromophores, BurleyDiffusionProfile};
 
 /// Normal-incidence Schlick `F0` for epidermal sebum lipid (`IOR = 1.40`).
@@ -697,11 +698,15 @@ pub fn eval_dual_lobe_ggx(
     if ndl <= 1e-6 || ndv <= 1e-6 {
         let f1_v = fresnel_schlick(EPIDERMAL_F0, ndv);
         let f2_v = fresnel_schlick(MUCOSA_CLEARCOAT_F0, ndv);
+        let f1_l = fresnel_schlick(EPIDERMAL_F0, ndl);
+        let f2_l = fresnel_schlick(MUCOSA_CLEARCOAT_F0, ndl);
+        let t_in = (1.0 - wet * f2_l) * (1.0 - f1_l);
+        let t_out = (1.0 - wet * f2_v) * (1.0 - f1_v);
         return DualLobeGgxSample {
             wet,
             f1: f1_v,
             f2: f2_v,
-            k_diffuse: ((1.0 - wet * f2_v) * (1.0 - f1_v)).clamp(0.0, 1.0),
+            k_diffuse: (t_in * t_out).clamp(0.0, 1.0),
             spec_lobe1: 0.0,
             spec_lobe2: 0.0,
             spec_total: 0.0,
@@ -760,8 +765,18 @@ pub fn shade_pelvic_fragment_detailed(
 ) -> PelvicShadeBreakdown {
     let mut n = sanitize_unit(input.normal, Vec3::Z);
     let v = sanitize_unit(input.view_dir, Vec3::Z);
-    if n.dot(v) < 0.0 {
-        n = -n;
+    // Smoothly project grazing or slightly back-facing normals onto the front tangent
+    // hemisphere (`C1`-continuous across `ndv_raw = 0.08` and `0.0`, floor `0.04`).
+    // Never flip `n = -n` by 180 deg, which would flip `n · l` from shadow to bright
+    // direct light and paint a razor-sharp salmon-orange stripe along grazing silhouettes.
+    let ndv_raw = n.dot(v);
+    if ndv_raw < 0.08 {
+        let ndv_clamped = if ndv_raw <= 0.0 {
+            0.04
+        } else {
+            0.04 + (ndv_raw * ndv_raw) * (0.5 / 0.08)
+        };
+        n = sanitize_unit(n + v * (ndv_clamped - ndv_raw), v);
     }
 
     let rough = clean_clamp(input.roughness, 0.08, 0.98, 0.60);
@@ -799,6 +814,13 @@ pub fn shade_pelvic_fragment_detailed(
         (lights.rim_dir, lights.rim_color, true),
     ];
 
+    let ndv = n.dot(v).clamp(0.0, 1.0);
+    let wet = (smoothstep(0.10, 0.95, moist) * MAX_CLEARCOAT_WEIGHT)
+        .clamp(0.0, MAX_CLEARCOAT_WEIGHT);
+    let f1_v = fresnel_schlick(EPIDERMAL_F0, ndv);
+    let f2_v = fresnel_schlick(MUCOSA_CLEARCOAT_F0, ndv);
+    let t_out_v = ((1.0 - wet * f2_v) * (1.0 - f1_v)).clamp(0.0, 1.0);
+
     for (raw_dir, raw_col, use_sss) in light_list {
         let l = sanitize_unit(raw_dir, Vec3::Z);
         let l_col = [
@@ -812,20 +834,33 @@ pub fn shade_pelvic_fragment_detailed(
 
         let ggx = eval_dual_lobe_ggx(n, v, l, rough, moist);
         let ndl_signed = n.dot(l).clamp(-1.0, 1.0);
-        let sss_wrap = if use_sss {
-            burley.subsurface_wrap_rgb(ndl_signed, eff_thickness)
+        let (sss_wrap, k_diff_eff) = if use_sss {
+            // Subsurface scattered light enters over a smooth local neighborhood rather than
+            // a knife-edge Fresnel cutoff at `n·l == 0`, preventing dark dips or salmon bands
+            // across light terminators while staying C-infinity smooth and energy-conserving.
+            let cos_entry = (ndl_signed * ndl_signed + 0.16).sqrt().min(1.0);
+            let f1_in = fresnel_schlick(EPIDERMAL_F0, cos_entry);
+            let f2_in = fresnel_schlick(MUCOSA_CLEARCOAT_F0, cos_entry);
+            let t_in_sss = ((1.0 - wet * f2_in) * (1.0 - f1_in)).clamp(0.0, 1.0);
+            (
+                burley.subsurface_wrap_rgb(ndl_signed, eff_thickness),
+                (t_in_sss * t_out_v).clamp(0.0, 1.0),
+            )
         } else {
             let nl = ndl_signed.max(0.0);
-            [
-                burley.albedo_rgb[0] * nl,
-                burley.albedo_rgb[1] * nl,
-                burley.albedo_rgb[2] * nl,
-            ]
+            (
+                [
+                    burley.albedo_rgb[0] * nl,
+                    burley.albedo_rgb[1] * nl,
+                    burley.albedo_rgb[2] * nl,
+                ],
+                ggx.k_diffuse,
+            )
         };
 
         for ch in 0..3 {
             let wrap_norm = (sss_wrap[ch] * inv_burley_albedo[ch]).clamp(0.0, 1.35);
-            let diff_c = albedo[ch] * inv_pi * ggx.k_diffuse * wrap_norm * l_col[ch] * ao_rgb[ch];
+            let diff_c = albedo[ch] * inv_pi * k_diff_eff * wrap_norm * l_col[ch] * ao_rgb[ch];
             diffuse_rgb[ch] += diff_c;
             spec_lobe1_rgb[ch] += ggx.spec_lobe1 * l_col[ch] * spec_ao;
             spec_lobe2_rgb[ch] += ggx.spec_lobe2 * l_col[ch] * spec_ao;
@@ -833,12 +868,7 @@ pub fn shade_pelvic_fragment_detailed(
     }
 
     // Energy-conserving hemispheric ambient weighted by view Fresnel transmission & warm Crease AO.
-    let ndv = n.dot(v).clamp(0.0, 1.0);
-    let wet = (smoothstep(0.10, 0.95, moist) * MAX_CLEARCOAT_WEIGHT)
-        .clamp(0.0, MAX_CLEARCOAT_WEIGHT);
-    let f1_amb = fresnel_schlick(EPIDERMAL_F0, ndv);
-    let f2_amb = fresnel_schlick(MUCOSA_CLEARCOAT_F0, ndv);
-    let k_amb = ((1.0 - wet * f2_amb) * (1.0 - f1_amb)).clamp(0.0, 1.0);
+    let k_amb = t_out_v;
     let hemi_t = (0.5 * n.y + 0.5).clamp(0.0, 1.0);
     for ch in 0..3 {
         let sky = clean_clamp(lights.ambient_sky[ch], 0.0, 4.0, 0.18);
@@ -1862,6 +1892,40 @@ pub fn shade_pelvic_barycentric_filtered(
     burley: &BurleyDiffusionProfile,
     filter_width_m: f32,
 ) -> PelvicShadeBreakdown {
+    shade_pelvic_barycentric_matsynth(
+        mats,
+        corner_normals,
+        corner_cavities,
+        corner_zones,
+        frag_rest_pos,
+        view_dir,
+        bary,
+        micro_params,
+        lights,
+        burley,
+        filter_width_m,
+        None,
+    )
+}
+
+/// Full barycentric pelvic PBR + Burley SSS evaluator with optional Nyquist-filtered
+/// triplanar [`MatsynthPelvicAtlas`] procedural skin/mucosa micro-detail sampling.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn shade_pelvic_barycentric_matsynth(
+    mats: &[PelvicZonalMaterial; 3],
+    corner_normals: &[Vec3; 3],
+    corner_cavities: &[f32; 3],
+    corner_zones: &[PelvicMicroZone; 3],
+    frag_rest_pos: Vec3,
+    view_dir: Vec3,
+    bary: [f32; 3],
+    micro_params: &PelvicMicroNormalParams,
+    lights: &PelvicLightRig,
+    burley: &BurleyDiffusionProfile,
+    filter_width_m: f32,
+    matsynth: Option<&MatsynthPelvicAtlas>,
+) -> PelvicShadeBreakdown {
     let w = normalize_barycentric(bary);
     let mat = blend_pelvic_zonal_material(mats, w);
     let n_macro = sanitize_unit(
@@ -1901,7 +1965,7 @@ pub fn shade_pelvic_barycentric_filtered(
         sanitize_unit(n_acc, n_macro)
     };
 
-    let frag_in = PelvicFragmentInput {
+    let mut frag_in = PelvicFragmentInput {
         normal: n_shaded,
         view_dir,
         albedo_rgb: mat.albedo_rgb,
@@ -1911,6 +1975,23 @@ pub fn shade_pelvic_barycentric_filtered(
         thickness_norm: mat.thickness_norm,
         flush: mat.flush,
     };
+
+    if let Some(atlas) = matsynth {
+        let dom_zone = if w[0] >= w[1] && w[0] >= w[2] {
+            corner_zones[0]
+        } else if w[1] >= w[2] {
+            corner_zones[1]
+        } else {
+            corner_zones[2]
+        };
+        let ms = atlas.sample_pelvic_matsynth_modulation(
+            frag_rest_pos,
+            n_macro,
+            dom_zone,
+            filter_width_m,
+        );
+        frag_in = ms.apply_to_fragment(&frag_in);
+    }
 
     // Use the caller's profile blended subtly with the zonal [1.0, 0.20, 0.10] SSS radius.
     let zone_burley = BurleyDiffusionProfile {
@@ -1922,4 +2003,553 @@ pub fn shade_pelvic_barycentric_filtered(
         ],
     };
     shade_pelvic_fragment_detailed(&frag_in, lights, &zone_burley)
+}
+
+// ============================================================================
+// 5. MatSynth PBR Texture Atlas Triplanar Sampler for Pelvis
+// ============================================================================
+
+/// Default square resolution for [`MatsynthPelvicAtlas`] (fast deterministic CPU QA & preview).
+pub const DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE: usize = 128;
+
+/// Zero-bias triplanar PBR micro-detail modulation sampled from [`MatsynthPelvicAtlas`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatsynthPelvicSample {
+    /// Multiplicative linear-light albedo micro-mottle centered around `[1.0, 1.0, 1.0]`.
+    pub albedo_mul: [f32; 3],
+    /// Signed roughness perturbation centered around `0.0` (preserves dry-matte & velvety glans).
+    pub rough_delta: f32,
+    /// Tangent-space micro-normal slope offset `[tx, ty]` (clamped strictly inside unit hemisphere).
+    pub normal_tangent_xy: [f32; 2],
+    /// Multiplicative micro-pore / micro-sulcus ambient occlusion in `[0.88, 1.0]`.
+    pub ao_mul: f32,
+}
+
+impl Default for MatsynthPelvicSample {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
+}
+
+impl MatsynthPelvicSample {
+    /// Exact identity modulation (returned when Nyquist-filtered past resolution or on invalid input).
+    pub const NEUTRAL: Self = Self {
+        albedo_mul: [1.0, 1.0, 1.0],
+        rough_delta: 0.0,
+        normal_tangent_xy: [0.0, 0.0],
+        ao_mul: 1.0,
+    };
+
+    /// Applies this MatSynth PBR sample to a [`PelvicFragmentInput`] in-place-style (zero-alloc),
+    /// preserving physical energy conservation, roughness floor, and unit-normal invariants.
+    #[inline]
+    #[must_use]
+    pub fn apply_to_fragment(&self, input: &PelvicFragmentInput) -> PelvicFragmentInput {
+        let n = sanitize_unit(input.normal, Vec3::Z);
+        let ref_ax = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let t = sanitize_unit(ref_ax.cross(n), Vec3::X);
+        let b = n.cross(t);
+
+        let tx = clean_clamp(self.normal_tangent_xy[0], -0.18, 0.18, 0.0);
+        let ty = clean_clamp(self.normal_tangent_xy[1], -0.18, 0.18, 0.0);
+        let n_mod = sanitize_unit(n + t * tx + b * ty, n);
+        let normal = if n_mod.dot(n) > 0.10 { n_mod } else { n };
+
+        let ao_m = clean_clamp(self.ao_mul, 0.86, 1.0, 1.0);
+        let albedo_rgb = [
+            clean_clamp(
+                input.albedo_rgb[0] * clean_clamp(self.albedo_mul[0], 0.82, 1.18, 1.0) * ao_m,
+                0.01,
+                0.98,
+                0.5,
+            ),
+            clean_clamp(
+                input.albedo_rgb[1] * clean_clamp(self.albedo_mul[1], 0.82, 1.18, 1.0) * ao_m,
+                0.01,
+                0.98,
+                0.35,
+            ),
+            clean_clamp(
+                input.albedo_rgb[2] * clean_clamp(self.albedo_mul[2], 0.82, 1.18, 1.0) * ao_m,
+                0.01,
+                0.98,
+                0.28,
+            ),
+        ];
+
+        let rough_delta = clean_clamp(self.rough_delta, -0.06, 0.06, 0.0);
+        let roughness = clean_clamp(input.roughness + rough_delta, 0.14, 0.96, 0.55);
+
+        PelvicFragmentInput {
+            normal,
+            albedo_rgb,
+            roughness,
+            ..*input
+        }
+    }
+}
+
+/// Linear affine quantization bounds for 8-byte `u64` SWAR texels.
+/// Because bilinear and triplanar blending are affine, we dequantize once at the end.
+const PACK_ALB_MIN: f32 = 0.84;
+const PACK_ALB_SPAN: f32 = 0.32; // [0.84, 1.16]
+const PACK_ROUGH_MIN: f32 = -0.16;
+const PACK_ROUGH_SPAN: f32 = 0.32; // [-0.16, +0.16]
+const PACK_NRM_MIN: f32 = -0.50;
+const PACK_NRM_SPAN: f32 = 1.00; // [-0.50, +0.50]
+const PACK_AO_MIN: f32 = 0.86;
+const PACK_AO_SPAN: f32 = 0.14; // [0.86, 1.00]
+const SWAR_LO_MASK: u64 = 0x00FF_00FF_00FF_00FF;
+const SWAR_NEUTRAL_LO: u64 = (128u64 << 8) | (128u64 << 24) | (128u64 << 40) | (255u64 << 56);
+const SWAR_NEUTRAL_HI: u64 = (128u64 << 8) | (128u64 << 24) | (128u64 << 40);
+
+#[inline]
+fn quantize_u8(v: f32, lo: f32, span: f32) -> u8 {
+    let t = if v.is_finite() {
+        ((v - lo) / span).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (t * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn pack_swar_texel(bytes: [u8; 8]) -> u64 {
+    u64::from_le_bytes(bytes)
+}
+
+/// One power-of-two mip level of an 8-byte `u64` SWAR MatSynth PBR chart
+/// (8 texels per 64B cache line; 256×256 fixed-point bilinear interpolation with
+/// zero float ops, zero `rem_euclid`, and zero per-corner unpacks).
+#[derive(Clone, Debug)]
+struct PackedMatsynthLevel {
+    texels: Vec<u64>,
+    mask: usize,
+    shift: u32,
+    len_mask: usize,
+    uv_scale: f32,
+    size_f: f32,
+}
+
+impl PackedMatsynthLevel {
+    fn from_chart(tex: &MatsynthSkinTextures, mean_alb: [f32; 3], mean_rough: f32) -> Self {
+        let sz = tex.size;
+        debug_assert!(sz.is_power_of_two() && sz >= 16);
+        let inv_m0 = 1.0 / mean_alb[0].max(0.02);
+        let inv_m1 = 1.0 / mean_alb[1].max(0.02);
+        let inv_m2 = 1.0 / mean_alb[2].max(0.02);
+        let len = sz * sz;
+        let mut texels = Vec::with_capacity(len);
+        for i in 0..len {
+            let rgb = tex.albedo_rgb[i];
+            let nrm = tex.normal_xyz[i];
+            let r = tex.roughness[i];
+            let ao = clean_clamp(tex.ao[i], PACK_AO_MIN, 1.0, 1.0);
+            // Interleaved even/odd bytes:
+            // lo lanes (even bytes 0,2,4,6): [alb_r, alb_b, nx, ao]
+            // hi lanes (odd  bytes 1,3,5,7): [alb_g, rough, ny, 0]
+            texels.push(pack_swar_texel([
+                quantize_u8(rgb[0] * inv_m0, PACK_ALB_MIN, PACK_ALB_SPAN),
+                quantize_u8(rgb[1] * inv_m1, PACK_ALB_MIN, PACK_ALB_SPAN),
+                quantize_u8(rgb[2] * inv_m2, PACK_ALB_MIN, PACK_ALB_SPAN),
+                quantize_u8(r - mean_rough, PACK_ROUGH_MIN, PACK_ROUGH_SPAN),
+                quantize_u8(nrm[0], PACK_NRM_MIN, PACK_NRM_SPAN),
+                quantize_u8(nrm[1], PACK_NRM_MIN, PACK_NRM_SPAN),
+                quantize_u8(ao, PACK_AO_MIN, PACK_AO_SPAN),
+                0,
+            ]));
+        }
+        let phys = tex.physical_size_m.max(1e-4);
+        Self {
+            texels,
+            mask: sz - 1,
+            shift: sz.trailing_zeros(),
+            len_mask: len - 1,
+            uv_scale: sz as f32 / phys,
+            size_f: sz as f32,
+        }
+    }
+
+    fn downsample_2x2(&self, physical_size_m: f32) -> Self {
+        let src_sz = self.mask + 1;
+        let dst_sz = (src_sz >> 1).max(8);
+        let dst_len = dst_sz * dst_sz;
+        let mut texels = Vec::with_capacity(dst_len);
+        for y in 0..dst_sz {
+            let sy0 = (y << 1) * src_sz;
+            let sy1 = ((y << 1) + 1) * src_sz;
+            for x in 0..dst_sz {
+                let sx0 = x << 1;
+                let sx1 = sx0 + 1;
+                let a = self.texels[sy0 + sx0].to_le_bytes();
+                let b = self.texels[sy0 + sx1].to_le_bytes();
+                let c = self.texels[sy1 + sx0].to_le_bytes();
+                let d = self.texels[sy1 + sx1].to_le_bytes();
+                let mut avg = [0u8; 8];
+                for ch in 0..7 {
+                    avg[ch] = ((a[ch] as u16 + b[ch] as u16 + c[ch] as u16 + d[ch] as u16 + 2) >> 2)
+                        as u8;
+                }
+                texels.push(pack_swar_texel(avg));
+            }
+        }
+        let phys = physical_size_m.max(1e-4);
+        Self {
+            texels,
+            mask: dst_sz - 1,
+            shift: dst_sz.trailing_zeros(),
+            len_mask: dst_len - 1,
+            uv_scale: dst_sz as f32 / phys,
+            size_f: dst_sz as f32,
+        }
+    }
+
+    /// Returns `(lo, hi)` where each 16-bit lane holds `channel_u8 * 256` (`0..=65280`).
+    #[inline(always)]
+    fn sample_bilinear_swar(&self, u_m: f32, v_m: f32) -> (u64, u64) {
+        let len_mask = self.len_mask;
+        let texels = &self.texels;
+        if texels.len() <= len_mask {
+            return (SWAR_NEUTRAL_LO, SWAR_NEUTRAL_HI);
+        }
+        let mut fx = u_m * self.uv_scale - 0.5;
+        let mut fy = v_m * self.uv_scale - 0.5;
+        if fx.abs() > 1.0e7 {
+            fx = fx.rem_euclid(self.size_f);
+        }
+        if fy.abs() > 1.0e7 {
+            fy = fy.rem_euclid(self.size_f);
+        }
+        let x0 = fx.floor();
+        let y0 = fy.floor();
+        let tx = ((fx - x0) * 256.0) as u64;
+        let ty = ((fy - y0) * 256.0) as u64;
+        let omx = 256 - tx;
+        let omy = 256 - ty;
+        let mask = self.mask;
+        let shift = self.shift;
+        let ix0 = (x0 as i32 as usize) & mask;
+        let iy0 = (y0 as i32 as usize) & mask;
+        let ix1 = (ix0 + 1) & mask;
+        let iy1 = (iy0 + 1) & mask;
+        let r0 = iy0 << shift;
+        let r1 = iy1 << shift;
+        let t00 = texels[(r0 | ix0) & len_mask];
+        let t10 = texels[(r0 | ix1) & len_mask];
+        let t01 = texels[(r1 | ix0) & len_mask];
+        let t11 = texels[(r1 | ix1) & len_mask];
+
+        let r0_lo = (((t00 & SWAR_LO_MASK) * omx + (t10 & SWAR_LO_MASK) * tx) >> 8) & SWAR_LO_MASK;
+        let r1_lo = (((t01 & SWAR_LO_MASK) * omx + (t11 & SWAR_LO_MASK) * tx) >> 8) & SWAR_LO_MASK;
+        let lo = r0_lo * omy + r1_lo * ty;
+
+        let r0_hi = ((((t00 >> 8) & SWAR_LO_MASK) * omx + ((t10 >> 8) & SWAR_LO_MASK) * tx) >> 8)
+            & SWAR_LO_MASK;
+        let r1_hi = ((((t01 >> 8) & SWAR_LO_MASK) * omx + ((t11 >> 8) & SWAR_LO_MASK) * tx) >> 8)
+            & SWAR_LO_MASK;
+        let hi = r0_hi * omy + r1_hi * ty;
+
+        (lo, hi)
+    }
+}
+
+/// Pre-packed 2-level (`mip0` + `2×2` box-filtered `mip1`) MatSynth chart with
+/// precomputed Nyquist attenuation constants.
+#[derive(Clone, Debug)]
+struct PackedMatsynthChart {
+    mip0: PackedMatsynthLevel,
+    mip1: PackedMatsynthLevel,
+    texel_size_m: f32,
+    detail_e0: f32,
+    detail_inv_span: f32,
+    macro_e0: f32,
+    macro_inv_span: f32,
+}
+
+impl PackedMatsynthChart {
+    fn new(
+        tex: &MatsynthSkinTextures,
+        mean_alb: [f32; 3],
+        mean_rough: f32,
+        detail_lambda_m: f32,
+    ) -> Self {
+        let mip0 = PackedMatsynthLevel::from_chart(tex, mean_alb, mean_rough);
+        let mip1 = mip0.downsample_2x2(tex.physical_size_m);
+        let macro_lambda_m = (tex.physical_size_m * 0.25).max(detail_lambda_m * 2.0);
+        let texel_size_m = tex.physical_size_m.max(1e-4) / tex.size.max(1) as f32;
+        Self {
+            mip0,
+            mip1,
+            texel_size_m,
+            detail_e0: 0.32 * detail_lambda_m,
+            detail_inv_span: 1.0 / (0.46 * detail_lambda_m).max(1e-6),
+            macro_e0: 0.32 * macro_lambda_m,
+            macro_inv_span: 1.0 / (0.46 * macro_lambda_m).max(1e-6),
+        }
+    }
+
+    #[inline(always)]
+    fn nyquist_weights(&self, fw: f32) -> (f32, f32) {
+        if fw <= 0.0 {
+            return (1.0, 1.0);
+        }
+        let td = ((fw - self.detail_e0) * self.detail_inv_span).clamp(0.0, 1.0);
+        let atten_detail = 1.0 - td * td * (3.0 - 2.0 * td);
+        let tm = ((fw - self.macro_e0) * self.macro_inv_span).clamp(0.0, 1.0);
+        let atten_macro = 1.0 - tm * tm * (3.0 - 2.0 * tm);
+        let atten_albedo = 0.55 * atten_detail + 0.45 * atten_macro;
+        (atten_detail, atten_albedo)
+    }
+}
+
+/// Deterministic MatSynth PBR skin & mucosa chart pair pre-synthesized for zero-allocation
+/// triplanar pelvic fragment modulation.
+///
+/// Built directly on [`crate::skin_synth::MatsynthSkinTextures::synthesize`] for
+/// [`SkinChartRegion::Body`] and [`SkinChartRegion::PelvicMucosa`], with power-of-two
+/// bitmask wrapping, pre-divided cache-line-aligned texels, a `2×2` box-filtered half-res
+/// mip level, and a C0-continuous dominant 1/2-axis triplanar fast path.
+#[derive(Clone, Debug)]
+pub struct MatsynthPelvicAtlas {
+    pub body: MatsynthSkinTextures,
+    pub mucosa: MatsynthSkinTextures,
+    body_packed: PackedMatsynthChart,
+    mucosa_packed: PackedMatsynthChart,
+}
+
+fn chart_means(tex: &MatsynthSkinTextures) -> ([f32; 3], f32) {
+    let n = tex.albedo_rgb.len().max(1) as f32;
+    let mut sum_a = [0.0f32; 3];
+    for &rgb in &tex.albedo_rgb {
+        sum_a[0] += rgb[0];
+        sum_a[1] += rgb[1];
+        sum_a[2] += rgb[2];
+    }
+    let mean_a = [
+        (sum_a[0] / n).max(0.02),
+        (sum_a[1] / n).max(0.02),
+        (sum_a[2] / n).max(0.02),
+    ];
+    let mean_r = tex.roughness.iter().sum::<f32>() / tex.roughness.len().max(1) as f32;
+    (mean_a, clean_clamp(mean_r, 0.14, 0.92, 0.50))
+}
+
+impl Default for MatsynthPelvicAtlas {
+    fn default() -> Self {
+        Self::new(DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE, 0x51A7_9E1F)
+    }
+}
+
+impl MatsynthPelvicAtlas {
+    /// Synthesizes deterministic tileable `Body` and `PelvicMucosa` linear PBR charts
+    /// of power-of-two resolution `size × size` (clamped to `16..=1024`, rounded up to
+    /// the next power of two for branchless bitmask wrapping).
+    #[must_use]
+    pub fn new(size: usize, seed: u32) -> Self {
+        let swatch = SkinSwatch::default();
+        Self::with_swatch(size, seed, swatch)
+    }
+
+    /// Synthesizes deterministic tileable `Body` and `PelvicMucosa` charts using a custom
+    /// linear [`SkinSwatch`].
+    #[must_use]
+    pub fn with_swatch(size: usize, seed: u32, swatch: SkinSwatch) -> Self {
+        let sz = size.clamp(16, 1024).next_power_of_two().min(1024);
+        let body = MatsynthSkinTextures::synthesize(MatsynthSkinSpec {
+            size: sz,
+            physical_size_m: 0.075,
+            region: SkinChartRegion::Body,
+            seed,
+            swatch,
+        });
+        let mucosa = MatsynthSkinTextures::synthesize(MatsynthSkinSpec {
+            size: sz,
+            physical_size_m: 0.048,
+            region: SkinChartRegion::PelvicMucosa,
+            seed: seed ^ 0xA53C_6D91,
+            swatch,
+        });
+        let (body_mean_albedo, body_mean_rough) = chart_means(&body);
+        let (mucosa_mean_albedo, mucosa_mean_rough) = chart_means(&mucosa);
+        let body_packed =
+            PackedMatsynthChart::new(&body, body_mean_albedo, body_mean_rough, 0.0038);
+        let mucosa_packed =
+            PackedMatsynthChart::new(&mucosa, mucosa_mean_albedo, mucosa_mean_rough, 0.0030);
+        Self {
+            body,
+            mucosa,
+            body_packed,
+            mucosa_packed,
+        }
+    }
+
+    /// Zero-allocation, `NaN`-safe, UV-seamless triplanar Nyquist-filtered PBR modulation
+    /// sampler for pelvic skin and mucosa fragments.
+    ///
+    /// - `world_pos`: rest-pose or local-space fragment position in meters.
+    /// - `normal`: surface normal (scale-invariant & sanitized internally without `sqrt`).
+    /// - `zone`: anatomical [`PelvicMicroZone`] selecting the `Body` vs `PelvicMucosa` chart
+    ///   and physically calibrated micro-modulation strengths.
+    /// - `filter_width_m`: pixel footprint width in meters (`0.0` for full close-up detail);
+    ///   selects the `2×2` box-filtered half-res mip when `filter_width_m > texel_size_m` and
+    ///   fades smoothly toward [`MatsynthPelvicSample::NEUTRAL`] past Nyquist.
+    #[inline]
+    #[must_use]
+    pub fn sample_pelvic_matsynth_modulation(
+        &self,
+        world_pos: Vec3,
+        normal: Vec3,
+        zone: PelvicMicroZone,
+        filter_width_m: f32,
+    ) -> MatsynthPelvicSample {
+        if !world_pos.is_finite() {
+            return MatsynthPelvicSample::NEUTRAL;
+        }
+        let fw = if filter_width_m.is_finite() {
+            filter_width_m.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let chart = match zone {
+            PelvicMicroZone::LabiaMinoraMucosa | PelvicMicroZone::GlansCorona => {
+                &self.mucosa_packed
+            }
+            _ => &self.body_packed,
+        };
+        let (atten_detail, atten_albedo) = chart.nyquist_weights(fw);
+        if atten_detail <= 1e-4 && atten_albedo <= 1e-4 {
+            return MatsynthPelvicSample::NEUTRAL;
+        }
+
+        // Zone-specific modulation strengths: subtle, natural organic micro-variation while
+        // keeping dry skin matte and glans/mucosa velvety non-plastic.
+        let (alb_str, rough_str, nrm_str, ao_str) = match zone {
+            PelvicMicroZone::GlansCorona => (0.38f32, 0.32f32, 0.34f32, 0.45f32),
+            PelvicMicroZone::LabiaMinoraMucosa => (0.44, 0.38, 0.40, 0.50),
+            PelvicMicroZone::ScrotalRugae => (0.56, 0.45, 0.48, 0.60),
+            PelvicMicroZone::LabiaMajora | PelvicMicroZone::MonsFollicle => (0.50, 0.42, 0.44, 0.55),
+            PelvicMicroZone::PerinealRaphe | PelvicMicroZone::AnalRosette => {
+                (0.46, 0.38, 0.38, 0.50)
+            }
+            PelvicMicroZone::DrySkin => (0.48, 0.40, 0.42, 0.52),
+        };
+
+        // Select full-res mip0 for close-up or 2×2 box-filtered mip1 for mid-range footprints.
+        let level = if fw > chart.texel_size_m {
+            &chart.mip1
+        } else {
+            &chart.mip0
+        };
+
+        // Scale-invariant power-4 triplanar weights (zero `sqrt`!) sorted descending via
+        // branchless scalar selects (`w0 >= w1 >= w2`) + C0-continuous 0.08 deadzone so
+        // axis 0 is unconditional and axis 2 is skipped on ~85% of the sphere.
+        let nx2 = normal.x * normal.x;
+        let ny2 = normal.y * normal.y;
+        let nz2 = normal.z * normal.z;
+        let n_len_sq = nx2 + ny2 + nz2;
+        let (lo, hi) = if n_len_sq > 1e-12 && n_len_sq.is_finite() {
+            let mut u0 = world_pos.z;
+            let mut v0 = world_pos.y;
+            let mut w0 = nx2 * nx2;
+            let mut u1 = world_pos.x;
+            let mut v1 = world_pos.z;
+            let mut w1 = ny2 * ny2;
+            let mut u2 = world_pos.x;
+            let mut v2 = world_pos.y;
+            let mut w2 = nz2 * nz2;
+            if w1 > w0 {
+                core::mem::swap(&mut w0, &mut w1);
+                core::mem::swap(&mut u0, &mut u1);
+                core::mem::swap(&mut v0, &mut v1);
+            }
+            if w2 > w1 {
+                core::mem::swap(&mut w1, &mut w2);
+                core::mem::swap(&mut u1, &mut u2);
+                core::mem::swap(&mut v1, &mut v2);
+            }
+            if w1 > w0 {
+                core::mem::swap(&mut w0, &mut w1);
+                core::mem::swap(&mut u0, &mut u1);
+                core::mem::swap(&mut v0, &mut v1);
+            }
+
+            let thresh = 0.08 * (w0 + w1 + w2);
+            let tw0 = w0 - thresh;
+            let tw1 = w1 - thresh;
+            let tw2 = w2 - thresh;
+
+            let (lo0, hi0) = level.sample_bilinear_swar(u0, v0);
+            if tw1 <= 0.0 {
+                (lo0, hi0)
+            } else if tw2 <= 0.0 {
+                let (lo1, hi1) = level.sample_bilinear_swar(u1, v1);
+                let a = ((tw1 / (tw0 + tw1)) * 256.0 + 0.5) as u64;
+                let oma = 256 - a;
+                (
+                    ((lo0 >> 8) & SWAR_LO_MASK) * oma + ((lo1 >> 8) & SWAR_LO_MASK) * a,
+                    ((hi0 >> 8) & SWAR_LO_MASK) * oma + ((hi1 >> 8) & SWAR_LO_MASK) * a,
+                )
+            } else {
+                let (lo1, hi1) = level.sample_bilinear_swar(u1, v1);
+                let (lo2, hi2) = level.sample_bilinear_swar(u2, v2);
+                let inv_t = 256.0 / (tw0 + tw1 + tw2);
+                let k1 = (tw1 * inv_t + 0.5) as u64;
+                let k2 = (tw2 * inv_t + 0.5) as u64;
+                let k0 = 256u64.saturating_sub(k1 + k2);
+                (
+                    ((lo0 >> 8) & SWAR_LO_MASK) * k0
+                        + ((lo1 >> 8) & SWAR_LO_MASK) * k1
+                        + ((lo2 >> 8) & SWAR_LO_MASK) * k2,
+                    ((hi0 >> 8) & SWAR_LO_MASK) * k0
+                        + ((hi1 >> 8) & SWAR_LO_MASK) * k1
+                        + ((hi2 >> 8) & SWAR_LO_MASK) * k2,
+                )
+            }
+        } else {
+            // Fallback `Vec3::Z` projection (1-axis direct).
+            level.sample_bilinear_swar(world_pos.x, world_pos.y)
+        };
+
+        // Single affine dequantization after SWAR triplanar blend (each 16-bit lane is 0..=65280).
+        const INV_65280: f32 = 1.0 / 65280.0;
+        let alb_w = alb_str * atten_albedo;
+        let alb_s = (PACK_ALB_SPAN * INV_65280) * alb_w;
+        let alb_b = 1.0 + (PACK_ALB_MIN - 1.0) * alb_w;
+        let albedo_mul = [
+            (alb_b + (lo & 0xFFFF) as f32 * alb_s).clamp(0.88, 1.12),
+            (alb_b + (hi & 0xFFFF) as f32 * alb_s).clamp(0.88, 1.12),
+            (alb_b + ((lo >> 16) & 0xFFFF) as f32 * alb_s).clamp(0.88, 1.12),
+        ];
+
+        let rough_delta = ((PACK_ROUGH_MIN
+            + ((hi >> 16) & 0xFFFF) as f32 * (PACK_ROUGH_SPAN * INV_65280))
+            * (rough_str * atten_detail))
+            .clamp(-0.055, 0.055);
+
+        let nrm_scale = nrm_str * atten_detail;
+        let nrm_s = (PACK_NRM_SPAN * INV_65280) * nrm_scale;
+        let nrm_b = PACK_NRM_MIN * nrm_scale;
+        let mut tx_n = (nrm_b + ((lo >> 32) & 0xFFFF) as f32 * nrm_s).clamp(-0.14, 0.14);
+        let mut ty_n = (nrm_b + ((hi >> 32) & 0xFFFF) as f32 * nrm_s).clamp(-0.14, 0.14);
+        let mag_sq = tx_n * tx_n + ty_n * ty_n;
+        if mag_sq > 0.14 * 0.14 {
+            let s = 0.14 / mag_sq.sqrt();
+            tx_n *= s;
+            ty_n *= s;
+        }
+
+        let ao_w = ao_str * atten_detail;
+        let ao_mul = (1.0
+            + (PACK_AO_MIN - 1.0 + (lo >> 48) as f32 * (PACK_AO_SPAN * INV_65280)) * ao_w)
+            .clamp(0.90, 1.0);
+
+        MatsynthPelvicSample {
+            albedo_mul,
+            rough_delta,
+            normal_tangent_xy: [tx_n, ty_n],
+            ao_mul,
+        }
+    }
 }

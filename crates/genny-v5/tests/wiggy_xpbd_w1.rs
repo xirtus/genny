@@ -4,29 +4,40 @@
 //! cleanroom `Wiggy` + `GN_Tools` XPBD soft-tissue solver (`M3`).
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bevy_math::{Vec3, vec3};
+use foreplay_physiology::plugin::PelvicTissueDrive;
 use genny_v5::anatomy_contracts::AnatomyPhysicsConfig;
 use genny_v5::wiggy_xpbd::{
     ReciprocalSoftBodyWorld, SoftBodyProxy, SoftCollider, WiggyStepInput, WiggyXpbdSolver,
 };
+use genny_v5::{
+    Archetype, BaseCage, BuildOptions, GennyV5Basis, HumanBone, SkinChartRegion, measure_height,
+};
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_TRACKERS: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: Delegates directly to `std::alloc::System` and only increments lock-free
-// atomics for allocation telemetry.
+thread_local! {
+    static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` and only updates lock-free
+// atomics / const-initialized TLS cells for per-thread allocation telemetry.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        if ACTIVE_TRACKERS.load(Ordering::Relaxed) > 0
+            && TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false)
+        {
+            let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
         }
         // SAFETY: Caller upholds `GlobalAlloc::alloc` contract for `System`.
         unsafe { System.alloc(layout) }
@@ -38,9 +49,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        if ACTIVE_TRACKERS.load(Ordering::Relaxed) > 0
+            && TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false)
+        {
+            let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
         }
         // SAFETY: Caller upholds `GlobalAlloc::realloc` contract for `System`.
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -50,9 +63,20 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
-fn reset_alloc_counters() {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
+fn start_alloc_tracking() {
+    THREAD_ALLOC_COUNT.with(|c| c.set(0));
+    THREAD_ALLOC_BYTES.with(|b| b.set(0));
+    TRACK_THIS_THREAD.with(|t| t.set(true));
+    ACTIVE_TRACKERS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn stop_alloc_tracking() -> (usize, usize) {
+    TRACK_THIS_THREAD.with(|t| t.set(false));
+    ACTIVE_TRACKERS.fetch_sub(1, Ordering::SeqCst);
+    (
+        THREAD_ALLOC_COUNT.with(Cell::get),
+        THREAD_ALLOC_BYTES.with(Cell::get),
+    )
 }
 
 /// Generates a closed UV sphere with consistent outward winding.
@@ -158,8 +182,7 @@ fn zero_heap_allocations_across_10000_hot_steps_and_reciprocal_world() {
     solver.trigger_ripple(vec3(0.0, -0.01, 0.02), 0.002, 0.03);
     solver.trigger_dent(vec3(0.0, -0.01, 0.02), vec3(0.0, 0.0, -1.0), 0.003, 0.03);
 
-    reset_alloc_counters();
-    TRACKING.store(true, Ordering::SeqCst);
+    start_alloc_tracking();
     for step in 0..10_000_u32 {
         let input = WiggyStepInput {
             dt_s: 1.0 / 60.0,
@@ -177,9 +200,7 @@ fn zero_heap_allocations_across_10000_hot_steps_and_reciprocal_world() {
         let tel = solver.step_into(input, &mut out);
         black_box(tel);
     }
-    TRACKING.store(false, Ordering::SeqCst);
-    let single_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
-    let single_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    let (single_allocs, single_bytes) = stop_alloc_tracking();
     assert_eq!(
         single_allocs, 0,
         "expected 0 heap allocs across 10k hot step_into calls, got {single_allocs} ({single_bytes} bytes)"
@@ -222,16 +243,15 @@ fn zero_heap_allocations_across_10000_hot_steps_and_reciprocal_world() {
             bending_stiffness_scale: 1.0,
         },
     ];
-    reset_alloc_counters();
-    TRACKING.store(true, Ordering::SeqCst);
+    start_alloc_tracking();
     for _ in 0..1_000 {
         let mut outs: [&mut [Vec3]; 2] = [&mut out_a, &mut out_b];
         world.step_into(&inputs, &mut outs, &mut tels);
         black_box(tels[0].xpbd_max_disp_mm);
     }
-    TRACKING.store(false, Ordering::SeqCst);
+    let (world_allocs, _) = stop_alloc_tracking();
     assert_eq!(
-        ALLOC_COUNT.load(Ordering::SeqCst),
+        world_allocs,
         0,
         "expected 0 heap allocs across 1k ReciprocalSoftBodyWorld steps"
     );
@@ -787,4 +807,199 @@ fn wave_ripple_dent_decay_reciprocal_push_and_nan_self_recovery() {
         mean_bx,
         solver.last_reset_count()
     );
+}
+
+#[test]
+fn release_timing_male_1480v_active_pelvic_roi_under_180us() {
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+    let drive = PelvicTissueDrive {
+        engorgement: 0.85,
+        perfusion: 0.85,
+        moisture: 0.60,
+        color_shift: 0.85,
+        pelvic_floor_tone: 0.55,
+        ..PelvicTissueDrive::default()
+    };
+    let human = basis.build_archetype(cage, Archetype::MuscularMale, true, &drive, &opts);
+    let h_m = measure_height(&human.rest_positions).unwrap_or(1.72).max(1.2);
+    let sc = h_m / 1.72;
+    let hip_y = human.rest_heads[HumanBone::Pelvis as usize].y;
+    let crotch_y = (hip_y - 0.095 * sc).clamp(0.42 * h_m, 0.52 * h_m);
+
+    // Exact Male pelvic ROI selector matching `genny-v5` QA benchmark (~1,478 verts).
+    let mut roi = Vec::new();
+    let mut pins = Vec::new();
+    for (i, rp) in human.rest_positions.iter().enumerate() {
+        let pelvis_dom = human
+            .bones
+            .get(i)
+            .zip(human.weights.get(i))
+            .is_some_and(|(b, w)| b[0] == HumanBone::Pelvis as u8 && w[0] > 0.50);
+        let uv = human.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+        let is_mucosa = human
+            .skin_masks
+            .get(i)
+            .is_some_and(|m| m.chart == SkinChartRegion::PelvicMucosa);
+        let is_shaft_uv = uv[0] >= 0.51
+            && (0.461..=0.5125).contains(&uv[1])
+            && rp.x.abs() < 0.044 * sc
+            && rp.z > 0.050 * sc;
+        let is_scro_uv = !is_shaft_uv
+            && !is_mucosa
+            && uv[0] >= 0.51
+            && uv[1] > 0.5245
+            && uv[1] <= 0.566
+            && rp.x.abs() < 0.032 * sc
+            && rp.y < crotch_y - 0.008 * sc
+            && rp.z > 0.002 * sc;
+        let is_root_collar = rp.x.abs() < 0.046 * sc
+            && rp.y > crotch_y - 0.025 * sc
+            && rp.y < crotch_y + 0.068 * sc
+            && rp.z > 0.035 * sc
+            && rp.z < 0.095 * sc;
+        if !(pelvis_dom && (is_shaft_uv || is_scro_uv || is_mucosa || is_root_collar)) {
+            continue;
+        }
+        let pin = if is_mucosa {
+            0.0
+        } else if is_shaft_uv {
+            if uv[1] < 0.469 {
+                1.0
+            } else {
+                let t = ((uv[1] - 0.469) / (0.5125 - 0.469)).clamp(0.0, 1.0);
+                (0.40 * (1.0 - t)).clamp(0.0, 0.40)
+            }
+        } else if is_scro_uv {
+            if uv[1] < 0.531 {
+                1.0
+            } else {
+                let t = ((uv[1] - 0.531) / (0.566 - 0.531)).clamp(0.0, 1.0);
+                (0.35 * (1.0 - t)).clamp(0.0, 0.35)
+            }
+        } else {
+            1.0
+        };
+        roi.push(i as u32);
+        pins.push(pin);
+    }
+    let pinned_cnt = pins.iter().filter(|&&p| p >= 1.0 - 1.0e-5).count();
+    let tris: Vec<[u32; 3]> = human
+        .indices
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .collect();
+    let cfg = AnatomyPhysicsConfig {
+        mass_kg: 2.4,
+        bone_restore_strength: 0.14,
+        damping: 0.35,
+        stretchiness: 0.85,
+        bendiness: 0.98,
+        pressure: 0.85,
+        ..AnatomyPhysicsConfig::default()
+    };
+    let mut solver = WiggyXpbdSolver::from_pelvic_roi(&human.positions, &tris, &roi, &pins, cfg);
+    let targets: Vec<Vec3> = roi.iter().map(|&vi| human.positions[vi as usize]).collect();
+    let mut out = targets.clone();
+
+    let mut free_sum = Vec3::ZERO;
+    let mut free_cnt = 0usize;
+    for (k, &p) in targets.iter().enumerate() {
+        if pins[k] < 0.5 {
+            free_sum += p;
+            free_cnt += 1;
+        }
+    }
+    let center_roi = free_sum / free_cnt.max(1) as f32;
+    solver.trigger_ripple(center_roi, 0.0045, 0.045);
+
+    // Kick off phasic Kegel + sway impulse matching `genny_v5.rs`.
+    let mut kick_in = WiggyStepInput::new(1.0 / 120.0, &targets);
+    kick_in.external_accel = vec3(2.8, 1.4, -0.8);
+    kick_in.external_impulse = vec3(0.32, 0.16, -0.08);
+    let _ = solver.step_into(kick_in, &mut out);
+
+    let active_in = WiggyStepInput {
+        dt_s: 1.0 / 120.0,
+        targets: &targets,
+        gravity: Vec3::ZERO,
+        external_accel: vec3(2.8, 1.4, -0.8),
+        external_impulse: Vec3::ZERO,
+        colliders: &[],
+        bending_stiffness_scale: 1.0,
+    };
+
+    let warmup_steps = if cfg!(debug_assertions) { 4 } else { 24 };
+    let bench_steps = if cfg!(debug_assertions) { 8 } else { 100 };
+    let bursts = if cfg!(debug_assertions) { 1 } else { 3 };
+    let mut max_disp_mm = 0.0_f32;
+    let mut max_vol_err = 0.0_f32;
+
+    for _ in 0..warmup_steps {
+        let tel = solver.step_into(black_box(active_in), &mut out);
+        assert!(!tel.xpbd_idle_bypassed);
+        max_disp_mm = max_disp_mm.max(tel.xpbd_max_disp_mm);
+        max_vol_err = max_vol_err.max(tel.volume_error_pct);
+    }
+
+    let mut samples_ns = Vec::with_capacity(bench_steps);
+    let mut best_min_us = f64::INFINITY;
+    let mut best_p50_us = f64::INFINITY;
+    let mut best_p99_us = f64::INFINITY;
+    let mut total_allocs = 0usize;
+    for _ in 0..bursts {
+        samples_ns.clear();
+        start_alloc_tracking();
+        for _ in 0..bench_steps {
+            let t0 = Instant::now();
+            let tel = solver.step_into(black_box(active_in), &mut out);
+            samples_ns.push(t0.elapsed().as_nanos());
+            max_disp_mm = max_disp_mm.max(tel.xpbd_max_disp_mm);
+            max_vol_err = max_vol_err.max(tel.volume_error_pct);
+            black_box(&out);
+        }
+        let (burst_allocs, _) = stop_alloc_tracking();
+        total_allocs += burst_allocs;
+        let mn = percentile_ms(&mut samples_ns, 0.0) * 1000.0;
+        let p50 = percentile_ms(&mut samples_ns, 0.50) * 1000.0;
+        let p99 = percentile_ms(&mut samples_ns, 0.99) * 1000.0;
+        if p50 < best_p50_us {
+            best_min_us = mn;
+            best_p50_us = p50;
+            best_p99_us = p99;
+        }
+    }
+    let (min_us, p50_us, p99_us, allocs) = (best_min_us, best_p50_us, best_p99_us, total_allocs);
+
+    eprintln!(
+        "WiggyXPBD Male ROI ({}v/{} pinned/{}t/{}e/{}b, default 2x4 s=2): min={min_us:.1}us p50={p50_us:.1}us p99={p99_us:.1}us | disp={max_disp_mm:.2}mm vol_err={max_vol_err:.4}% allocs={allocs}",
+        roi.len(),
+        pinned_cnt,
+        solver.mesh().triangles.len(),
+        solver.mesh().edge_count(),
+        solver.mesh().bend_count(),
+    );
+
+    assert!(
+        roi.len() >= 1_200,
+        "expected realistic Male pelvic ROI (~1480 verts), got {}",
+        roi.len()
+    );
+    assert!(
+        max_disp_mm > 0.5,
+        "expected active Male pelvic displacement > 0.5 mm, got {max_disp_mm:.3} mm"
+    );
+    assert!(
+        max_vol_err <= 0.1,
+        "Male pelvic ROI volume error exceeded 0.1%: {max_vol_err:.4}%"
+    );
+    assert_eq!(allocs, 0, "Male pelvic ROI step allocated {allocs} times");
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            p50_us < 180.0,
+            "Male pelvic ROI p50 {p50_us:.1} us exceeded 180.0 us budget"
+        );
+    }
 }

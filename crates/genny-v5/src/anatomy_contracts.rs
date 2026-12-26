@@ -316,3 +316,181 @@ pub struct FidelityDefectMetrics {
     /// Male live-driver peak erection parity error in mm (`<= 1.9 mm`).
     pub male_live_parity_err_mm: f32,
 }
+
+/// Number of input features fed to the isolated `/rig/biped/anatomy` Instinct MLP (`FPINST02`).
+pub const PELVIS_INSTINCT_INPUT_DIM: usize = 24;
+
+/// Number of canonical typed output channels emitted by `/rig/biped/anatomy`
+/// (exact 1:1 match with `anatomy_action::ANATOMY_BUS_CHANNELS`).
+pub const PELVIS_INSTINCT_OUTPUT_DIM: usize = 14;
+
+/// Canonical 24-float kinematic + physiology input vector for `/rig/biped/anatomy`
+/// (`RigClass::BipedAnatomy`) Instinct inference and training.
+///
+/// Zero target leakage: every field comes strictly from `BipedCore` body pose
+/// kinematics, locomotion/breathing rhythm, and `foreplay-physiology` vitals —
+/// never from the target pelvic output channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PelvisInstinctFeatures {
+    // --- BipedCore hip & pelvis kinematics (12 floats) ---
+    /// Left hip flexion in radians (normalized `/ 1.5`, clamped `[-1.5, 1.5]`).
+    pub hip_l_flex: f32,
+    /// Left hip abduction in radians (normalized `/ 1.0`, clamped `[-1.0, 1.5]`).
+    pub hip_l_abd: f32,
+    /// Left hip internal rotation in radians (normalized `/ 1.0`, clamped `[-1.5, 1.5]`).
+    pub hip_l_rot: f32,
+    /// Right hip flexion in radians (normalized `/ 1.5`, clamped `[-1.5, 1.5]`).
+    pub hip_r_flex: f32,
+    /// Right hip abduction in radians (normalized `/ 1.0`, clamped `[-1.0, 1.5]`).
+    pub hip_r_abd: f32,
+    /// Right hip internal rotation in radians (normalized `/ 1.0`, clamped `[-1.5, 1.5]`).
+    pub hip_r_rot: f32,
+    /// Pelvis sagittal pitch (anterior/posterior tilt, normalized).
+    pub pelvis_pitch: f32,
+    /// Pelvis coronal roll (normalized).
+    pub pelvis_roll: f32,
+    /// Pelvis axial yaw (normalized).
+    pub pelvis_yaw: f32,
+    /// Pelvis local linear acceleration `(ax, ay, az)` in g-units (clamped `[-4.0, 4.0]`).
+    pub pelvis_accel: [f32; 3],
+    // --- Pelvis angular velocity + locomotion/breath rhythm (6 floats) ---
+    /// Pelvis local angular velocity `(wx, wy, wz)` (normalized, clamped `[-4.0, 4.0]`).
+    pub pelvis_ang_vel: [f32; 3],
+    /// Locomotion/cadence cyclic phase `sin(phi)` in `[-1.0, 1.0]`.
+    pub gait_phase_sin: f32,
+    /// Locomotion/cadence cyclic phase `cos(phi)` in `[-1.0, 1.0]`.
+    pub gait_phase_cos: f32,
+    /// Respiratory cycle phase `[-1.0, 1.0]`.
+    pub breath_phase: f32,
+    // --- Physiology & autonomic context (6 floats) ---
+    /// Normalized heart rate `((bpm - 55.0) / 120.0)` in `[0.0, 1.5]`.
+    pub heart_rate_norm: f32,
+    /// Vascular perfusion / engorgement drive in `[0.0, 1.0]`.
+    pub arousal_drive: f32,
+    /// Voluntary or reflex pelvic-floor tone command in `[0.0, 1.0]`.
+    pub pf_command: f32,
+    /// Ambient/skin cold-warm offset in `[-1.0, 1.0]` (`-1` cold reflex, `+1` warm relax).
+    pub thermal_delta: f32,
+    /// Contact/proximity pressure cue in `[0.0, 1.0]`.
+    pub contact_cue: f32,
+    /// Anatomical sex selector (`-1.0` female, `0.0` neutral, `+1.0` male).
+    pub sex_sign: f32,
+}
+
+impl PelvisInstinctFeatures {
+    /// Clamps every field to safe finite physical bounds (NaN/Inf-proof).
+    #[inline]
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let cf = |v: f32, lo: f32, hi: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { 0.0 }
+        };
+        Self {
+            hip_l_flex: cf(self.hip_l_flex, -1.5, 1.5),
+            hip_l_abd: cf(self.hip_l_abd, -1.0, 1.5),
+            hip_l_rot: cf(self.hip_l_rot, -1.5, 1.5),
+            hip_r_flex: cf(self.hip_r_flex, -1.5, 1.5),
+            hip_r_abd: cf(self.hip_r_abd, -1.0, 1.5),
+            hip_r_rot: cf(self.hip_r_rot, -1.5, 1.5),
+            pelvis_pitch: cf(self.pelvis_pitch, -1.5, 1.5),
+            pelvis_roll: cf(self.pelvis_roll, -1.5, 1.5),
+            pelvis_yaw: cf(self.pelvis_yaw, -1.5, 1.5),
+            pelvis_accel: [
+                cf(self.pelvis_accel[0], -4.0, 4.0),
+                cf(self.pelvis_accel[1], -4.0, 4.0),
+                cf(self.pelvis_accel[2], -4.0, 4.0),
+            ],
+            pelvis_ang_vel: [
+                cf(self.pelvis_ang_vel[0], -4.0, 4.0),
+                cf(self.pelvis_ang_vel[1], -4.0, 4.0),
+                cf(self.pelvis_ang_vel[2], -4.0, 4.0),
+            ],
+            gait_phase_sin: cf(self.gait_phase_sin, -1.0, 1.0),
+            gait_phase_cos: cf(self.gait_phase_cos, -1.0, 1.0),
+            breath_phase: cf(self.breath_phase, -1.0, 1.0),
+            heart_rate_norm: cf(self.heart_rate_norm, 0.0, 1.5),
+            arousal_drive: cf(self.arousal_drive, 0.0, 1.0),
+            pf_command: cf(self.pf_command, 0.0, 1.0),
+            thermal_delta: cf(self.thermal_delta, -1.0, 1.0),
+            contact_cue: cf(self.contact_cue, 0.0, 1.0),
+            sex_sign: cf(self.sex_sign, -1.0, 1.0),
+        }
+    }
+
+    /// Packs the sanitized 24-float feature vector in canonical MLP input order.
+    #[inline]
+    #[must_use]
+    pub fn to_array(self) -> [f32; PELVIS_INSTINCT_INPUT_DIM] {
+        let s = self.sanitized();
+        [
+            s.hip_l_flex,
+            s.hip_l_abd,
+            s.hip_l_rot,
+            s.hip_r_flex,
+            s.hip_r_abd,
+            s.hip_r_rot,
+            s.pelvis_pitch,
+            s.pelvis_roll,
+            s.pelvis_yaw,
+            s.pelvis_accel[0],
+            s.pelvis_accel[1],
+            s.pelvis_accel[2],
+            s.pelvis_ang_vel[0],
+            s.pelvis_ang_vel[1],
+            s.pelvis_ang_vel[2],
+            s.gait_phase_sin,
+            s.gait_phase_cos,
+            s.breath_phase,
+            s.heart_rate_norm,
+            s.arousal_drive,
+            s.pf_command,
+            s.thermal_delta,
+            s.contact_cue,
+            s.sex_sign,
+        ]
+    }
+
+    /// Reconstructs sanitized features from a 24-float slice.
+    #[inline]
+    #[must_use]
+    pub fn from_slice(v: &[f32]) -> Self {
+        let g = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        Self {
+            hip_l_flex: g(0),
+            hip_l_abd: g(1),
+            hip_l_rot: g(2),
+            hip_r_flex: g(3),
+            hip_r_abd: g(4),
+            hip_r_rot: g(5),
+            pelvis_pitch: g(6),
+            pelvis_roll: g(7),
+            pelvis_yaw: g(8),
+            pelvis_accel: [g(9), g(10), g(11)],
+            pelvis_ang_vel: [g(12), g(13), g(14)],
+            gait_phase_sin: g(15),
+            gait_phase_cos: g(16),
+            breath_phase: g(17),
+            heart_rate_norm: g(18),
+            arousal_drive: g(19),
+            pf_command: g(20),
+            thermal_delta: g(21),
+            contact_cue: g(22),
+            sex_sign: g(23),
+        }
+        .sanitized()
+    }
+}
+
+/// Holdout validation and inference telemetry for a trained `/rig/biped/anatomy`
+/// `FPACK02` Instinct brain.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PelvisInstinctMetrics {
+    pub train_samples: usize,
+    pub holdout_samples: usize,
+    pub train_rmse: f32,
+    pub holdout_rmse: f32,
+    pub baseline_rmse: f32,
+    pub improvement_ratio: f32,
+    pub schema_hash: u64,
+    pub infer_p50_us: f64,
+}

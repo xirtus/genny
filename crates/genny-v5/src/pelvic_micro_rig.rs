@@ -2595,6 +2595,7 @@ impl PelvicMicroRig {
             let p_bells = &self.prepuce_bell_compact;
             let p_piles = &self.prepuce_pileup_vec_compact;
             let slide_amp = -0.135 * retract;
+            let pileup_scale = if delta_only { 0.25 * retract } else { retract };
             for idx in 0..p_slots.len() {
                 let k = p_slots[idx] as usize;
                 let vi = roi[k] as usize;
@@ -2605,7 +2606,7 @@ impl PelvicMicroRig {
                 let t_new = (t + slide_amp * p_bells[idx]).clamp(0.0, 1.0);
                 let delta_ax = sample_lut32(&spline_lut, t_new) - sample_lut32(&spline_lut, t);
                 let j0 = mjoints[k][0] as usize;
-                let delta_rad = (world_r[j0] * p_piles[idx]) * retract;
+                let delta_rad = (world_r[j0] * p_piles[idx]) * pileup_scale;
                 posed_pos[vi] += Vec3::from(delta_ax + delta_rad);
             }
         }
