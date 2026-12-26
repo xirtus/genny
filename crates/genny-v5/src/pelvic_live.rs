@@ -38,6 +38,9 @@ use crate::cage::{
 use crate::hip_muscles::HipMuscleCoupling;
 use crate::pelvic_instinct_bridge::anatomy_channels_to_bus_targets;
 use crate::pelvic_micro_rig::{PelvicMicroRig, PelvicMicroTelemetry};
+use crate::pelvic_subsurface::{
+    PhysiAnatomyParams, PhysiCompartmentDrive, SubsurfaceOrganSolver, SubsurfaceTelemetry,
+};
 use crate::presets::{Archetype, GennyV5Basis};
 use crate::retarget::{ANATOMY_NAMESPACE, GennyInstinctRouter};
 
@@ -1883,8 +1886,11 @@ pub struct LivingPelvisRig {
     pub plugin: PelvisPhysiologyPlugin,
     pub driver: PelvicLiveDriver,
     pub micro_rig: Option<PelvicMicroRig>,
+    pub subsurface_solver: Option<SubsurfaceOrganSolver>,
     pub bus_consumer: Option<PelvicAnatomyBusConsumer>,
     last_drive: PelvicTissueDrive,
+    last_compartment_drive: PhysiCompartmentDrive,
+    last_subsurface_telemetry: Option<SubsurfaceTelemetry>,
     last_bus_targets: Option<PelvicBusTargets>,
     last_micro_telemetry: Option<PelvicMicroTelemetry>,
     driver_apply_count: u64,
@@ -1929,8 +1935,11 @@ impl LivingPelvisRig {
             plugin: PelvisPhysiologyPlugin::new(),
             driver,
             micro_rig: None,
+            subsurface_solver: None,
             bus_consumer: None,
             last_drive: PelvicTissueDrive::default(),
+            last_compartment_drive: PhysiCompartmentDrive::default(),
+            last_subsurface_telemetry: None,
             last_bus_targets: None,
             last_micro_telemetry: None,
             driver_apply_count: 0,
@@ -1960,6 +1969,11 @@ impl LivingPelvisRig {
         let mut rig = Self::new(subject, driver);
         if kind != PelvicAnatomyKind::Neutral {
             rig.micro_rig = Some(PelvicMicroRig::build(&human, kind));
+            rig.subsurface_solver = Some(SubsurfaceOrganSolver::build(
+                &human,
+                kind,
+                PhysiAnatomyParams::default(),
+            ));
         }
         (human, rig)
     }
@@ -2021,6 +2035,7 @@ impl LivingPelvisRig {
         let drive = self.step_physiology(dt_s, activity);
         self.last_bus_targets = bus.copied().map(PelvicBusTargets::sanitized);
         self.driver.apply_to_human(&drive, bus, human);
+        self.apply_live_subsurface_bloodflow(&drive, drive.pelvic_floor_tone, human);
         self.driver_apply_count = self.driver_apply_count.saturating_add(1);
         drive
     }
@@ -2140,8 +2155,44 @@ impl LivingPelvisRig {
         self.last_bus_targets = clean_targets;
         self.driver
             .apply_to_human(&effective_drive, clean_targets.as_ref(), human);
+        let pf_eff = action
+            .bulbospongiosus
+            .max(action.levator_ani)
+            .max(effective_drive.pelvic_floor_tone)
+            .clamp(0.0, 1.0);
+        self.apply_live_subsurface_bloodflow(&effective_drive, pf_eff, human);
         self.driver_apply_count = self.driver_apply_count.saturating_add(1);
         effective_drive
+    }
+
+    #[inline]
+    fn apply_live_subsurface_bloodflow(
+        &mut self,
+        drive: &PelvicTissueDrive,
+        pf_pulse: f32,
+        human: &mut GrownHuman,
+    ) {
+        let comp = PhysiCompartmentDrive::from_pelvic_drive(drive, pf_pulse, 0.0);
+        self.last_compartment_drive = comp;
+        self.last_subsurface_telemetry = self
+            .subsurface_solver
+            .as_ref()
+            .map(|s| s.apply_live_bloodflow_masks_into(&comp, &mut human.skin_masks));
+    }
+
+    /// Most recent anatomical compartment blood-flow & glandular drive
+    /// (vestibular bulbs, clitoral crura/glans, Skene's, Bartholin's, male corpora).
+    #[inline]
+    #[must_use]
+    pub const fn last_compartment_drive(&self) -> PhysiCompartmentDrive {
+        self.last_compartment_drive
+    }
+
+    /// Most recent live subsurface blood-flow & glandular telemetry.
+    #[inline]
+    #[must_use]
+    pub const fn last_subsurface_telemetry(&self) -> Option<SubsurfaceTelemetry> {
+        self.last_subsurface_telemetry
     }
 
     /// Applies only the posed-space [`PelvicMicroRig`] delta pass and active

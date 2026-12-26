@@ -1641,6 +1641,124 @@ impl SubsurfaceOrganSolver {
             }
         }
     }
+
+    /// Zero-allocation live blood-flow compartment telemetry & localized
+    /// glandular wetness update onto `human.skin_masks` (Bartholin's 4 & 8
+    /// o'clock, Skene's 5 & 7 o'clock, and Male bulbourethral meatus) without
+    /// overwriting [`crate::PelvicLiveDriver`] macro-geometry. Runs in `~1 µs`.
+    pub fn apply_live_bloodflow_masks_into(
+        &self,
+        drive: &PhysiCompartmentDrive,
+        skin_masks: &mut [crate::cage::SkinSurfaceMask],
+    ) -> SubsurfaceTelemetry {
+        let d = drive.sanitized();
+        let mut tele = SubsurfaceTelemetry {
+            roi_vertex_count: self.roi.len(),
+            ..SubsurfaceTelemetry::default()
+        };
+        if self.roi.is_empty() || skin_masks.is_empty() {
+            return tele;
+        }
+        let sc = self.scale;
+        let mask_len = skin_masks.len();
+
+        match self.kind {
+            PelvicAnatomyKind::Female => {
+                let norm_l = ((d.vestibular_bulb_kpa_l - VESTIBULAR_BULB_REST_KPA)
+                    / (VESTIBULAR_BULB_MAX_KPA - VESTIBULAR_BULB_REST_KPA))
+                    .clamp(0.0, 1.0);
+                let norm_r = ((d.vestibular_bulb_kpa_r - VESTIBULAR_BULB_REST_KPA)
+                    / (VESTIBULAR_BULB_MAX_KPA - VESTIBULAR_BULB_REST_KPA))
+                    .clamp(0.0, 1.0);
+                let vol_ratio_l =
+                    1.0 + 1.72 * norm_l.powf(0.88) * self.params.vestibular_bulb_fullness;
+                let vol_ratio_r =
+                    1.0 + 1.72 * norm_r.powf(0.88) * self.params.vestibular_bulb_fullness;
+                tele.vestibular_bulb_vol_gain_pct_l = ((vol_ratio_l - 1.0) * 100.0).max(0.0);
+                tele.vestibular_bulb_vol_gain_pct_r = ((vol_ratio_r - 1.0) * 100.0).max(0.0);
+                tele.max_labia_minora_thickening_mm =
+                    (1.95 * norm_l.max(norm_r) * self.params.vestibular_bulb_fullness * sc)
+                        .clamp(0.0, 2.5);
+                tele.max_skene_elevation_mm =
+                    (2.15 * d.skene_cushion_turgor * self.params.skene_cushion_prominence * sc)
+                        .clamp(0.0, 2.48);
+
+                let b_l = d.bartholin_moisture_l;
+                let b_r = d.bartholin_moisture_r;
+                let sk = d.skene_secretion;
+                let flush_boost = d.labia_minora_vasocongestion;
+                let mut peak_b = 0.0f32;
+                let mut peak_s = 0.0f32;
+                let active_secretion =
+                    b_l > 0.02 || b_r > 0.02 || sk > 0.02 || flush_boost > 0.05;
+                if active_secretion {
+                    for e in &self.roi {
+                        let vi = e.vi as usize;
+                        if vi >= mask_len {
+                            continue;
+                        }
+                        let w_b = (e.wet0 * b_l + e.wet1 * b_r).clamp(0.0, 1.0);
+                        let w_s = (e.wet2 * sk).clamp(0.0, 1.0);
+                        if w_b > peak_b {
+                            peak_b = w_b;
+                        }
+                        if w_s > peak_s {
+                            peak_s = w_s;
+                        }
+                        if e.w_vestibule > 0.05 || w_b > 0.02 || w_s > 0.02 {
+                            let gland_wet =
+                                (0.90 * w_b + 0.85 * w_s - 0.30 * w_b * w_s).clamp(0.0, 0.96);
+                            let m = &mut skin_masks[vi];
+                            if m.chart == SkinChartRegion::PelvicMucosa {
+                                if gland_wet > 0.02 {
+                                    m.moisture = m.moisture.max(gland_wet);
+                                }
+                                if flush_boost > 0.05 {
+                                    m.flush = m
+                                        .flush
+                                        .max((flush_boost * e.w_vestibule * 0.85).clamp(0.0, 1.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                tele.peak_bartholin_wetness = peak_b;
+                tele.peak_skene_wetness = peak_s;
+                tele
+            }
+            PelvicAnatomyKind::Male => {
+                let cav_norm = ((d.p_cavernosa_kpa - 1.35) / 12.8).clamp(0.0, 1.10);
+                let spo_norm = ((d.p_spongiosum_kpa - 1.10) / 8.6).clamp(0.0, 1.10);
+                let plinth_scale = (0.55 + 0.45 * self.params.scrotal_neck_fullness)
+                    * (0.65 + 0.35 * self.params.penoscrotal_web_height);
+                tele.max_penoscrotal_plinth_swell_mm =
+                    (2.4 * (0.60 * spo_norm + 0.40 * cav_norm) * plinth_scale * sc).clamp(0.0, 3.2);
+                let meatus_drv = d.bulbourethral_moisture;
+                let mut peak_meatus = 0.0f32;
+                if meatus_drv > 0.02 {
+                    for e in &self.roi {
+                        let vi = e.vi as usize;
+                        if vi >= mask_len {
+                            continue;
+                        }
+                        let w_m = (e.wet0 * meatus_drv).clamp(0.0, 1.0);
+                        if w_m > peak_meatus {
+                            peak_meatus = w_m;
+                        }
+                        if w_m > 0.02 {
+                            let m = &mut skin_masks[vi];
+                            if m.chart == SkinChartRegion::PelvicMucosa {
+                                m.moisture = m.moisture.max(w_m * 0.92);
+                            }
+                        }
+                    }
+                }
+                tele.peak_bulbourethral_wetness = peak_meatus;
+                tele
+            }
+            PelvicAnatomyKind::Neutral => tele,
+        }
+    }
 }
 
 fn compact_roi_entries(mut candidates: Vec<(f32, SubsurfaceRoiEntry)>) -> Vec<SubsurfaceRoiEntry> {

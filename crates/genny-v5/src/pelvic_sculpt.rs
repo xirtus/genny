@@ -1513,10 +1513,10 @@ pub(crate) fn extrude_male_genitalia(
         // keeps the `c=0,1` groin thigh hinge flat (`<= 69 deg` in DeepSquat!) while the
         // post-CC `C^2` Dartos-Fillet SDF finishes the full ventral penoscrotal plinth!
         let arch_w = 1.0 - 0.85 * x4;
-        let w4 = (0.38 + 0.02 * eng) * arch_w;
+        let w4 = (0.39 + 0.045 * eng) * arch_w;
         let mut p4_next = p4_cur + (r0_col - p4_cur) * w4;
-        p4_next.y -= (0.0007 + 0.0002 * eng) * sc * arch_w;
-        p4_next.z += (0.0016 + 0.0005 * eng) * sc * arch_w;
+        p4_next.y -= (0.0007 - 0.00015 * eng) * sc * arch_w;
+        p4_next.z += (0.0018 + 0.0008 * eng) * sc * arch_w;
         if c != 3 {
             let side = col_u.signum();
             let outer_x_r4 =
@@ -1554,11 +1554,11 @@ pub(crate) fn extrude_male_genitalia(
         let scro_ant_col = scro_c
             + vec3(
                 scro_ant_x,
-                -0.056 * drop + (0.0016 + 0.0022 * eng) * sc * center_w,
-                0.78 * z_fwd + (0.0195 + 0.0028 * eng) * sc * center_w,
+                (-0.056 + 0.003 * eng) * drop + (0.0018 + 0.0024 * eng) * sc * center_w,
+                (0.79 + 0.02 * eng) * z_fwd + (0.0198 + 0.0032 * eng) * sc * center_w,
             );
-        let target = p_shaft * 0.22 + r0_col * 0.28 + r1_col * 0.08 + scro_ant_col * 0.42;
-        let blend_w = (0.58 + 0.03 * eng) * center_w;
+        let target = p_shaft * 0.22 + r0_col * 0.29 + r1_col * 0.09 + scro_ant_col * 0.40;
+        let blend_w = (0.59 + 0.045 * eng) * center_w;
         let mut p_next = p_cur + (target - p_cur) * blend_w;
 
         if c != 3 {
@@ -1594,8 +1594,8 @@ pub(crate) fn extrude_male_genitalia(
 
     // (t_drop, z_frac, rx, rz, tilt_rad, host_blend, raphe_depth, lobe_bulge, asym_w)
     let scro_rings: [(f32, f32, f32, f32, f32, f32, f32, f32, f32); 7] = [
-        (0.14, 0.28, 0.0246 * dartos_neck * sc, 0.0258 * dartos_neck * sc, 0.01, 0.66, 0.00004 * sc, 0.02, 0.06),
-        (0.33, 0.66, 0.0286 * dartos_neck * sc, 0.0298 * dartos_neck * sc, 0.00, 0.18, 0.00010 * sc, 0.03, 0.24),
+        (0.14, 0.29 + 0.025 * eng, 0.0247 * dartos_neck * sc, (0.0259 + 0.0005 * eng) * dartos_neck * sc, 0.01, 0.67 + 0.01 * eng, 0.00004 * sc, 0.02, 0.06),
+        (0.33, 0.67 + 0.015 * eng, 0.0286 * dartos_neck * sc, (0.0298 + 0.0002 * eng) * dartos_neck * sc, 0.00, 0.19, 0.00010 * sc, 0.03, 0.24),
         (0.51, 0.90, 0.0304 * dartos_r1 * sc,   0.0314 * dartos_r1 * sc,   0.00, 0.00, 0.00016 * dartos * sc, 0.04, 0.52),
         (0.68, 0.99, 0.0310 * dartos * sc,      0.0316 * dartos * sc,     -0.01, 0.00, 0.00020 * dartos * sc, 0.05, 0.80),
         (0.83, 0.98, 0.0298 * dartos * sc,      0.0300 * dartos * sc,     -0.02, 0.00, 0.00022 * dartos * sc, 0.05, 0.96),

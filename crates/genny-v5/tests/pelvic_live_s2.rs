@@ -1349,3 +1349,77 @@ fn pelvic_micro_rig_male_and_female_muscles_pendulum_prepuce_collision_and_nan_s
     assert!(nrm_f.iter().all(|n| n.is_finite()));
     assert!(f_bad_tel.labial_spread_mm.is_finite() && f_bad_tel.anal_pucker_scale.is_finite());
 }
+
+#[test]
+fn living_pelvis_rig_couples_live_bloodflow_to_subsurface_compartments_both_sexes() {
+    let cage = BaseCage::builtin_ref();
+    let basis = GennyV5Basis::builtin_ref();
+    let opts = BuildOptions::default();
+
+    for (label, arch, is_female) in [
+        ("Female", Archetype::SlimAthleticFemale, true),
+        ("Male", Archetype::MuscularMale, false),
+    ] {
+        let (mut human, mut rig) = LivingPelvisRig::for_archetype(cage, basis, arch, &opts);
+
+        // Rest baseline: compartment pressures & localized secretions start near baseline.
+        let _ = rig.step_and_apply(1.0, &Activity::rest(), None, &mut human);
+        let rest_cd = rig.last_compartment_drive();
+        let rest_tel = rig
+            .last_subsurface_telemetry()
+            .expect("subsurface telemetry should populate on step_and_apply");
+        assert_eq!(rig.blood_lost_l(), 0.0, "{label}: rest blood loss must be 0");
+        assert!(
+            rest_cd.bartholin_moisture_l < 0.05 && rest_cd.clitoral_glans_engorgement < 0.05,
+            "{label}: unexpected rest compartment activity: {rest_cd:?}"
+        );
+
+        // Peak hemodynamic arousal: blood pools into pelvic compartments without blood loss
+        // and updates live subsurface compartment telemetry & localized mucosal wetness.
+        rig.set_stimulus(PelvisStimulus {
+            arousal: 1.0,
+            pelvic_floor_command: 0.0,
+            thermal_delta_c: 0.6,
+        });
+        let t0 = std::time::Instant::now();
+        let peak_drive = rig.step_and_apply(60.0, &Activity::rest(), None, &mut human);
+        let step_us = t0.elapsed().as_secs_f64() * 1e6;
+        let peak_cd = rig.last_compartment_drive();
+        let peak_tel = rig
+            .last_subsurface_telemetry()
+            .expect("peak subsurface telemetry");
+        let rest_wet = if is_female {
+            rest_tel.peak_bartholin_wetness.max(rest_tel.peak_skene_wetness)
+        } else {
+            rest_tel.peak_bulbourethral_wetness
+        };
+        let peak_wet = if is_female {
+            peak_tel.peak_bartholin_wetness.max(peak_tel.peak_skene_wetness)
+        } else {
+            peak_tel.peak_bulbourethral_wetness
+        };
+        println!(
+            "[LIVE-BLOODFLOW] {label}: pooled={:.3}L eng={:.3} bulb_kpa={:.2} glans={:.3} bartholin={:.3} skene={:.3} cowper={:.3} wet={:.3}->{:.3} step={:.1}us",
+            rig.pooled_blood_l(),
+            peak_drive.engorgement,
+            peak_cd.vestibular_bulb_kpa_l,
+            peak_cd.clitoral_glans_engorgement,
+            peak_cd.bartholin_moisture_l,
+            peak_cd.skene_secretion,
+            peak_cd.bulbourethral_moisture,
+            rest_wet,
+            peak_wet,
+            step_us,
+        );
+        assert_eq!(rig.blood_lost_l(), 0.0, "{label}: zero blood loss invariant");
+        assert!(rig.pooled_blood_l() > 0.05, "{label}: blood should pool into pelvis");
+        assert!(
+            peak_cd.vestibular_bulb_kpa_l > 8.0 && peak_cd.clitoral_glans_engorgement > 0.65,
+            "{label}: compartment fills did not respond to blood flow: {peak_cd:?}"
+        );
+        assert!(
+            peak_wet > rest_wet + 0.10,
+            "{label}: localized gland wetness did not rise: rest={rest_wet} peak={peak_wet}"
+        );
+    }
+}
