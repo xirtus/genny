@@ -36,6 +36,7 @@ use crate::cage::{
     SkinChartRegion, SkinSurfaceMask, measure_crotch_y, measure_height,
 };
 use crate::hip_muscles::HipMuscleCoupling;
+use crate::pelvic_instinct_bridge::anatomy_channels_to_bus_targets;
 use crate::pelvic_micro_rig::{PelvicMicroRig, PelvicMicroTelemetry};
 use crate::presets::{Archetype, GennyV5Basis};
 use crate::retarget::{ANATOMY_NAMESPACE, GennyInstinctRouter};
@@ -593,20 +594,20 @@ fn analytical_pelvic_deltas(
                 + vec3(-side_odd * 0.0016, 0.0, 0.0))
                 * (sc * pf_core);
 
-            // Bus aperture: symmetric bilateral cleft opening + gentle introital recess.
-            let min_env = gauss(lz - 0.004, 0.024) * env;
-            let rim_band = gauss(ax - 0.0085, 0.0095) * min_env;
-            let intro_w = gauss(ax, 0.0075) * gauss(lz + 0.007, 0.013) * env;
-            let ap_d = (vec3(side_odd * 0.0065 * rim_band, 0.0, 0.0)
-                - out_ax * (0.0028 * intro_w))
+            // Bus aperture: smooth bilateral cleft opening + gentle introital recess (Jacobian-safe under DeepSquat).
+            let min_env = gauss(lz - 0.004, 0.026) * env;
+            let rim_band = gauss(ax - 0.011, 0.013) * min_env;
+            let intro_w = gauss(ax, 0.011) * gauss(lz + 0.007, 0.016) * env;
+            let ap_d = (vec3(side_odd * 0.0034 * rim_band, 0.0, 0.0)
+                - out_ax * (0.0012 * intro_w))
                 * sc;
 
-            // Bus fold: soft-tissue fold projection/roll on labia majora, minora, and hood.
-            let fold_w = (0.75 * gauss(ax - 0.014, 0.011) * gauss(lz - 0.006, 0.032)
-                + 0.90 * gauss(ax - 0.005, 0.005) * gauss(lz - 0.006, 0.022)
-                + 0.65 * gauss(ax, 0.007) * gauss(lz - 0.026, 0.009))
+            // Bus fold: smooth soft-tissue fold projection/roll on labia majora, minora, and hood.
+            let fold_w = (0.75 * gauss(ax - 0.015, 0.013) * gauss(lz - 0.006, 0.032)
+                + 0.55 * gauss(ax - 0.007, 0.010) * gauss(lz - 0.006, 0.024)
+                + 0.55 * gauss(ax, 0.010) * gauss(lz - 0.026, 0.012))
                 * env;
-            let fold_d = (out_ax * 0.0048 + vec3(side_odd * 0.0014, 0.0, 0.0)) * (sc * fold_w);
+            let fold_d = (out_ax * 0.0022 + vec3(side_odd * 0.0008, 0.0, 0.0)) * (sc * fold_w);
 
             (pf_d, ap_d, fold_d)
         }
@@ -682,11 +683,12 @@ pub struct PelvicLiveDriver {
     /// Compact bus articulation subset (only vertices with non-zero aperture/fold delta).
     bus_roi: Vec<u32>,
     bus_ap_fold: Vec<[Vec3A; 2]>,
-    rest_color: Vec<[f32; 3]>,
     mucosa_weight: Vec<f32>,
-    rest_mask: Vec<SkinSurfaceMask>,
-    /// Compact index list into `0..roi_indices.len()` for mucosal vertices only.
-    mucosa_slots: Vec<u32>,
+    /// Flat mucosal vertex indices & attributes (eliminates double indirection in hot loop).
+    mucosa_vi: Vec<u32>,
+    mucosa_w_flat: Vec<f32>,
+    mucosa_rc_flat: Vec<[f32; 3]>,
+    mucosa_rm_flat: Vec<SkinSurfaceMask>,
     /// Direct mesh vertex indices for mobile soft-tissue collision & sway.
     soft_vert_indices: Vec<u32>,
     /// Precomputed collision pushout weights (`0.0..=1.0`, `1.0` on mobile shaft/sac/folds).
@@ -855,10 +857,11 @@ impl PelvicLiveDriver {
         let mut bus_roi = Vec::new();
         let mut has_any_pf = false;
         let mut bus_ap_fold = Vec::new();
-        let mut rest_color = Vec::new();
         let mut mucosa_weight = Vec::new();
-        let mut rest_mask = Vec::new();
-        let mut mucosa_slots = Vec::new();
+        let mut mucosa_vi = Vec::new();
+        let mut mucosa_w_flat = Vec::new();
+        let mut mucosa_rc_flat = Vec::new();
+        let mut mucosa_rm_flat = Vec::new();
         let mut soft_vert_indices = Vec::new();
         let mut soft_push_weight = Vec::new();
         let mut sway_weight = Vec::new();
@@ -985,7 +988,6 @@ impl PelvicLiveDriver {
             let has_delta = eng_d.length_squared() > DELTA_EPS_SQ || has_pf_delta || has_bus_delta;
 
             if has_delta || is_mucosa || sw > 0.05 {
-                let slot = roi_indices.len() as u32;
                 roi_indices.push(i as u32);
                 if has_delta {
                     geom_roi.push(i as u32);
@@ -1035,27 +1037,30 @@ impl PelvicLiveDriver {
                     has_pf_eng_quartic = true;
                 }
                 let col = rest.colors.get(i).copied().unwrap_or([0.65, 0.46, 0.36]);
-                rest_color.push([
-                    clean_range(col[0], 0.0, 1.0),
-                    clean_range(col[1], 0.0, 1.0),
-                    clean_range(col[2], 0.0, 1.0),
-                ]);
                 mucosa_weight.push(mw);
-                rest_mask.push(SkinSurfaceMask {
-                    chart: mask.chart,
-                    living_region: mask.living_region,
-                    melanin: clean_range(mask.melanin, 0.0, 1.0),
-                    flush: clean_range(mask.flush, 0.0, 1.0),
-                    roughness: if mask.roughness.is_finite() {
-                        mask.roughness.clamp(0.12, 0.95)
-                    } else {
-                        0.54
-                    },
-                    moisture: clean_range(mask.moisture, 0.0, 1.0),
-                    microcavity: clean_range(mask.microcavity, 0.0, 1.0),
-                });
                 if mw > 0.0 {
-                    mucosa_slots.push(slot);
+                    let rc = [
+                        clean_range(col[0], 0.0, 1.0),
+                        clean_range(col[1], 0.0, 1.0),
+                        clean_range(col[2], 0.0, 1.0),
+                    ];
+                    let rm = SkinSurfaceMask {
+                        chart: mask.chart,
+                        living_region: mask.living_region,
+                        melanin: clean_range(mask.melanin, 0.0, 1.0),
+                        flush: clean_range(mask.flush, 0.0, 1.0),
+                        roughness: if mask.roughness.is_finite() {
+                            mask.roughness.clamp(0.12, 0.95)
+                        } else {
+                            0.54
+                        },
+                        moisture: clean_range(mask.moisture, 0.0, 1.0),
+                        microcavity: clean_range(mask.microcavity, 0.0, 1.0),
+                    };
+                    mucosa_vi.push(i as u32);
+                    mucosa_w_flat.push(mw);
+                    mucosa_rc_flat.push(rc);
+                    mucosa_rm_flat.push(rm);
                 }
                 if sw > 0.08 {
                     soft_vert_indices.push(i as u32);
@@ -1115,10 +1120,11 @@ impl PelvicLiveDriver {
             geom_pf5,
             bus_roi,
             bus_ap_fold,
-            rest_color,
             mucosa_weight,
-            rest_mask,
-            mucosa_slots,
+            mucosa_vi,
+            mucosa_w_flat,
+            mucosa_rc_flat,
+            mucosa_rm_flat,
             soft_vert_indices,
             soft_push_weight,
             sway_weight,
@@ -1284,7 +1290,7 @@ impl PelvicLiveDriver {
         let (eng_raw, pf_w, ap_w, fold_w) = if let Some(bt) = b {
             (
                 (base_eng + 0.20 * bt.engorgement_hint).clamp(0.0, 1.0),
-                (d.pelvic_floor_tone + 0.35 * bt.tone).clamp(0.0, 1.15),
+                (d.pelvic_floor_tone + 0.35 * bt.tone).clamp(0.0, 1.0),
                 bt.aperture,
                 bt.fold,
             )
@@ -1329,7 +1335,6 @@ impl PelvicLiveDriver {
             0.0
         };
 
-        let roi = &self.roi_indices[..n];
         let g_roi = &self.geom_roi;
         let g_len = g_roi.len();
         let pos_in_bounds = positions.len() > self.max_roi_index;
@@ -1493,22 +1498,26 @@ impl PelvicLiveDriver {
         let col_in_bounds = colors.len() > self.max_roi_index;
         let mask_in_bounds = skin_masks.len() > self.max_roi_index;
 
-        if col_in_bounds && mask_in_bounds {
-            for &slot_u32 in &self.mucosa_slots {
-                let k = slot_u32 as usize;
-                let vi = roi[k] as usize;
-                let mw = self.mucosa_weight[k];
+        let m_len = self.mucosa_vi.len();
+        if m_len > 0 && col_in_bounds && mask_in_bounds {
+            let m_vi = &self.mucosa_vi[..m_len];
+            let m_w = &self.mucosa_w_flat[..m_len];
+            let m_rc = &self.mucosa_rc_flat[..m_len];
+            let m_rm = &self.mucosa_rm_flat[..m_len];
+            for idx in 0..m_len {
+                let vi = m_vi[idx] as usize;
+                let mw = m_w[idx];
                 let ery = erythema_base * mw;
                 let wet = moist_base * mw;
 
-                let rc = self.rest_color[k];
+                let rc = m_rc[idx];
                 colors[vi] = [
                     (rc[0] + (1.0 - rc[0]) * 0.16 * ery).clamp(0.0, 1.0),
                     (rc[1] * (1.0 - 0.30 * ery)).clamp(0.0, 1.0),
                     (rc[2] * (1.0 - 0.22 * ery)).clamp(0.0, 1.0),
                 ];
 
-                let rm = self.rest_mask[k];
+                let rm = m_rm[idx];
                 skin_masks[vi] = SkinSurfaceMask {
                     chart: rm.chart,
                     living_region: rm.living_region,
@@ -1519,16 +1528,19 @@ impl PelvicLiveDriver {
                     microcavity: rm.microcavity,
                 };
             }
-        } else {
-            for &slot_u32 in &self.mucosa_slots {
-                let k = slot_u32 as usize;
-                let vi = roi[k] as usize;
-                let mw = self.mucosa_weight[k];
+        } else if m_len > 0 {
+            let m_vi = &self.mucosa_vi[..m_len];
+            let m_w = &self.mucosa_w_flat[..m_len];
+            let m_rc = &self.mucosa_rc_flat[..m_len];
+            let m_rm = &self.mucosa_rm_flat[..m_len];
+            for idx in 0..m_len {
+                let vi = m_vi[idx] as usize;
+                let mw = m_w[idx];
                 let ery = erythema_base * mw;
                 let wet = moist_base * mw;
 
                 if let Some(c_slot) = colors.get_mut(vi) {
-                    let rc = self.rest_color[k];
+                    let rc = m_rc[idx];
                     *c_slot = [
                         (rc[0] + (1.0 - rc[0]) * 0.16 * ery).clamp(0.0, 1.0),
                         (rc[1] * (1.0 - 0.30 * ery)).clamp(0.0, 1.0),
@@ -1536,7 +1548,7 @@ impl PelvicLiveDriver {
                     ];
                 }
                 if let Some(m_slot) = skin_masks.get_mut(vi) {
-                    let rm = self.rest_mask[k];
+                    let rm = m_rm[idx];
                     *m_slot = SkinSurfaceMask {
                         chart: rm.chart,
                         living_region: rm.living_region,
@@ -1692,15 +1704,24 @@ impl PelvicLiveDriver {
         let margin = 0.0025 * sc;
         let fallback_p = pel_p + pel_fwd * (0.12 * sc);
 
-        // Precompute invariant SIMD capsule vectors once outside the vertex loop.
-        let pre_caps: [(Vec3A, Vec3A, f32, f32, f32); 3] = core::array::from_fn(|ci| {
-            let (a, b, r0, r1) = capsules[ci];
-            let aa = Vec3A::from(a);
-            let ab = Vec3A::from(b) - aa;
-            let len_sq = ab.length_squared();
-            let inv_len_sq = if len_sq > 1e-10 { 1.0 / len_sq } else { 0.0 };
-            (aa, ab, inv_len_sq, r0 + margin, r1 - r0)
-        });
+        // Precompute invariant SIMD capsule vectors + tight AABBs once outside the vertex loop.
+        // `(a, ab, ab_inv, r0_m, dr, bb_min, bb_max)`
+        let pre_caps: [(Vec3A, Vec3A, Vec3A, f32, f32, Vec3A, Vec3A); 3] =
+            core::array::from_fn(|ci| {
+                let (a, b, r0, r1) = capsules[ci];
+                let aa = Vec3A::from(a);
+                let bb = Vec3A::from(b);
+                let ab = bb - aa;
+                let len_sq = ab.length_squared();
+                let inv_len_sq = if len_sq > 1e-10 { 1.0 / len_sq } else { 0.0 };
+                let ab_inv = ab * inv_len_sq;
+                let r0_m = r0 + margin;
+                let r1_m = r1 + margin;
+                let r_pad = Vec3A::splat(r0_m.max(r1_m));
+                let bb_min = aa.min(bb) - r_pad;
+                let bb_max = aa.max(bb) + r_pad;
+                (aa, ab, ab_inv, r0_m, r1 - r0, bb_min, bb_max)
+            });
 
         let verts = &self.soft_vert_indices[..m];
         let pushes = &self.soft_push_weight[..m];
@@ -1710,41 +1731,64 @@ impl PelvicLiveDriver {
         let fallback_a = Vec3A::from(fallback_p);
         let pel_fwd_a = Vec3A::from(pel_fwd);
 
+        #[inline(always)]
+        fn push_capsule(
+            p: &mut Vec3A,
+            cap: &(Vec3A, Vec3A, Vec3A, f32, f32, Vec3A, Vec3A),
+            push_w: f32,
+            pel_fwd_a: Vec3A,
+            changed: &mut bool,
+        ) {
+            if (p.cmpge(cap.5) & p.cmple(cap.6)).all() {
+                let pa = *p - cap.0;
+                let t = pa.dot(cap.2).clamp(0.0, 1.0);
+                let diff = pa - cap.1 * t;
+                let radius = cap.3 + cap.4 * t;
+                let dist_sq = diff.length_squared();
+                if dist_sq < radius * radius {
+                    let dist = dist_sq.sqrt();
+                    let dir = if dist > 1e-6 { diff / dist } else { pel_fwd_a };
+                    *p += dir * ((radius - dist) * push_w);
+                    *changed = true;
+                }
+            }
+        }
+
         if in_bounds {
-            let (a0, ab0, inv0, r0_0, dr0) = pre_caps[0];
-            let (a1, ab1, inv1, r0_1, dr1) = pre_caps[1];
-            let (a2, ab2, inv2, r0_2, dr2) = pre_caps[2];
+            let u_min = pre_caps[0].5.min(pre_caps[1].5).min(pre_caps[2].5);
+            let u_max = pre_caps[0].6.max(pre_caps[1].6).max(pre_caps[2].6);
+            let c0 = pre_caps[0];
+            let c1 = pre_caps[1];
+            let c2 = pre_caps[2];
             for idx in 0..m {
                 let vi = verts[idx] as usize;
                 let raw_p = posed_pos[vi];
-                let mut p = if raw_p.is_finite() {
+                let finite = raw_p.is_finite();
+                let mut changed = !finite;
+                let mut p = if finite {
                     Vec3A::from(raw_p)
                 } else {
                     fallback_a
                 };
 
                 if has_sway {
-                    p += total_sway_a * sways[idx];
-                }
-
-                let push_w = pushes[idx];
-                for &(a, ab, inv_len_sq, r0_m, dr) in &[
-                    (a0, ab0, inv0, r0_0, dr0),
-                    (a1, ab1, inv1, r0_1, dr1),
-                    (a2, ab2, inv2, r0_2, dr2),
-                ] {
-                    let pa = p - a;
-                    let t = (pa.dot(ab) * inv_len_sq).clamp(0.0, 1.0);
-                    let diff = pa - ab * t;
-                    let radius = r0_m + dr * t;
-                    let dist_sq = diff.length_squared();
-                    if dist_sq < radius * radius {
-                        let dist = dist_sq.sqrt();
-                        let dir = if dist > 1e-6 { diff / dist } else { pel_fwd_a };
-                        p += dir * ((radius - dist) * push_w);
+                    let sw = sways[idx];
+                    if sw != 0.0 {
+                        p += total_sway_a * sw;
+                        changed = true;
                     }
                 }
-                posed_pos[vi] = Vec3::from(p);
+
+                if (p.cmpge(u_min) & p.cmple(u_max)).all() {
+                    let push_w = pushes[idx];
+                    push_capsule(&mut p, &c0, push_w, pel_fwd_a, &mut changed);
+                    push_capsule(&mut p, &c1, push_w, pel_fwd_a, &mut changed);
+                    push_capsule(&mut p, &c2, push_w, pel_fwd_a, &mut changed);
+                }
+
+                if changed {
+                    posed_pos[vi] = Vec3::from(p);
+                }
             }
         } else {
             for idx in 0..m {
@@ -1753,28 +1797,27 @@ impl PelvicLiveDriver {
                     continue;
                 }
                 let raw_p = posed_pos[vi];
-                let mut p = if raw_p.is_finite() {
+                let finite = raw_p.is_finite();
+                let mut changed = !finite;
+                let mut p = if finite {
                     Vec3A::from(raw_p)
                 } else {
                     fallback_a
                 };
                 if has_sway {
-                    p += total_sway_a * sways[idx];
-                }
-                let push_w = pushes[idx];
-                for &(a, ab, inv_len_sq, r0_m, dr) in &pre_caps {
-                    let pa = p - a;
-                    let t = (pa.dot(ab) * inv_len_sq).clamp(0.0, 1.0);
-                    let diff = pa - ab * t;
-                    let radius = r0_m + dr * t;
-                    let dist_sq = diff.length_squared();
-                    if dist_sq < radius * radius {
-                        let dist = dist_sq.sqrt();
-                        let dir = if dist > 1e-6 { diff / dist } else { pel_fwd_a };
-                        p += dir * ((radius - dist) * push_w);
+                    let sw = sways[idx];
+                    if sw != 0.0 {
+                        p += total_sway_a * sw;
+                        changed = true;
                     }
                 }
-                posed_pos[vi] = if p.is_finite() { Vec3::from(p) } else { fallback_p };
+                let push_w = pushes[idx];
+                push_capsule(&mut p, &pre_caps[0], push_w, pel_fwd_a, &mut changed);
+                push_capsule(&mut p, &pre_caps[1], push_w, pel_fwd_a, &mut changed);
+                push_capsule(&mut p, &pre_caps[2], push_w, pel_fwd_a, &mut changed);
+                if changed {
+                    posed_pos[vi] = if p.is_finite() { Vec3::from(p) } else { fallback_p };
+                }
             }
         }
     }
@@ -1818,7 +1861,7 @@ impl PelvicLiveDriver {
     #[inline]
     #[must_use]
     pub fn mucosa_vertex_count(&self) -> usize {
-        self.mucosa_slots.len()
+        self.mucosa_vi.len()
     }
 
     /// Total vertex count of the source [`GrownHuman`] mesh.
@@ -1844,6 +1887,37 @@ pub struct LivingPelvisRig {
     last_drive: PelvicTissueDrive,
     last_bus_targets: Option<PelvicBusTargets>,
     last_micro_telemetry: Option<PelvicMicroTelemetry>,
+    driver_apply_count: u64,
+}
+
+#[inline]
+fn compute_effective_action_drive(
+    action: &AnatomyActionOutputs,
+    drive: &PelvicTissueDrive,
+) -> PelvicTissueDrive {
+    let base_d = drive.sanitized();
+    let p_cav_mean = if action.pressures.p_cavernosa_kpa.is_finite()
+        && action.pressures.pulse_delta_kpa.is_finite()
+    {
+        (action.pressures.p_cavernosa_kpa - action.pressures.pulse_delta_kpa).max(1.2)
+    } else {
+        1.35
+    };
+    let eng_from_action = ((p_cav_mean - 1.35) / 12.8).clamp(0.0, 1.0);
+    let pf_from_action = clean_range(action.bulbospongiosus, 0.0, 1.0)
+        .max(clean_range(action.levator_ani, 0.0, 1.0))
+        .max(clean_range(action.ischiocavernosus, 0.0, 1.0));
+    let moist_from_action = clean_range(action.moisture, 0.0, 1.0);
+    let perf_from_action = clean_range(action.pressures.tunica_tension, 0.0, 1.0);
+
+    PelvicTissueDrive {
+        engorgement: base_d.engorgement.max(eng_from_action),
+        perfusion: base_d.perfusion.max(perf_from_action),
+        moisture: base_d.moisture.max(moist_from_action),
+        pelvic_floor_tone: base_d.pelvic_floor_tone.max(pf_from_action),
+        ..base_d
+    }
+    .sanitized()
 }
 
 impl LivingPelvisRig {
@@ -1859,6 +1933,7 @@ impl LivingPelvisRig {
             last_drive: PelvicTissueDrive::default(),
             last_bus_targets: None,
             last_micro_telemetry: None,
+            driver_apply_count: 0,
         }
     }
 
@@ -1946,6 +2021,7 @@ impl LivingPelvisRig {
         let drive = self.step_physiology(dt_s, activity);
         self.last_bus_targets = bus.copied().map(PelvicBusTargets::sanitized);
         self.driver.apply_to_human(&drive, bus, human);
+        self.driver_apply_count = self.driver_apply_count.saturating_add(1);
         drive
     }
 
@@ -2044,10 +2120,115 @@ impl LivingPelvisRig {
         (drive, tel)
     }
 
+    /// Applies only the rest-space [`PelvicLiveDriver`] morphs and mucosal
+    /// shading onto `human` from [`AnatomyActionOutputs`], [`PelvicTissueDrive`],
+    /// and explicit (sex-aware) [`PelvicBusTargets`] with **0 heap allocations**.
+    ///
+    /// Call this once before [`GrownHuman::pose_into`] and follow with
+    /// [`Self::apply_action_posed_only_into`] so `apply_pelvic_drive_into` runs
+    /// **exactly once** per frame while keeping whole-body skinning watertight.
+    pub fn apply_action_drive_to_human(
+        &mut self,
+        action: &AnatomyActionOutputs,
+        drive: &PelvicTissueDrive,
+        bus_targets: Option<&PelvicBusTargets>,
+        human: &mut GrownHuman,
+    ) -> PelvicTissueDrive {
+        let effective_drive = compute_effective_action_drive(action, drive);
+        let clean_targets = bus_targets.copied().map(PelvicBusTargets::sanitized);
+        self.last_drive = effective_drive;
+        self.last_bus_targets = clean_targets;
+        self.driver
+            .apply_to_human(&effective_drive, clean_targets.as_ref(), human);
+        self.driver_apply_count = self.driver_apply_count.saturating_add(1);
+        effective_drive
+    }
+
+    /// Applies only the posed-space [`PelvicMicroRig`] delta pass and active
+    /// analytical thigh/belly soft-tissue collision pushout onto already-posed
+    /// `(posed_pos, posed_nrm)` with **0 heap allocations** (without re-running
+    /// [`PelvicLiveDriver::apply_to_human`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_action_posed_only_into(
+        &mut self,
+        dt_s: f32,
+        action: &AnatomyActionOutputs,
+        pose: &HumanPose,
+        effective_drive: &PelvicTissueDrive,
+        bus_channels: Option<&AnatomyBusChannels>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        human: &GrownHuman,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> Option<PelvicMicroTelemetry> {
+        // Single-owner erection: `PelvicLiveDriver` owns macroscopic erection length, girth,
+        // and elevation angle; `PelvicMicroRig::apply_action_delta_into` layers only dynamic
+        // delta motion (distributed Kegel pulse, sway, prepuce slide, thigh torque, folds).
+        let telemetry = self.micro_rig.as_mut().map(|micro| {
+            micro.apply_action_delta_into(
+                dt_s,
+                pose,
+                &human.rest_heads,
+                &human.parents,
+                effective_drive,
+                action,
+                bus_channels,
+                hip_coupling,
+                foreskin_retract,
+                posed_pos,
+                posed_nrm,
+            )
+        });
+        self.driver.apply_soft_tissue_collision_into(
+            pose,
+            &human.rest_heads,
+            &human.parents,
+            effective_drive,
+            posed_pos,
+        );
+        self.last_micro_telemetry = telemetry;
+        telemetry
+    }
+
+    /// Single-pass action step driving [`PelvicLiveDriver`] (on `human`, **once**)
+    /// with explicit [`PelvicBusTargets`] followed by [`PelvicMicroRig`] + active
+    /// thigh/belly soft-tissue collision (on already-posed `(posed_pos, posed_nrm)`)
+    /// with **0 heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_action_with_targets_into(
+        &mut self,
+        dt_s: f32,
+        action: &AnatomyActionOutputs,
+        pose: &HumanPose,
+        drive: &PelvicTissueDrive,
+        bus_channels: Option<&AnatomyBusChannels>,
+        bus_targets: Option<&PelvicBusTargets>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        human: &mut GrownHuman,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> Option<PelvicMicroTelemetry> {
+        let effective_drive = self.apply_action_drive_to_human(action, drive, bus_targets, human);
+        self.apply_action_posed_only_into(
+            dt_s,
+            action,
+            pose,
+            &effective_drive,
+            bus_channels,
+            hip_coupling,
+            foreskin_retract,
+            human,
+            posed_pos,
+            posed_nrm,
+        )
+    }
+
     /// Drives both [`PelvicLiveDriver`] (on `human`) and [`PelvicMicroRig`] +
     /// active thigh/belly soft-tissue collision (on already-posed `(posed_pos, posed_nrm)`)
     /// directly from [`AnatomyActionOutputs`], [`HumanPose`], and [`PelvicTissueDrive`]
-    /// with **0 heap allocations**.
+    /// with **0 heap allocations**, preserving sex-aware [`PelvicBusTargets`].
     #[allow(clippy::too_many_arguments)]
     pub fn step_action_and_apply_into(
         &mut self,
@@ -2062,68 +2243,35 @@ impl LivingPelvisRig {
         posed_pos: &mut [Vec3],
         posed_nrm: &mut [Vec3],
     ) -> Option<PelvicMicroTelemetry> {
-        let base_d = drive.sanitized();
-        let p_cav_mean = if action.pressures.p_cavernosa_kpa.is_finite()
-            && action.pressures.pulse_delta_kpa.is_finite()
-        {
-            (action.pressures.p_cavernosa_kpa - action.pressures.pulse_delta_kpa).max(1.2)
-        } else {
-            1.35
-        };
-        let eng_from_action = ((p_cav_mean - 1.35) / 12.8).clamp(0.0, 1.0);
-        let pf_from_action = clean_range(action.bulbospongiosus, 0.0, 1.0)
-            .max(clean_range(action.levator_ani, 0.0, 1.0))
-            .max(clean_range(action.ischiocavernosus, 0.0, 1.0));
-        let moist_from_action = clean_range(action.moisture, 0.0, 1.0);
-        let perf_from_action = clean_range(action.pressures.tunica_tension, 0.0, 1.0);
-
-        let effective_drive = PelvicTissueDrive {
-            engorgement: base_d.engorgement.max(eng_from_action),
-            perfusion: base_d.perfusion.max(perf_from_action),
-            moisture: base_d.moisture.max(moist_from_action),
-            pelvic_floor_tone: base_d.pelvic_floor_tone.max(pf_from_action),
-            ..base_d
-        }
-        .sanitized();
-
-        let bus_targets = bus_channels.map(AnatomyBusChannels::to_bus_targets);
-        self.last_drive = effective_drive;
-        self.last_bus_targets = bus_targets;
-        self.driver.apply_to_human(&effective_drive, bus_targets.as_ref(), human);
-
-        // Single-owner erection: `PelvicLiveDriver` owns macroscopic erection length, girth,
-        // and elevation angle; `PelvicMicroRig::apply_action_delta_into` layers only dynamic
-        // delta motion (distributed Kegel pulse, sway, prepuce slide, thigh torque, folds).
-        let telemetry = self.micro_rig.as_mut().map(|micro| {
-            micro.apply_action_delta_into(
-                dt_s,
-                pose,
-                &human.rest_heads,
-                &human.parents,
-                &effective_drive,
-                action,
-                bus_channels,
-                hip_coupling,
-                foreskin_retract,
-                posed_pos,
-                posed_nrm,
-            )
-        });
-        self.driver.apply_soft_tissue_collision_into(
+        let kind = self.driver.kind();
+        let bus_targets = bus_channels.map(|ch| anatomy_channels_to_bus_targets(ch, kind));
+        self.step_action_with_targets_into(
+            dt_s,
+            action,
             pose,
-            &human.rest_heads,
-            &human.parents,
-            &effective_drive,
+            drive,
+            bus_channels,
+            bus_targets.as_ref(),
+            hip_coupling,
+            foreskin_retract,
+            human,
             posed_pos,
-        );
-        self.last_micro_telemetry = telemetry;
-        telemetry
+            posed_nrm,
+        )
     }
 
     /// Re-applies the latest drive and optional bus targets onto `human` with 0 allocations.
     #[inline]
     pub fn apply_into(&self, bus: Option<&PelvicBusTargets>, human: &mut GrownHuman) {
         self.driver.apply_to_human(&self.last_drive, bus, human);
+    }
+
+    /// Total number of [`PelvicLiveDriver::apply_to_human`] calls performed via
+    /// live stepping methods on this rig.
+    #[inline]
+    #[must_use]
+    pub const fn driver_apply_count(&self) -> u64 {
+        self.driver_apply_count
     }
 
     /// Most recently computed sanitized [`PelvicTissueDrive`].
