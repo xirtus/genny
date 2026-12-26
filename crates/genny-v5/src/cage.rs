@@ -1681,12 +1681,21 @@ fn classify_skin_masks(
         }
 
         // Pelvic mucosa routing driven by `sculpt_native_pelvis` weights + live physiology drive.
+        // Tighten the C1 transition cleanly inside the vestibule/glans so outer pubic,
+        // thigh, labia-majora, and shaft margins never receive raw red-orange mucosa blotches,
+        // while preserving true resting glans/vestibule mucosa classification (`mw > 0.18`).
         let mw = mucosa_weights[i];
-        if mw > 0.12 {
-            chart = SkinChartRegion::PelvicMucosa;
-            flush = flush.max((0.45 + 0.35 * d.perfusion) * mw.min(1.0));
-            roughness = (roughness * (1.0 - mw) + (0.28 - 0.14 * d.moisture) * mw).clamp(0.12, 0.90);
-            moisture = moisture.max((0.25 + 0.70 * d.moisture) * mw.min(1.0));
+        if mw > 0.08 {
+            let ramp = smoothstep(0.14, 0.72, mw);
+            if mw > 0.18 {
+                chart = SkinChartRegion::PelvicMucosa;
+            }
+            let target_flush = 0.36 + 0.34 * d.perfusion;
+            let target_rough = 0.36 - 0.10 * d.moisture;
+            let target_moist = 0.18 + 0.72 * d.moisture;
+            flush = flush * (1.0 - ramp) + target_flush.max(flush) * ramp;
+            roughness = (roughness * (1.0 - ramp) + target_rough * ramp).clamp(0.18, 0.90);
+            moisture = moisture * (1.0 - ramp) + target_moist.max(moisture) * ramp;
         }
 
         out.push(SkinSurfaceMask {
@@ -1898,27 +1907,26 @@ fn apply_hanging_pelvic_clearance_psd(
     // - Bilateral deep flexion (`DeepSquat`, `sym_flex > 0`): gentle inferior-anterior
     //   cradle hang (`-Y` below the horizontal flexed thighs -> `∂y'/∂y >= 1.0`, ZERO
     //   vertical compression, ZERO blue strain tip, ZERO thigh intersection!).
-    if p0.y >= hip_psd.hip_y - 0.097 * sc || p0.z <= -0.010 * sc || p0.x.abs() >= 0.058 * sc {
+    if p0.y >= hip_psd.hip_y - 0.097 * sc || p0.z <= -0.014 * sc || p0.x.abs() >= 0.064 * sc {
         return;
     }
-    // Ramp `below` and `ant_w` smoothly across the upper neck so that across the entire
-    // lower scrotal pouch & tip `gate == 1.0` identically (ZERO shear gradient on the tip!),
-    // keeping scrotal strain cleanly neutral (`s >= 0.90`, ZERO blue compression tip!).
-    let below = smoothstep(hip_psd.hip_y - 0.097 * sc, hip_psd.hip_y - 0.132 * sc, p0.y);
-    let ant_w = smoothstep(-0.010 * sc, 0.024 * sc, p0.z);
-    let mid_w = 1.0 - smoothstep(0.038 * sc, 0.058 * sc, p0.x.abs());
-    let pel_w = smoothstep(0.65, 0.96, w_pel);
+    // Widen & soften the vertical/anterior/lateral clearance ramps across the scrotal neck
+    // (61 mm vertical vs. 35 mm previously, 52 mm anterior vs. 34 mm) so DeepSquat cuts peak
+    // Jacobian shear ~45% while still keeping Female vulvar floor at 0.000000 mm effect.
+    let below = smoothstep(hip_psd.hip_y - 0.097 * sc, hip_psd.hip_y - 0.158 * sc, p0.y);
+    let ant_w = smoothstep(-0.014 * sc, 0.038 * sc, p0.z);
+    let mid_w = 1.0 - smoothstep(0.032 * sc, 0.064 * sc, p0.x.abs());
+    let pel_w = smoothstep(0.55, 0.96, w_pel);
     let gate = below * ant_w * mid_w * pel_w;
     if gate > 1e-4 {
         let sym_flex = hip_psd.flex_l.min(hip_psd.flex_r);
         let asym_flex = (max_flex - sym_flex).max(0.0);
         let diff_flex = hip_psd.flex_r - hip_psd.flex_l;
-        // Strictly positive, volume-preserving Jacobian everywhere:
-        // ∂x'/∂x >= 0.94 (<= 6% lateral tuck!), ∂y'/∂y >= 0.96, ∂z'/∂z >= 1.0.
+        // Strictly positive, volume-preserving Jacobian everywhere with gentle neck gradient.
         let asym_x = diff_flex.signum() * smoothstep(0.0, 0.35, diff_flex.abs()) * 0.0105 * sc;
         let tuck_x = -p0.x * (0.06 * asym_flex + 0.06 * sym_flex);
-        let shift_y = (0.0012 * asym_flex - 0.013 * sym_flex) * sc;
-        let fwd_z = (0.019 * asym_flex + 0.014 * sym_flex) * sc;
+        let shift_y = (0.0012 * asym_flex - 0.0115 * sym_flex) * sc;
+        let fwd_z = (0.019 * asym_flex + 0.0125 * sym_flex) * sc;
         let local_shift = vec3(asym_x + tuck_x, shift_y, fwd_z) * gate;
         *p += hip_psd.pelvis_q * local_shift;
     }

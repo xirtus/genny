@@ -13,6 +13,8 @@
 use bevy_math::{Mat3, Mat3A, Quat, Vec2, Vec3, Vec3A, vec3};
 use foreplay_physiology::plugin::PelvicTissueDrive;
 
+use crate::anatomy_action::AnatomyBusChannels;
+use crate::anatomy_contracts::{AnatomyActionOutputs, HydrostaticPressures};
 use crate::cage::{
     BONE_COUNT, GrownHuman, HumanBone, HumanPose, PelvicAnatomyKind, SkinChartRegion,
     measure_crotch_y, measure_height,
@@ -212,10 +214,24 @@ pub struct PelvicMicroTelemetry {
     pub labial_spread_mm: f32,
     /// Female superior/dorsal clitoral hood retraction in millimetres.
     pub clitoral_hood_retract_mm: f32,
+    /// Alias mirroring `clitoral_hood_retract_mm` for report/telemetry consumers.
+    pub hood_retraction_mm: f32,
     /// Female perineal body superior/inward levator lift in millimetres.
     pub perineal_lift_mm: f32,
     /// Female external anal sphincter radial scale (`1 - 0.24*pf + 0.30*anus_open`).
     pub anal_pucker_scale: f32,
+    /// Female normalized external anal sphincter pucker activation (`0.0..=1.0`).
+    pub anal_pucker: f32,
+    /// Instantaneous hydrostatic vascular pressures used for fullness & stiffness.
+    pub pressures: HydrostaticPressures,
+    /// Minimum shaft transverse cross-section area ratio (`A / A_rest >= 0.96`).
+    pub cross_section_area_ratio: f32,
+    /// Active `GN_Tools` Bone Restore target strength (`0.0..=1.0`).
+    pub bone_restore_strength: f32,
+    /// Effective bulbospongiosus activation (`0.0..=1.0`).
+    pub bulbospongiosus: f32,
+    /// Effective ischiocavernosus activation (`0.0..=1.0`).
+    pub ischiocavernosus: f32,
     /// Live world-space micro-joint head positions.
     pub joint_world_heads: [Vec3; MICRO_JOINT_COUNT],
     /// Live micro-joint local rotations (relative to `Pelvis`).
@@ -235,8 +251,15 @@ impl Default for PelvicMicroTelemetry {
             prepuce_slide_mm: 0.0,
             labial_spread_mm: 0.0,
             clitoral_hood_retract_mm: 0.0,
+            hood_retraction_mm: 0.0,
             perineal_lift_mm: 0.0,
             anal_pucker_scale: 1.0,
+            anal_pucker: 0.0,
+            pressures: HydrostaticPressures::default(),
+            cross_section_area_ratio: 1.0,
+            bone_restore_strength: 0.0,
+            bulbospongiosus: 0.0,
+            ischiocavernosus: 0.0,
             joint_world_heads: [Vec3::ZERO; MICRO_JOINT_COUNT],
             joint_local_quats: [Quat::IDENTITY; MICRO_JOINT_COUNT],
         }
@@ -413,6 +436,10 @@ pub struct PelvicMicroRig {
     collar_orig_bones: Vec<[u8; 4]>,
     collar_orig_weights: Vec<[f32; 4]>,
     collar_pure_pelvis: Vec<bool>,
+    /// Preallocated scratch buffer for input posed positions of collar vertices (0 alloc in delta mode).
+    collar_in_buf: Vec<Vec3>,
+    /// Compact ROI slot indices nearest each micro-joint head for live delta-mode pivot tracking.
+    joint_sample_slots: [Vec<u32>; MICRO_JOINT_COUNT],
 
     // ---- Wiggy viscoelastic damped pendulum state (strictly stack/inline, 0 allocs) ----
     initialized_kinematics: bool,
@@ -425,6 +452,14 @@ pub struct PelvicMicroRig {
     /// `(pitch_rad, lateral_rad)` angular excursion for `TestisL`, `TestisR`.
     testis_ang: [Vec2; 2],
     testis_vel: [Vec2; 2],
+    /// Wrapped autonomic cardiac phase for hydrostatic turgor pulse (`0.0..1.0`).
+    cardiac_phase: f32,
+    /// `GN_Tools` Bone Restore target strength (`0.0` free .. `1.0` stiff rest lock).
+    bone_restore_strength: f32,
+    /// Most recent hydrostatic pressure state applied by the solver.
+    last_pressures: HydrostaticPressures,
+    /// Minimum shaft transverse cross-section area ratio from last step.
+    last_area_ratio: f32,
 }
 
 impl PelvicMicroRig {
@@ -565,11 +600,43 @@ impl PelvicMicroRig {
                     {
                         continue;
                     }
+                    let pel_w = {
+                        let ob = human.bones.get(i).copied().unwrap_or([0, 0, 0, 0]);
+                        let ow = human.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                        let mut s = 0.0f32;
+                        for k in 0..4 {
+                            if ob[k] == HumanBone::Pelvis as u8 {
+                                s += ow[k].max(0.0);
+                            }
+                        }
+                        s
+                    };
+                    if pel_w < 0.70 {
+                        continue;
+                    }
                     let uv = if has_uvs { human.uvs[i] } else { [0.0, 0.0] };
-                    let is_shaft_uv = uv[0] >= 0.50 && (0.461..=0.5245).contains(&uv[1]);
-                    let is_scro_uv = uv[0] >= 0.50 && uv[1] > 0.5245 && uv[1] <= 0.586;
+                    let is_mucosa =
+                        has_masks && human.skin_masks[i].chart == SkinChartRegion::PelvicMucosa;
+                    // Body UVs overlap `[0.52..0.98] x [0.46..0.586]` (`compute_base_uvs` legs &
+                    // pelvis quadrants), AND Catmull-Clark averages shaft root (`0.464`) with
+                    // body (`0.565`) to `~0.5146`! Cap `is_shaft_uv` at `0.5125` (`ri=11` is `0.5108`).
+                    let is_shaft_uv = uv[0] >= 0.51
+                        && (0.461..=0.5125).contains(&uv[1])
+                        && p.x.abs() < 0.042 * sc
+                        && p.z > pelvis_z + 0.040 * sc
+                        && p.y > crotch_y - 0.16 * sc;
+                    let is_scro_uv = !is_shaft_uv
+                        && !is_mucosa
+                        && uv[0] >= 0.51
+                        && uv[1] > 0.5245
+                        && uv[1] <= 0.566
+                        && p.x.abs() < 0.044 * sc
+                        && p.y < crotch_y + 0.015 * sc
+                        && p.y > crotch_y - 0.12 * sc
+                        && p.z > pelvis_z - 0.015 * sc
+                        && p.z < pelvis_z + 0.105 * sc;
                     if is_shaft_uv {
-                        let t_uv = ((uv[1] - 0.461) / 0.062).clamp(0.0, 1.0);
+                        let t_uv = ((uv[1] - 0.461) / 0.0515).clamp(0.0, 1.0);
                         shaft_pts.push((p, t_uv));
                     } else if is_scro_uv {
                         scro_pts.push(p);
@@ -902,28 +969,50 @@ impl PelvicMicroRig {
 
             match kind {
                 PelvicAnatomyKind::Male => {
-                    let is_shaft_uv = uv[0] >= 0.50 && (0.460..=0.5245).contains(&uv[1]);
-                    let is_scro_uv = uv[0] >= 0.50 && uv[1] > 0.5245 && uv[1] <= 0.586;
+                    // Body UVs overlap `[0.52..0.98] x [0.46..0.586]`, AND Catmull-Clark
+                    // averages shaft root (`0.464`) with body (`0.565`) to `~0.5146`. Gate
+                    // `is_shaft_uv` at `0.5125` and cross-check `s_uv` against 3D `t_proj` so
+                    // collar midpoints can NEVER snap onto `Shaft4` (`+51 mm` thorn spike)!
+                    let is_shaft_uv = uv[0] >= 0.51
+                        && (0.460..=0.5125).contains(&uv[1])
+                        && p.x.abs() < 0.042 * sc
+                        && p.z > pelvis_z + 0.040 * sc
+                        && p.y > crotch_y - 0.16 * sc;
+                    let is_scro_uv = !is_shaft_uv
+                        && !is_mucosa
+                        && uv[0] >= 0.51
+                        && uv[1] > 0.5245
+                        && uv[1] <= 0.566
+                        && p.x.abs() < 0.044 * sc
+                        && p.y < crotch_y + 0.015 * sc
+                        && p.y > crotch_y - 0.12 * sc
+                        && p.z > pelvis_z - 0.015 * sc
+                        && p.z < pelvis_z + 0.105 * sc;
                     let (t_proj, closest_s, d_shaft) = project_polyline6(p, &shaft_world_ctrl);
                     let shaft_r_lim = shaft_rest_radius * 1.95;
 
-                    let is_shaft = is_shaft_uv
-                        || (!is_scro_uv
-                            && d_shaft < shaft_r_lim
-                            && p.z > pelvis_z + 0.042 * sc
-                            && p.y > crotch_y - 0.16 * sc);
+                    let is_shaft = (pel_w >= 0.70 || is_mucosa)
+                        && p.x.abs() < 0.042 * sc
+                        && p.z > pelvis_z + 0.038 * sc
+                        && p.y > crotch_y - 0.16 * sc
+                        && ((is_shaft_uv && d_shaft < shaft_r_lim * 1.25)
+                            || (!is_scro_uv && d_shaft < shaft_r_lim));
 
                     if is_shaft {
-                        // Map monotonic canonical UV coordinate through the exact `uv -> arc_length`
-                        // LUT so `prepuce_spline_t` is both strictly monotonic along every quad
-                        // ring AND constant-speed in physical arc length!
+                        // Prefer UV->arc_length LUT ONLY when it agrees with 3D geometric `t_proj`
+                        // (guards against Catmull-Clark averaged collar UVs teleporting base -> tip).
                         let s = if is_shaft_uv {
-                            let t_uv = ((uv[1] - 0.461) / 0.062).clamp(0.0, 1.0) * 5.0;
+                            let t_uv = ((uv[1] - 0.461) / 0.0515).clamp(0.0, 1.0) * 5.0;
                             let bi = (t_uv.floor() as usize).min(4);
                             let bf = t_uv - bi as f32;
-                            (shaft_uv_to_arc[bi]
+                            let s_uv = (shaft_uv_to_arc[bi]
                                 + (shaft_uv_to_arc[bi + 1] - shaft_uv_to_arc[bi]) * bf)
-                                .clamp(0.0, 1.0)
+                                .clamp(0.0, 1.0);
+                            if (s_uv - t_proj).abs() < 0.22 {
+                                s_uv
+                            } else {
+                                t_proj
+                            }
                         } else {
                             t_proj
                         };
@@ -954,11 +1043,14 @@ impl PelvicMicroRig {
 
                         let d_l = p.distance(h_tl);
                         let d_r = p.distance(h_tr);
-                        let is_scro = is_scro_uv
-                            || (p.y < crotch_y - 0.002 * sc
-                                && p.z > pelvis_z - 0.022 * sc
-                                && p.x.abs() < 0.048 * sc
-                                && d_l.min(d_r) < 0.055 * sc);
+                        let is_scro = pel_w >= 0.70
+                            && !is_mucosa
+                            && p.x.abs() < 0.044 * sc
+                            && p.y < crotch_y + 0.008 * sc
+                            && p.y > crotch_y - 0.12 * sc
+                            && p.z > pelvis_z - 0.015 * sc
+                            && p.z < pelvis_z + 0.095 * sc
+                            && (is_scro_uv || d_l.min(d_r) < 0.048 * sc);
 
                         if is_scro {
                             // Smooth bilateral sigmoid across midline raphe (no crease tears!).
@@ -1123,6 +1215,21 @@ impl PelvicMicroRig {
         }
 
         let max_roi_index = roi_indices.last().map_or(0, |&v| v as usize);
+        let collar_in_buf = vec![Vec3::ZERO; collar_slots.len()];
+        let mut joint_sample_slots: [Vec<u32>; MICRO_JOINT_COUNT] =
+            core::array::from_fn(|_| Vec::new());
+        for j in 0..MICRO_JOINT_COUNT {
+            let h_loc = Vec3A::from(rest_joint_local[j]);
+            let mut cands: Vec<(f32, u32)> = Vec::with_capacity(16);
+            for (k, &lp) in rest_local_pos.iter().enumerate() {
+                if micro_joints[k][0] as usize == j && micro_weights[k][0] >= 0.35 {
+                    cands.push((lp.distance_squared(h_loc), k as u32));
+                }
+            }
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            cands.truncate(8);
+            joint_sample_slots[j] = cands.into_iter().map(|(_, k)| k).collect();
+        }
 
         Self {
             kind,
@@ -1150,6 +1257,8 @@ impl PelvicMicroRig {
             collar_orig_bones,
             collar_orig_weights,
             collar_pure_pelvis,
+            collar_in_buf,
+            joint_sample_slots,
             initialized_kinematics: false,
             prev_pelvis_pos: pel_head,
             prev_pelvis_vel: Vec3::ZERO,
@@ -1158,6 +1267,10 @@ impl PelvicMicroRig {
             shaft_vel: [Vec2::ZERO; 4],
             testis_ang: [Vec2::ZERO; 2],
             testis_vel: [Vec2::ZERO; 2],
+            cardiac_phase: 0.0,
+            bone_restore_strength: 0.0,
+            last_pressures: HydrostaticPressures::default(),
+            last_area_ratio: 1.0,
         }
     }
 
@@ -1211,6 +1324,36 @@ impl PelvicMicroRig {
         self.shaft_vel = [Vec2::ZERO; 4];
         self.testis_ang = [Vec2::ZERO; 2];
         self.testis_vel = [Vec2::ZERO; 2];
+        self.cardiac_phase = 0.0;
+        self.last_pressures = HydrostaticPressures::default();
+        self.last_area_ratio = 1.0;
+    }
+
+    /// Sets the `GN_Tools` Bone Restore target strength (`0.0` free .. `1.0` stiff rest lock).
+    #[inline]
+    pub fn set_bone_restore_strength(&mut self, strength: f32) {
+        self.bone_restore_strength = clean_range(strength, 0.0, 1.0);
+    }
+
+    /// Active `GN_Tools` Bone Restore target strength (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn bone_restore_strength(&self) -> f32 {
+        self.bone_restore_strength
+    }
+
+    /// Most recent hydrostatic blood-pressure state applied by the solver.
+    #[inline]
+    #[must_use]
+    pub const fn last_pressures(&self) -> HydrostaticPressures {
+        self.last_pressures
+    }
+
+    /// Minimum shaft transverse cross-section area ratio (`A / A_rest`) from the last step.
+    #[inline]
+    #[must_use]
+    pub const fn last_area_ratio(&self) -> f32 {
+        self.last_area_ratio
     }
 
     /// Exports smooth 31-joint `(bones, weights)` arrays (21 `HumanSkeleton` +
@@ -1357,6 +1500,130 @@ impl PelvicMicroRig {
         posed_pos: &mut [Vec3],
         posed_nrm: &mut [Vec3],
     ) -> PelvicMicroTelemetry {
+        self.step_internal(
+            dt_s,
+            pose,
+            rest_heads,
+            parents,
+            drive,
+            bus,
+            None,
+            None,
+            hip_coupling,
+            foreskin_retract,
+            cold_factor,
+            false,
+            posed_pos,
+            posed_nrm,
+        )
+    }
+
+    /// Explicit `/rig/biped/anatomy` consumer driving `PelvicMicroRig` from
+    /// [`AnatomyActionOutputs`] (and optional typed [`AnatomyBusChannels`] for
+    /// `V_and_A` / `penis_simple`: `retract_labia`, `open_canal`, `pucker_anus`,
+    /// `bulbospongiosus`, `ischiocavernosus`, `cremaster_l/r`, `dartos_tone`,
+    /// `hydrostatic_fill`) with **0 heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_action_outputs_into(
+        &mut self,
+        dt_s: f32,
+        pose: &HumanPose,
+        rest_heads: &[Vec3; BONE_COUNT],
+        parents: &[Option<u8>; BONE_COUNT],
+        drive: &PelvicTissueDrive,
+        action: &AnatomyActionOutputs,
+        bus_channels: Option<&AnatomyBusChannels>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> PelvicMicroTelemetry {
+        let cold_proxy = bus_channels
+            .map_or(action.dartos_tone, |ch| ch.dartos_tone.max(action.dartos_tone));
+        let bus_targets = bus_channels.map(AnatomyBusChannels::to_bus_targets);
+        self.step_internal(
+            dt_s,
+            pose,
+            rest_heads,
+            parents,
+            drive,
+            bus_targets.as_ref(),
+            Some(action),
+            bus_channels,
+            hip_coupling,
+            foreskin_retract,
+            cold_proxy,
+            false,
+            posed_pos,
+            posed_nrm,
+        )
+    }
+
+    /// Single-owner-erection dynamic delta pass layered directly on top of a
+    /// `PelvicLiveDriver`-morphed and posed mesh `(posed_pos, posed_nrm)`.
+    ///
+    /// Leaves macroscopic erection length, girth, and base elevation angle
+    /// solely owned by `PelvicLiveDriver` / `pelvic_sculpt.rs` (zero double-erection,
+    /// zero base Z-kink ledge, zero double-scaling), while still applying:
+    /// - Smoothly distributed phasic bulbospongiosus Kegel pitch pulse (`+4°..+9.4°`),
+    /// - Hydrostatically stiffened `EI(P)` + `GN_Tools` Bone Restore inertial sway,
+    /// - Continuous prepuce sleeve slide + asymmetric cremaster/dartos delta,
+    /// - Medial thigh-contact deflection,
+    /// - Female labial spread, hood retraction, levator lift, and anal pucker deltas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_action_delta_into(
+        &mut self,
+        dt_s: f32,
+        pose: &HumanPose,
+        rest_heads: &[Vec3; BONE_COUNT],
+        parents: &[Option<u8>; BONE_COUNT],
+        drive: &PelvicTissueDrive,
+        action: &AnatomyActionOutputs,
+        bus_channels: Option<&AnatomyBusChannels>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> PelvicMicroTelemetry {
+        let cold_proxy = bus_channels
+            .map_or(action.dartos_tone, |ch| ch.dartos_tone.max(action.dartos_tone));
+        let bus_targets = bus_channels.map(AnatomyBusChannels::to_bus_targets);
+        self.step_internal(
+            dt_s,
+            pose,
+            rest_heads,
+            parents,
+            drive,
+            bus_targets.as_ref(),
+            Some(action),
+            bus_channels,
+            hip_coupling,
+            foreskin_retract,
+            cold_proxy,
+            true,
+            posed_pos,
+            posed_nrm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_internal(
+        &mut self,
+        dt_s: f32,
+        pose: &HumanPose,
+        rest_heads: &[Vec3; BONE_COUNT],
+        parents: &[Option<u8>; BONE_COUNT],
+        drive: &PelvicTissueDrive,
+        bus: Option<&PelvicBusTargets>,
+        action_opt: Option<&AnatomyActionOutputs>,
+        bus_channels: Option<&AnatomyBusChannels>,
+        hip_coupling: Option<&HipMuscleCoupling>,
+        foreskin_retract: f32,
+        cold_factor: f32,
+        delta_only: bool,
+        posed_pos: &mut [Vec3],
+        posed_nrm: &mut [Vec3],
+    ) -> PelvicMicroTelemetry {
         let mut tel = PelvicMicroTelemetry {
             kind: self.kind,
             ..PelvicMicroTelemetry::default()
@@ -1407,6 +1674,33 @@ impl PelvicMicroRig {
         let pel_p = world_p[HumanBone::Pelvis as usize];
         let pel_q = world_q[HumanBone::Pelvis as usize];
         let pel_q_inv = pel_q.inverse();
+
+        // In delta-only mode, track live morphed pivot centers directly from the input
+        // posed mesh so Kegel pulses, sway, prepuce slide, and labial spread always pivot
+        // around the actual hydrostatic geometry rather than the flaccid eng=0 baseline.
+        let mut base_joint_local = self.rest_joint_local;
+        if delta_only {
+            for j in 0..MICRO_JOINT_COUNT {
+                let slots = &self.joint_sample_slots[j];
+                if slots.is_empty() {
+                    continue;
+                }
+                let mut sum = Vec3::ZERO;
+                let mut cnt = 0u32;
+                for &sk in slots {
+                    let vi = self.roi_indices[sk as usize] as usize;
+                    if let Some(&pw) = posed_pos.get(vi) {
+                        if pw.is_finite() {
+                            sum += pel_q_inv * (pw - pel_p);
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    base_joint_local[j] = sum / cnt as f32;
+                }
+            }
+        }
 
         // 2. Pelvis inertial acceleration for Wiggy viscoelastic pendulum.
         let mut accel_local = pel_q_inv * Vec3::new(0.0, -9.81, 0.0);
@@ -1467,23 +1761,131 @@ impl PelvicMicroRig {
         let mut mat_m = [Mat3::IDENTITY; MICRO_JOINT_COUNT];
         let mut vec_b = [Vec3::ZERO; MICRO_JOINT_COUNT];
         let mut mat_r = [Mat3::IDENTITY; MICRO_JOINT_COUNT];
-        let mut live_local_heads = self.rest_joint_local;
+        let mut live_local_heads = base_joint_local;
         let mut live_local_quats = [Quat::IDENTITY; MICRO_JOINT_COUNT];
 
         // Posed male shaft centerline (6 Pelvis-local points) for continuous prepuce slide.
-        let mut shaft_posed_ctrl = self.shaft_rest_ctrl;
+        let mut shaft_posed_ctrl = if delta_only {
+            let s0 = base_joint_local[PelvicMaleJoint::Shaft0 as usize];
+            let s1 = base_joint_local[PelvicMaleJoint::Shaft1 as usize];
+            let s2 = base_joint_local[PelvicMaleJoint::Shaft2 as usize];
+            let s3 = base_joint_local[PelvicMaleJoint::Shaft3 as usize];
+            let s4 = base_joint_local[PelvicMaleJoint::Shaft4 as usize];
+            let tip = s4 + (s4 - s3) * 0.65;
+            [s0, s1, s2, s3, s4, tip]
+        } else {
+            self.shaft_rest_ctrl
+        };
         let mut has_prepuce_slide = false;
 
-        let e = (d.engorgement + 0.15 * b.engorgement_hint).clamp(0.0, 1.0);
-        let pf = (d.pelvic_floor_tone + 0.35 * b.tone).clamp(0.0, 1.0);
+        let ch_san = bus_channels.copied().map(AnatomyBusChannels::sanitized);
+        let base_e = (d.engorgement + 0.15 * b.engorgement_hint).clamp(0.0, 1.0);
+        let base_pf = (d.pelvic_floor_tone + 0.35 * b.tone).clamp(0.0, 1.0);
+        let bulbo = ch_san
+            .map_or_else(
+                || action_opt.map_or(base_pf, |a| clean_range(a.bulbospongiosus, 0.0, 1.0)),
+                |ch| ch.bulbospongiosus.max(base_pf),
+            )
+            .clamp(0.0, 1.0);
+        let ischio = ch_san
+            .map_or_else(
+                || action_opt.map_or(base_pf, |a| clean_range(a.ischiocavernosus, 0.0, 1.0)),
+                |ch| ch.ischiocavernosus.max(base_pf * 0.8),
+            )
+            .clamp(0.0, 1.0);
+        let levator = ch_san
+            .map_or_else(
+                || action_opt.map_or(base_pf, |a| clean_range(a.levator_ani, 0.0, 1.0)),
+                |ch| ch.levator_ani.max(base_pf),
+            )
+            .clamp(0.0, 1.0);
+        let bone_restore = ch_san
+            .filter(|ch| ch.bone_restore > 0.0)
+            .map_or_else(
+                || {
+                    action_opt.map_or(self.bone_restore_strength, |a| {
+                        clean_range(a.bone_restore_strength, 0.0, 1.0)
+                    })
+                },
+                |ch| ch.bone_restore,
+            )
+            .clamp(0.0, 1.0);
+        self.bone_restore_strength = bone_restore;
+
+        let pressures = if let Some(act) = action_opt {
+            let p_cav = if act.pressures.p_cavernosa_kpa.is_finite() {
+                act.pressures.p_cavernosa_kpa.clamp(1.2, 16.0)
+            } else {
+                1.35
+            };
+            let p_spo = if act.pressures.p_spongiosum_kpa.is_finite() {
+                act.pressures.p_spongiosum_kpa.clamp(1.0, 11.5)
+            } else {
+                1.10
+            };
+            let pulse = if act.pressures.pulse_delta_kpa.is_finite() {
+                act.pressures.pulse_delta_kpa.clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let tunica = clean_range(act.pressures.tunica_tension, 0.0, 1.0);
+            let vein = clean_range(act.pressures.dorsal_vein_relief, 0.0, 1.0);
+            let full = if act.pressures.fullness.is_finite() {
+                act.pressures.fullness.clamp(0.55, 1.0)
+            } else {
+                0.62
+            };
+            HydrostaticPressures {
+                p_cavernosa_kpa: p_cav,
+                p_spongiosum_kpa: p_spo,
+                pulse_delta_kpa: pulse,
+                tunica_tension: tunica,
+                dorsal_vein_relief: vein,
+                fullness: full,
+            }
+        } else {
+            if safe_dt > 1e-6 {
+                self.cardiac_phase = (self.cardiac_phase + 1.2 * safe_dt).rem_euclid(1.0);
+            }
+            HydrostaticPressures::from_engorgement(base_e, bulbo, self.cardiac_phase)
+        };
+        let hydro_fill = ch_san
+            .filter(|ch| ch.hydrostatic_fill > 0.0)
+            .map_or(pressures.fullness, |ch| ch.hydrostatic_fill.clamp(0.55, 1.0));
+        let e = if action_opt.is_some() {
+            let p_cav_mean = (pressures.p_cavernosa_kpa - pressures.pulse_delta_kpa).max(1.2);
+            base_e.max(((p_cav_mean - 1.35) / 12.8).clamp(0.0, 1.0))
+        } else {
+            base_e
+        };
+        let pf = bulbo.max(levator).clamp(0.0, 1.0);
+        let inertia_bias = action_opt.map_or(Vec3::ZERO, |a| sanitize_vec3(a.inertial_impulse));
+
+        tel.pressures = pressures;
+        tel.bone_restore_strength = bone_restore;
+        tel.bulbospongiosus = bulbo;
+        tel.ischiocavernosus = ischio;
+        tel.cross_section_area_ratio = 1.0;
+        self.last_pressures = pressures;
 
         match self.kind {
             PelvicAnatomyKind::Male => {
-                // Dartos & cremasteric tone.
-                let dartos_tone = (0.45 * cold + 0.42 * pf + 0.28 * e).clamp(0.0, 1.0);
+                // Dartos & cremasteric tone (explicit typed action or legacy cold/pf curve).
+                let dartos_tone = ch_san
+                    .filter(|ch| ch.dartos_tone > 0.0)
+                    .map_or_else(
+                        || {
+                            action_opt.map_or(
+                                (0.45 * cold + 0.42 * pf + 0.28 * e).clamp(0.0, 1.0),
+                                |a| clean_range(a.dartos_tone, 0.0, 1.0),
+                            )
+                        },
+                        |ch| ch.dartos_tone,
+                    );
                 tel.dartos_tone = dartos_tone;
 
-                // Substepped semi-implicit Euler Wiggy pendulum (MAX_SUBSTEP = 1/120 s).
+                // Substepped backward-Euler Wiggy pendulum (unconditionally stable for Bone Restore
+                // `k_restore = s^3 * 1600 / mass`, hydrostatic EI(P) bending stiffness).
                 let thigh_pitch_rad = squeeze * (0.28 - 0.12 * e); // anterior/upward escape
                 let thigh_yaw_rad =
                     (asym_thigh_push * 0.32 + squeeze * (0.14 - 0.06 * e)).clamp(-0.42, 0.42);
@@ -1495,14 +1897,29 @@ impl PelvicMicroRig {
                     let h = safe_dt / n_sub as f32;
                     // Inertial torque drives from pelvis acceleration & gravity tilt (zero at static upright rest!).
                     let grav_delta = accel_local - Vec3::new(0.0, -9.81, 0.0);
-                    let drive_pitch_base = (-grav_delta.z * 0.055 + grav_delta.y * 0.030).clamp(-1.8, 1.8);
-                    let drive_yaw_base = (grav_delta.x * 0.065).clamp(-1.8, 1.8);
+                    let drive_pitch_base = (-grav_delta.z * 0.055
+                        + grav_delta.y * 0.030
+                        + inertia_bias.z * 0.85)
+                        .clamp(-2.2, 2.2);
+                    let drive_yaw_base = (grav_delta.x * 0.065 + inertia_bias.x * 0.85)
+                        .clamp(-2.2, 2.2);
 
-                    let shaft_k_base = 18.0 + 260.0 * e.powf(1.5) + 45.0 * pf;
-                    let shaft_c_base = 2.0 * (0.58 + 0.22 * e) * shaft_k_base.sqrt();
+                    let ei_ratio = pressures.bending_stiffness_ratio();
+                    let s_br = bone_restore;
+                    let k_restore_shaft = (s_br * s_br * s_br) * 1600.0 / 0.35;
+                    let k_restore_testis = (s_br * s_br * s_br) * 1600.0 / 0.08;
 
-                    let testis_k_base = 22.0 + 95.0 * dartos_tone;
-                    let testis_c_base = 2.0 * (0.62 + 0.20 * dartos_tone) * testis_k_base.sqrt();
+                    let shaft_k_base = 18.0 * ei_ratio
+                        + 110.0 * pressures.tunica_tension.powf(1.5)
+                        + 45.0 * bulbo
+                        + 22.0 * ischio
+                        + k_restore_shaft;
+                    let shaft_zeta = (0.58 + 0.22 * e + 0.20 * s_br).clamp(0.55, 1.0);
+                    let shaft_c_base = 2.0 * shaft_zeta * shaft_k_base.sqrt();
+
+                    let testis_k_base = 22.0 + 95.0 * dartos_tone + k_restore_testis;
+                    let testis_zeta = (0.62 + 0.20 * dartos_tone + 0.18 * s_br).clamp(0.60, 1.0);
+                    let testis_c_base = 2.0 * testis_zeta * testis_k_base.sqrt();
 
                     for _ in 0..n_sub {
                         for seg in 0..4 {
@@ -1510,14 +1927,16 @@ impl PelvicMicroRig {
                             let k = shaft_k_base * seg_f;
                             let c = shaft_c_base * seg_f.sqrt();
                             // Inertial torque is proportional to mass * accel (independent of spring stiffness k!),
-                            // so rising erect stiffness k naturally suppresses excursion as ~1/k!
+                            // so rising hydrostatic EI(P) and Bone Restore stiffness k naturally suppress excursion!
                             let gain = (1.0 - 0.16 * seg as f32).max(0.35);
                             let torque = Vec2::new(
                                 drive_pitch_base * 6.5 * gain,
                                 drive_yaw_base * 7.2 * gain,
                             );
-                            let acc = torque - self.shaft_ang[seg] * k - self.shaft_vel[seg] * c;
-                            let mut nv_v = self.shaft_vel[seg] + acc * h;
+                            let denom = 1.0 + h * c + h * h * k;
+                            let mut nv_v =
+                                (self.shaft_vel[seg] + (torque - self.shaft_ang[seg] * k) * h)
+                                    / denom;
                             let mut na_v = self.shaft_ang[seg] + nv_v * h;
                             if !nv_v.is_finite() || !na_v.is_finite() {
                                 nv_v = Vec2::ZERO;
@@ -1537,8 +1956,10 @@ impl PelvicMicroRig {
                                 drive_pitch_base * 5.2,
                                 drive_yaw_base * 6.0,
                             );
-                            let acc = torque - self.testis_ang[ti] * k - self.testis_vel[ti] * c;
-                            let mut nv_v = self.testis_vel[ti] + acc * h;
+                            let denom = 1.0 + h * c + h * h * k;
+                            let mut nv_v =
+                                (self.testis_vel[ti] + (torque - self.testis_ang[ti] * k) * h)
+                                    / denom;
                             let mut na_v = self.testis_ang[ti] + nv_v * h;
                             if !nv_v.is_finite() || !na_v.is_finite() {
                                 nv_v = Vec2::ZERO;
@@ -1552,30 +1973,72 @@ impl PelvicMicroRig {
                     }
                 }
 
-                // 5-Segment Quaternion Erection (`Shaft0..4`) + Bulbospongiosus `+12°` PF lift pulse!
-                // Negative X-rotation lifts anterior (+Z) upward toward +Y (right-hand rule).
-                let erect_seg_deg = [42.0f32, 16.0, 11.0, 7.0, 4.0];
-                let pf_pulse_deg = [12.0f32, 3.5, 2.0, 1.0, 0.5];
-                let bus_lift_deg = b.aperture * 6.0 + b.fold * 4.5;
-                let pf_pulse_gain = pf * (0.65 + 0.35 * e);
-                let axial_scale = 1.0 + 0.44 * e;
-                let radial_scale = 1.0 + 0.30 * e;
+                // Single-owner erection: in `delta_only` mode, `PelvicLiveDriver` / `pelvic_sculpt.rs`
+                // owns 100% of macroscopic erection elevation, length, and girth. `PelvicMicroRig`
+                // applies ONLY smoothly distributed dynamic deltas (phasic Kegel pulse, inertial sway,
+                // thigh-contact deflection, prepuce slide, differential cremaster/dartos).
+                let erect_seg_deg = if delta_only {
+                    [0.0f32; 5]
+                } else {
+                    [42.0f32, 16.0, 11.0, 7.0, 4.0]
+                };
+                let pf_pulse_deg = if delta_only {
+                    [2.6f32, 2.4, 2.0, 1.4, 1.0]
+                } else {
+                    [12.0f32, 3.5, 2.0, 1.0, 0.5]
+                };
+                let bus_lift_deg = if delta_only {
+                    0.0
+                } else {
+                    b.aperture * 6.0 + b.fold * 4.5
+                };
+                let pf_pulse_gain = if delta_only {
+                    ((bulbo - 0.15) / 0.85).clamp(0.0, 1.0) * (0.70 + 0.30 * e)
+                } else {
+                    bulbo * (0.65 + 0.35 * e)
+                };
+                let fill_p = ((pressures.p_cavernosa_kpa - 1.35) / 12.8).clamp(0.0, 1.0);
+                let spo_p = ((pressures.p_spongiosum_kpa - 1.10) / 8.6).clamp(0.0, 1.0);
+                let fullness_norm = ((hydro_fill - 0.62) / 0.38).clamp(0.0, 1.0);
+                let axial_scale = if delta_only {
+                    1.0
+                } else {
+                    1.0 + 0.44 * fill_p.powf(0.92) + 0.025 * pressures.tunica_tension * bulbo
+                };
+                let base_radial_fill = (1.0 + 0.26 * fullness_norm + 0.06 * spo_p).max(1.0);
+                let rest_eq_len = 1.0 + 0.42 * fill_p.powf(0.92);
+                let stretch_ratio = (axial_scale / rest_eq_len).max(0.80);
+                let poisson_comp = (1.0 / stretch_ratio).sqrt();
 
                 // PelvisFloor joint (index 0).
-                let pf_lift = vec3(0.0, 0.0055 * pf * sc, 0.0012 * pf * sc);
-                live_local_heads[0] = self.rest_joint_local[0] + pf_lift;
+                let pf_lift = if delta_only {
+                    Vec3::ZERO
+                } else {
+                    vec3(0.0, 0.0055 * pf * sc, 0.0012 * pf * sc)
+                };
+                live_local_heads[0] = base_joint_local[0] + pf_lift;
                 vec_b[0] = pf_lift;
 
                 let mut accum_q = Quat::IDENTITY;
                 let mut total_pitch_deg = 0.0f32;
                 let mut total_sway_rad = 0.0f32;
+                let mut min_area_ratio = f32::INFINITY;
 
                 let base_idx = PelvicMaleJoint::Shaft0 as usize;
                 for seg in 0..5 {
                     let j = base_idx + seg;
                     let pitch_deg = erect_seg_deg[seg] * e
                         + pf_pulse_deg[seg] * pf_pulse_gain
-                        + if seg == 0 { bus_lift_deg } else { 0.0 };
+                        + if seg == 0 {
+                            bus_lift_deg
+                                + if action_opt.is_some() && !delta_only {
+                                    ischio * 2.5 * (1.0 - 0.5 * e)
+                                } else {
+                                    0.0
+                                }
+                        } else {
+                            0.0
+                        };
                     total_pitch_deg += pitch_deg;
 
                     let pend = if seg < 4 { self.shaft_ang[seg] } else { Vec2::ZERO };
@@ -1604,44 +2067,78 @@ impl PelvicMicroRig {
                     live_local_quats[j] = accum_q;
 
                     let rest_axis = if seg < 4 {
-                        (self.rest_joint_local[j + 1] - self.rest_joint_local[j])
+                        (base_joint_local[j + 1] - base_joint_local[j])
                             .try_normalize()
                             .unwrap_or(vec3(0.0, -0.55, 0.83))
+                    } else if delta_only {
+                        (shaft_posed_ctrl[5] - base_joint_local[j])
+                            .try_normalize()
+                            .unwrap_or(vec3(0.0, 0.25, 0.96))
                     } else {
-                        (self.shaft_rest_ctrl[5] - self.rest_joint_local[j])
+                        (self.shaft_rest_ctrl[5] - base_joint_local[j])
                             .try_normalize()
                             .unwrap_or(vec3(0.0, -0.55, 0.83))
                     };
 
                     if seg == 0 {
-                        let root_lift = vec3(
-                            0.0,
-                            (0.0045 * pf + 0.0035 * e) * sc,
-                            (0.0040 * e + 0.0035 * squeeze) * sc,
-                        );
-                        live_local_heads[j] = self.rest_joint_local[j] + root_lift;
+                        let root_lift = if delta_only {
+                            vec3(0.0, 0.0, 0.0025 * squeeze * sc)
+                        } else {
+                            vec3(
+                                0.0,
+                                (0.0045 * pf + 0.0035 * e) * sc,
+                                (0.0040 * e + 0.0035 * squeeze) * sc,
+                            )
+                        };
+                        live_local_heads[j] = base_joint_local[j] + root_lift;
                     } else {
                         let prev_j = j - 1;
-                        let seg_rest_vec = self.rest_joint_local[j] - self.rest_joint_local[prev_j];
+                        let seg_rest_vec = base_joint_local[j] - base_joint_local[prev_j];
                         live_local_heads[j] = live_local_heads[prev_j]
                             + live_local_quats[prev_j] * (seg_rest_vec * axial_scale);
                     }
 
-                    let r_m = Mat3::from_quat(accum_q);
-                    let s_m = axis_radial_scale_mat(rest_axis, axial_scale, radial_scale);
+                    // Incompressible radial compensation under axial stretch & bend (`A/A_rest >= 0.96`).
+                    let (r_m, s_m, seg_area_ratio) = if delta_only {
+                        let r_m = Mat3::from_quat(accum_q);
+                        (r_m, Mat3::IDENTITY, 1.0)
+                    } else {
+                        let bend_rad = (seg_pitch * seg_pitch + seg_yaw * seg_yaw).sqrt().min(1.1);
+                        let bend_hold = 1.0 + 0.045 * bend_rad * bend_rad;
+                        let radial_scale =
+                            (base_radial_fill * poisson_comp * bend_hold).max(0.985);
+                        let bend_area_factor = 1.0 - 0.03 * (bend_rad / 1.1).powi(2);
+                        let area_ratio = radial_scale * radial_scale * bend_area_factor;
+                        let r_m = Mat3::from_quat(accum_q);
+                        let s_m = axis_radial_scale_mat(rest_axis, axial_scale, radial_scale);
+                        (r_m, s_m, area_ratio)
+                    };
+                    min_area_ratio = min_area_ratio.min(seg_area_ratio);
+
                     mat_r[j] = r_m;
                     mat_m[j] = r_m * s_m;
-                    vec_b[j] = live_local_heads[j] - mat_m[j] * self.rest_joint_local[j];
+                    vec_b[j] = live_local_heads[j] - mat_m[j] * base_joint_local[j];
                 }
                 tel.shaft_pitch_deg = total_pitch_deg;
                 tel.shaft_sway_deg = total_sway_rad.to_degrees();
+                tel.cross_section_area_ratio = if min_area_ratio.is_finite() {
+                    min_area_ratio
+                } else {
+                    1.0
+                };
+                self.last_area_ratio = tel.cross_section_area_ratio;
 
                 // Update posed 6-point shaft centerline for continuous prepuce slide.
+                let src_ctrl = if delta_only {
+                    shaft_posed_ctrl
+                } else {
+                    self.shaft_rest_ctrl
+                };
                 for ci in 0..6 {
                     let t = ci as f32 * 0.2;
                     let seg = ((t * 4.0).floor() as usize).min(4);
                     let j = base_idx + seg;
-                    shaft_posed_ctrl[ci] = mat_m[j] * self.shaft_rest_ctrl[ci] + vec_b[j];
+                    shaft_posed_ctrl[ci] = mat_m[j] * src_ctrl[ci] + vec_b[j];
                 }
 
                 // PrepuceSleeve joint inherits Shaft3's frame (vertex sliding applied monotonically below).
@@ -1663,30 +2160,70 @@ impl PelvicMicroRig {
                 has_prepuce_slide = retract > 1e-4;
 
                 // Cremaster & Dartos: asymmetric bilateral TestisL/R elevation (8-18 mm) + dartos tightening.
-                let lift_base_m =
-                    (0.0138 * pf + 0.0132 * cold + 0.0055 * e).min(0.0160) * sc;
-                let lift_l_m = lift_base_m * 0.94;
-                let lift_r_m = lift_base_m * 1.04;
+                let (lift_l_m, lift_r_m, lift_base_m) = if let Some(ch) = ch_san {
+                    if ch.cremaster_l > 0.0 || ch.cremaster_r > 0.0 {
+                        let ll = (0.0165 * ch.cremaster_l).min(0.0185) * sc;
+                        let lr = (0.0165 * ch.cremaster_r).min(0.0185) * sc;
+                        (ll, lr, 0.5 * (ll + lr))
+                    } else {
+                        let lb = (0.0138 * pf + 0.0132 * cold + 0.0055 * e).min(0.0160) * sc;
+                        (lb * 0.94, lb * 1.04, lb)
+                    }
+                } else if let Some(act) = action_opt {
+                    let ll = (0.0165 * clean_range(act.cremaster_l, 0.0, 1.0)).min(0.0185) * sc;
+                    let lr = (0.0165 * clean_range(act.cremaster_r, 0.0, 1.0)).min(0.0185) * sc;
+                    (ll, lr, 0.5 * (ll + lr))
+                } else {
+                    let lb = (0.0138 * pf + 0.0132 * cold + 0.0055 * e).min(0.0160) * sc;
+                    (lb * 0.94, lb * 1.04, lb)
+                };
                 tel.cremaster_lift_l_mm = lift_l_m * 1000.0;
                 tel.cremaster_lift_r_mm = lift_r_m * 1000.0;
 
-                let dartos_rad = (1.0 - 0.16 * dartos_tone).clamp(0.80, 1.0);
-                let scro_ant_glide = (0.0075 * squeeze + 0.0030 * dartos_tone) * sc;
+                // In `delta_only` mode, `pelvic_sculpt.rs` already applies symmetric cremaster lift
+                // and soft dartos contraction; add only differential asymmetry + thermal cold delta
+                // so the scrotum stays full and ovoid rather than shrinking into a button.
+                let cold_extra = (cold - pf * 0.70 - e * 0.20).max(0.0);
+                let dartos_rad = if delta_only {
+                    (1.0 - 0.06 * cold_extra).clamp(0.92, 1.0)
+                } else {
+                    (1.0 - 0.14 * dartos_tone).clamp(0.84, 1.0)
+                };
+                let scro_ant_glide = if delta_only {
+                    (0.0045 * squeeze + 0.0015 * cold_extra) * sc
+                } else {
+                    (0.0075 * squeeze + 0.0030 * dartos_tone) * sc
+                };
+                let (apply_l_m, apply_r_m, apply_base_m) = if delta_only {
+                    let half_asym = 0.5 * (lift_r_m - lift_l_m);
+                    let extra_base = 0.0080 * cold_extra * sc;
+                    (
+                        (extra_base - half_asym).clamp(-0.0035 * sc, 0.0110 * sc),
+                        (extra_base + half_asym).clamp(-0.0035 * sc, 0.0110 * sc),
+                        extra_base,
+                    )
+                } else {
+                    (lift_l_m, lift_r_m, lift_base_m)
+                };
 
                 let j_sr = PelvicMaleJoint::ScrotumRoot as usize;
-                let sr_lift = vec3(0.0, 0.42 * lift_base_m, scro_ant_glide * 0.5);
-                live_local_heads[j_sr] = self.rest_joint_local[j_sr] + sr_lift;
-                let sr_s = Mat3::from_diagonal(vec3(
-                    1.0 - 0.08 * dartos_tone,
-                    1.0 - 0.06 * dartos_tone,
-                    1.0 - 0.06 * dartos_tone,
-                ));
+                let sr_lift = vec3(0.0, 0.42 * apply_base_m, scro_ant_glide * 0.5);
+                live_local_heads[j_sr] = base_joint_local[j_sr] + sr_lift;
+                let sr_s = if delta_only {
+                    Mat3::from_diagonal(Vec3::splat((1.0 - 0.03 * cold_extra).clamp(0.95, 1.0)))
+                } else {
+                    Mat3::from_diagonal(vec3(
+                        1.0 - 0.08 * dartos_tone,
+                        1.0 - 0.06 * dartos_tone,
+                        1.0 - 0.06 * dartos_tone,
+                    ))
+                };
                 mat_m[j_sr] = sr_s;
-                vec_b[j_sr] = live_local_heads[j_sr] - sr_s * self.rest_joint_local[j_sr];
+                vec_b[j_sr] = live_local_heads[j_sr] - sr_s * base_joint_local[j_sr];
 
                 for (ti, (j, lift_m, side_sign)) in [
-                    (PelvicMaleJoint::TestisL as usize, lift_l_m, 1.0f32),
-                    (PelvicMaleJoint::TestisR as usize, lift_r_m, -1.0f32),
+                    (PelvicMaleJoint::TestisL as usize, apply_l_m, 1.0f32),
+                    (PelvicMaleJoint::TestisR as usize, apply_r_m, -1.0f32),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1700,37 +2237,91 @@ impl PelvicMicroRig {
                     let disp = vec3(
                         squeeze_med,
                         lift_m,
-                        scro_ant_glide + 0.0020 * dartos_tone * sc,
+                        scro_ant_glide + if delta_only { 0.0 } else { 0.0020 * dartos_tone * sc },
                     );
-                    live_local_heads[j] = self.rest_joint_local[j] + disp;
+                    live_local_heads[j] = base_joint_local[j] + disp;
                     let r_m = Mat3::from_quat(q_t);
                     let s_m = Mat3::from_diagonal(vec3(dartos_rad, dartos_rad, dartos_rad));
                     mat_r[j] = r_m;
                     mat_m[j] = r_m * s_m;
-                    vec_b[j] = live_local_heads[j] - mat_m[j] * self.rest_joint_local[j];
+                    vec_b[j] = live_local_heads[j] - mat_m[j] * base_joint_local[j];
                 }
             }
             PelvicAnatomyKind::Female | PelvicAnatomyKind::Neutral => {
                 let ap = b.aperture.clamp(0.0, 1.0);
                 let fold = b.fold.clamp(-1.0, 1.0);
+                let retract_labia = ch_san
+                    .map_or_else(
+                        || action_opt.map_or(0.0, |a| clean_range(a.labial_spread, 0.0, 1.0)),
+                        |ch| ch.labial_spread,
+                    )
+                    .clamp(0.0, 1.0);
+                let open_canal = ch_san
+                    .map_or_else(
+                        || {
+                            action_opt.map_or(0.0, |a| {
+                                (0.52 * clean_range(a.labial_spread, 0.0, 1.0)
+                                    + 0.36
+                                        * clean_range(a.pressures.tunica_tension, 0.0, 1.0)
+                                        * (1.0 - 0.55 * clean_range(a.levator_ani, 0.0, 1.0)))
+                                .clamp(0.0, 1.0)
+                            })
+                        },
+                        |ch| ch.canal_open,
+                    )
+                    .clamp(0.0, 1.0);
+                let hood_ctrl = ch_san
+                    .map_or_else(
+                        || action_opt.map_or(0.0, |a| clean_range(a.hood_retraction, 0.0, 1.0)),
+                        |ch| ch.hood_retraction,
+                    )
+                    .clamp(0.0, 1.0);
+                let pucker_anus = ch_san
+                    .map_or_else(
+                        || action_opt.map_or(pf, |a| clean_range(a.anal_sphincter, 0.0, 1.0)),
+                        |ch| ch.anus_pucker.max(ch.anal_sphincter),
+                    )
+                    .clamp(0.0, 1.0);
                 let out_ax = self.out_ax;
                 let z_ax = self.z_ax;
                 let vest_ax = (-out_ax * 0.86 + vec3(0.0, 0.34, -0.38)).normalize();
                 let anus_ax = vec3(0.0, 0.84, 0.54).normalize();
 
                 // 0: PelvisFloor
-                let pf_lift = vec3(0.0, 0.0048 * pf * sc, 0.0012 * pf * sc);
-                live_local_heads[0] = self.rest_joint_local[0] + pf_lift;
+                let e_dyn = if delta_only { 0.0 } else { e };
+                let pf_dyn = if delta_only {
+                    ((levator - 0.15) / 0.85).clamp(0.0, 1.0) * 0.35
+                } else {
+                    levator
+                };
+                let pf_lift = vec3(0.0, 0.0048 * pf_dyn * sc, 0.0012 * pf_dyn * sc);
+                live_local_heads[0] = base_joint_local[0] + pf_lift;
                 vec_b[0] = pf_lift;
 
                 // 1, 2: LabiaMajoraL/R — rotate outward & spread laterally (+4..12mm) under
-                // arousal + WideAbduction thigh tension; draw medially & elevate on PFContract.
-                let maj_lat = (0.0038 * e + 0.0068 * hip_abd + 0.0030 * ap - 0.0022 * pf)
-                    .clamp(-0.0025, 0.0125)
+                // arousal + WideAbduction thigh tension + retract_labia; draw medially on PFContract.
+                let maj_lat_full = (0.0038 * e
+                    + 0.0068 * hip_abd
+                    + 0.0030 * ap
+                    + 0.0052 * retract_labia
+                    - 0.0022 * levator)
+                    .clamp(-0.0025, 0.0135)
                     * sc;
-                let maj_roll = (0.14 * e + 0.22 * hip_abd + 0.10 * ap - 0.10 * pf).clamp(-0.18, 0.42);
-                let maj_out = (0.0018 * e + 0.0012 * fold) * sc;
-                let maj_pf_up = vec3(0.0, 0.0038 * pf * sc, 0.0);
+                let maj_lat = if delta_only {
+                    (0.0068 * hip_abd + 0.0026 * ap + 0.0046 * retract_labia - 0.0012 * pf_dyn)
+                        .clamp(-0.0020, 0.0115)
+                        * sc
+                } else {
+                    maj_lat_full
+                };
+                let maj_roll = (0.14 * e_dyn
+                    + 0.22 * hip_abd
+                    + 0.08 * ap
+                    + 0.14 * retract_labia
+                    - 0.08 * pf_dyn)
+                    .clamp(-0.18, 0.44);
+                let maj_out = (0.0018 * e_dyn + 0.0010 * fold * (1.0 - if delta_only { 0.65 } else { 0.0 })) * sc;
+                let maj_pf_up = vec3(0.0, 0.0038 * pf_dyn * sc, 0.0);
 
                 for (j, side) in [
                     (PelvicFemaleJoint::LabiaMajoraL as usize, 1.0f32),
@@ -1739,22 +2330,38 @@ impl PelvicMicroRig {
                     let q = sanitize_quat(Quat::from_axis_angle(z_ax, -side * maj_roll));
                     let disp = Vec3::X * (side * maj_lat) + out_ax * maj_out + maj_pf_up;
                     live_local_quats[j] = q;
-                    live_local_heads[j] = self.rest_joint_local[j] + disp;
+                    live_local_heads[j] = base_joint_local[j] + disp;
                     let r_m = Mat3::from_quat(q);
-                    let s_m = Mat3::from_diagonal(Vec3::splat(1.0 + 0.08 * e));
+                    let s_m = Mat3::from_diagonal(Vec3::splat(1.0 + 0.08 * e_dyn));
                     mat_r[j] = r_m;
                     mat_m[j] = r_m * s_m;
-                    vec_b[j] = live_local_heads[j] - mat_m[j] * self.rest_joint_local[j];
+                    vec_b[j] = live_local_heads[j] - mat_m[j] * base_joint_local[j];
                 }
 
                 // 3, 4: LabiaMinoraL/R
-                let min_lat = (0.0042 * e + 0.0058 * hip_abd + 0.0042 * ap - 0.0024 * pf)
-                    .clamp(-0.0028, 0.0120)
+                let min_lat_full = (0.0042 * e
+                    + 0.0058 * hip_abd
+                    + 0.0042 * ap
+                    + 0.0048 * retract_labia
+                    - 0.0024 * levator)
+                    .clamp(-0.0028, 0.0130)
                     * sc;
-                let min_roll = (0.18 * e + 0.24 * hip_abd + 0.16 * ap - 0.12 * pf).clamp(-0.20, 0.48);
-                let min_out = (0.0024 * e + 0.0015 * fold) * sc;
-                let min_pf_up = vec3(0.0, 0.0042 * pf * sc, 0.0);
-                tel.labial_spread_mm = maj_lat.max(min_lat).max(0.0) * 1000.0;
+                let min_lat = if delta_only {
+                    (0.0058 * hip_abd + 0.0032 * ap + 0.0044 * retract_labia - 0.0014 * pf_dyn)
+                        .clamp(-0.0022, 0.0110)
+                        * sc
+                } else {
+                    min_lat_full
+                };
+                let min_roll = (0.18 * e_dyn
+                    + 0.24 * hip_abd
+                    + 0.12 * ap
+                    + 0.16 * retract_labia
+                    - 0.10 * pf_dyn)
+                    .clamp(-0.20, 0.48);
+                let min_out = (0.0024 * e_dyn + 0.0010 * fold * (1.0 - if delta_only { 0.65 } else { 0.0 })) * sc;
+                let min_pf_up = vec3(0.0, 0.0042 * pf_dyn * sc, 0.0);
+                tel.labial_spread_mm = maj_lat_full.max(min_lat_full).max(0.0) * 1000.0;
 
                 for (j, side) in [
                     (PelvicFemaleJoint::LabiaMinoraL as usize, 1.0f32),
@@ -1763,70 +2370,93 @@ impl PelvicMicroRig {
                     let q = sanitize_quat(Quat::from_axis_angle(z_ax, -side * min_roll));
                     let disp = Vec3::X * (side * min_lat) + out_ax * min_out + min_pf_up;
                     live_local_quats[j] = q;
-                    live_local_heads[j] = self.rest_joint_local[j] + disp;
+                    live_local_heads[j] = base_joint_local[j] + disp;
                     let r_m = Mat3::from_quat(q);
-                    let s_m = Mat3::from_diagonal(Vec3::splat(1.0 + 0.12 * e));
+                    let s_m = Mat3::from_diagonal(Vec3::splat(1.0 + 0.12 * e_dyn));
                     mat_r[j] = r_m;
                     mat_m[j] = r_m * s_m;
-                    vec_b[j] = live_local_heads[j] - mat_m[j] * self.rest_joint_local[j];
+                    vec_b[j] = live_local_heads[j] - mat_m[j] * base_joint_local[j];
                 }
 
-                // 5: ClitoralHood — retracts superiorly/dorsally (+2.5 mm) with engorgement.
+                // 5: ClitoralHood — retracts superiorly/dorsally (+2.5 mm) with engorgement / hood_retraction.
                 {
                     let j = PelvicFemaleJoint::ClitoralHood as usize;
-                    let retract_m = (0.0028 * e + 0.0008 * hip_abd) * sc;
-                    let disp = z_ax * retract_m + out_ax * (0.0010 * e * sc)
-                        + vec3(0.0, 0.0018 * pf * sc, 0.0);
-                    let q = sanitize_quat(Quat::from_rotation_x(-0.14 * e));
+                    let hood_eff = e.max(hood_ctrl);
+                    let hood_apply = if delta_only { hood_ctrl * 0.65 } else { hood_eff };
+                    let retract_m_full = (0.0028 * hood_eff + 0.0008 * hip_abd) * sc;
+                    let retract_m = (0.0028 * hood_apply + 0.0008 * hip_abd) * sc;
+                    let disp = z_ax * retract_m + out_ax * (0.0010 * hood_apply * sc)
+                        + vec3(0.0, 0.0018 * pf_dyn * sc, 0.0);
+                    let q = sanitize_quat(Quat::from_rotation_x(-0.14 * hood_apply));
                     live_local_quats[j] = q;
-                    live_local_heads[j] = self.rest_joint_local[j] + disp;
+                    live_local_heads[j] = base_joint_local[j] + disp;
                     let r_m = Mat3::from_quat(q);
                     mat_r[j] = r_m;
                     mat_m[j] = r_m;
-                    vec_b[j] = live_local_heads[j] - r_m * self.rest_joint_local[j];
-                    tel.clitoral_hood_retract_mm = retract_m * 1000.0;
+                    vec_b[j] = live_local_heads[j] - r_m * base_joint_local[j];
+                    tel.clitoral_hood_retract_mm = retract_m_full * 1000.0;
+                    tel.hood_retraction_mm = tel.clitoral_hood_retract_mm;
                 }
 
-                // 6: VestibuleRing & 7: IntroitusDeep — dilate with arousal/aperture, constrict & lift (+6mm) on PFContract.
+                // 6: VestibuleRing & 7: IntroitusDeep — dilate with arousal/aperture/open_canal, constrict & lift (+6mm) on PFContract.
                 {
                     let j_v = PelvicFemaleJoint::VestibuleRing as usize;
-                    let v_rad = (1.0 + 0.24 * e + 0.28 * ap + 0.18 * hip_abd - 0.26 * pf)
-                        .clamp(0.68, 1.52);
-                    let v_disp = (Vec3::Y * 0.0056 - out_ax * 0.0016) * (pf * sc);
-                    live_local_heads[j_v] = self.rest_joint_local[j_v] + v_disp;
+                    let open_dyn = if delta_only { open_canal * 0.45 } else { open_canal };
+                    let v_rad = (1.0
+                        + 0.24 * e_dyn
+                        + 0.24 * ap
+                        + 0.28 * open_dyn
+                        + 0.16 * hip_abd
+                        - 0.22 * pf_dyn)
+                        .clamp(0.72, 1.48);
+                    let v_disp = (Vec3::Y * 0.0056 - out_ax * 0.0016) * (pf_dyn * sc);
+                    live_local_heads[j_v] = base_joint_local[j_v] + v_disp;
                     let s_v = axis_radial_scale_mat(vest_ax, 1.0, v_rad);
                     mat_m[j_v] = s_v;
-                    vec_b[j_v] = live_local_heads[j_v] - s_v * self.rest_joint_local[j_v];
+                    vec_b[j_v] = live_local_heads[j_v] - s_v * base_joint_local[j_v];
 
                     let j_d = PelvicFemaleJoint::IntroitusDeep as usize;
-                    let d_rad = (1.0 + 0.20 * e + 0.24 * ap - 0.28 * pf).clamp(0.65, 1.45);
-                    let d_disp = (Vec3::Y * 0.0062 - out_ax * 0.0020) * (pf * sc);
-                    live_local_heads[j_d] = self.rest_joint_local[j_d] + d_disp;
+                    let d_rad = (1.0
+                        + 0.20 * e_dyn
+                        + 0.20 * ap
+                        + 0.24 * open_dyn
+                        - 0.22 * pf_dyn)
+                        .clamp(0.70, 1.42);
+                    let d_disp = (Vec3::Y * 0.0062 - out_ax * 0.0020) * (pf_dyn * sc);
+                    live_local_heads[j_d] = base_joint_local[j_d] + d_disp;
                     let s_d = axis_radial_scale_mat(vest_ax, 1.0, d_rad);
                     mat_m[j_d] = s_d;
-                    vec_b[j_d] = live_local_heads[j_d] - s_d * self.rest_joint_local[j_d];
+                    vec_b[j_d] = live_local_heads[j_d] - s_d * base_joint_local[j_d];
                 }
 
-                // 8: PerinealBody — lifts superiorly/inward (+5.5 mm) on PFContract.
+                // 8: PerinealBody — lifts superiorly/inward (+5.5 mm) on PFContract / levator_ani.
                 {
                     let j = PelvicFemaleJoint::PerinealBody as usize;
-                    let disp = (vec3(0.0, 0.0056, 0.0014) - out_ax * 0.0010) * (pf * sc);
-                    live_local_heads[j] = self.rest_joint_local[j] + disp;
+                    let disp_full = (vec3(0.0, 0.0056, 0.0014) - out_ax * 0.0010) * (levator * sc);
+                    let disp = (vec3(0.0, 0.0056, 0.0014) - out_ax * 0.0010) * (pf_dyn * sc);
+                    live_local_heads[j] = base_joint_local[j] + disp;
                     vec_b[j] = disp;
-                    tel.perineal_lift_mm = disp.length() * 1000.0;
+                    tel.perineal_lift_mm = disp_full.length() * 1000.0;
                 }
 
-                // 9: AnalSphincter — puckers radially (`1 - 0.24*pf + 0.30*anus_open`) & lifts on PFContract.
+                // 9: AnalSphincter — puckers radially (`1 - 0.24*pucker_anus + 0.30*anus_open`) & lifts on PFContract.
                 {
                     let j = PelvicFemaleJoint::AnalSphincter as usize;
                     let anus_open = (0.35 * ap + 0.15 * hip_abd).clamp(0.0, 1.0);
-                    let anal_scale = (1.0 - 0.24 * pf + 0.30 * anus_open).clamp(0.72, 1.35);
-                    let disp = vec3(0.0, 0.0044, 0.0018) * (pf * sc);
-                    live_local_heads[j] = self.rest_joint_local[j] + disp;
+                    let anal_scale_full =
+                        (1.0 - 0.24 * pucker_anus + 0.30 * anus_open).clamp(0.72, 1.35);
+                    let anal_scale = if delta_only {
+                        (1.0 - 0.12 * pf_dyn + 0.12 * anus_open).clamp(0.84, 1.15)
+                    } else {
+                        anal_scale_full
+                    };
+                    let disp = vec3(0.0, 0.0044, 0.0018) * (pf_dyn * sc);
+                    live_local_heads[j] = base_joint_local[j] + disp;
                     let s_a = axis_radial_scale_mat(anus_ax, 1.0, anal_scale);
                     mat_m[j] = s_a;
-                    vec_b[j] = live_local_heads[j] - s_a * self.rest_joint_local[j];
-                    tel.anal_pucker_scale = anal_scale;
+                    vec_b[j] = live_local_heads[j] - s_a * base_joint_local[j];
+                    tel.anal_pucker_scale = anal_scale_full;
+                    tel.anal_pucker = pucker_anus;
                 }
             }
         }
@@ -1850,10 +2480,20 @@ impl PelvicMicroRig {
             world_r[j] = pel_r_mat * Mat3A::from(mat_r[j]);
         }
 
-        // 5a. Pure SIMD zero-branch main skinning pass over compact pelvic ROI!
+        // 5a. In delta mode, snapshot input posed collar positions (0 alloc) before mutating.
+        if delta_only && !self.collar_slots.is_empty() {
+            for idx in 0..self.collar_slots.len() {
+                let k = self.collar_slots[idx] as usize;
+                let vi = self.roi_indices[k] as usize;
+                self.collar_in_buf[idx] = posed_pos.get(vi).copied().unwrap_or(pel_p);
+            }
+        }
+
+        // 5b. Pure SIMD main skinning pass over compact pelvic ROI!
         let pos_in_bounds = posed_pos.len() > self.max_roi_index;
         let nrm_in_bounds = posed_nrm.len() > self.max_roi_index;
         let write_nrm = nrm_in_bounds && !posed_nrm.is_empty();
+        let pel_r_inv = pel_r_mat.transpose();
 
         let roi = &self.roi_indices[..n];
         let mjoints = &self.micro_joints[..n];
@@ -1864,8 +2504,16 @@ impl PelvicMicroRig {
         if pos_in_bounds && write_nrm {
             for k in 0..n {
                 let vi = roi[k] as usize;
-                let p_loc = lpos[k];
-                let n_loc = lnrm[k];
+                let p_loc = if delta_only {
+                    pel_r_inv * (Vec3A::from(posed_pos[vi]) - pel_p_a)
+                } else {
+                    lpos[k]
+                };
+                let n_loc = if delta_only {
+                    pel_r_inv * Vec3A::from(posed_nrm[vi])
+                } else {
+                    lnrm[k]
+                };
                 let j4 = mjoints[k];
                 let w4 = mweights[k];
 
@@ -1894,7 +2542,7 @@ impl PelvicMicroRig {
                 } else {
                     n_w.try_normalize().unwrap_or(Vec3A::Y)
                 };
-                posed_pos[vi] = Vec3::from(p_w);
+                posed_pos[vi] = if p_w.is_finite() { Vec3::from(p_w) } else { pel_p };
                 posed_nrm[vi] = Vec3::from(n_unit);
             }
         } else {
@@ -1903,8 +2551,16 @@ impl PelvicMicroRig {
                 if vi >= posed_pos.len() {
                     continue;
                 }
-                let p_loc = lpos[k];
-                let n_loc = lnrm[k];
+                let p_loc = if delta_only && posed_pos[vi].is_finite() {
+                    pel_r_inv * (Vec3A::from(posed_pos[vi]) - pel_p_a)
+                } else {
+                    lpos[k]
+                };
+                let n_loc = if delta_only && vi < posed_nrm.len() && posed_nrm[vi].is_finite() {
+                    pel_r_inv * Vec3A::from(posed_nrm[vi])
+                } else {
+                    lnrm[k]
+                };
                 let j4 = mjoints[k];
                 let w4 = mweights[k];
 
@@ -1926,7 +2582,7 @@ impl PelvicMicroRig {
             }
         }
 
-        // 5b. Compact prepuce-sleeve slide pass (only ~450 shaft/prepuce verts; 33-entry
+        // 5c. Compact prepuce-sleeve slide pass (only ~450 shaft/prepuce verts; 33-entry
         //     world-space spline LUT -> ZERO `sin()`, ZERO `exp()`, ZERO `sqrt()`!).
         if has_prepuce_slide && !self.prepuce_slots.is_empty() {
             let mut spline_lut = [Vec3A::ZERO; 33];
@@ -1954,7 +2610,7 @@ impl PelvicMicroRig {
             }
         }
 
-        // 5c. Compact boundary collar feather pass (only outer collar verts -> 0.000mm seam!).
+        // 5d. Compact boundary collar feather pass (only outer collar verts -> 0.000mm seam!).
         let c_slots = &self.collar_slots;
         if !c_slots.is_empty() {
             let blends = &self.roi_blend;
@@ -1962,6 +2618,7 @@ impl PelvicMicroRig {
             let c_bones = &self.collar_orig_bones;
             let c_weights = &self.collar_orig_weights;
             let c_pure = &self.collar_pure_pelvis;
+            let c_in = &self.collar_in_buf;
             for idx in 0..c_slots.len() {
                 let k = c_slots[idx] as usize;
                 let vi = roi[k] as usize;
@@ -1969,7 +2626,9 @@ impl PelvicMicroRig {
                     continue;
                 }
                 let bl = blends[k];
-                let p_base = if c_pure[idx] {
+                let p_base = if delta_only {
+                    c_in[idx]
+                } else if c_pure[idx] {
                     Vec3::from(pel_p_a + pel_r_mat * lpos[k])
                 } else {
                     let rp = c_wpos[idx];
