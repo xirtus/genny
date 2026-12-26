@@ -23,6 +23,7 @@ pub mod hip_muscles;
 pub mod hydrostatic_tissue;
 pub mod living;
 pub mod oral;
+pub mod pelvic_female_medical;
 pub mod pelvic_instinct;
 pub mod pelvic_instinct_bridge;
 pub mod pelvic_live;

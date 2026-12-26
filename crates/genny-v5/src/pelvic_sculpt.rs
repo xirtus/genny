@@ -75,12 +75,15 @@ pub(crate) struct PelvicTopologyMeta {
     pub vest_center: Vec3,
     pub anus_center: Vec3,
     pub clit_center: Vec3,
+    pub hood_lip_center: Vec3,
+    pub urethra_center: Vec3,
+    pub fourchette_center: Vec3,
     pub vulva_out_ax: Vec3,
     pub vulva_z_ax: Vec3,
 }
 
 /// Encodes a full `BONE_COUNT` weight row into normalized top-4 deterministic `(bones, weights)`.
-fn pack_top4_weights(row: &[f32; BONE_COUNT]) -> ([u8; 4], [f32; 4]) {
+pub(crate) fn pack_top4_weights(row: &[f32; BONE_COUNT]) -> ([u8; 4], [f32; 4]) {
     let mut ranked: [(u8, f32); BONE_COUNT] = core::array::from_fn(|i| (i as u8, row[i]));
     ranked.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
     let mut out_ids = [ranked[0].0; 4];
@@ -584,7 +587,7 @@ where
 /// Extracts the ordered `2*(w+h)` boundary loop and `(h-1)×(w-1)` interior grid
 /// vertices of a rectangular sub-region `r ∈ r0..r0+h, c ∈ c0..c0+w` inside
 /// `patch.grid`, removing the `w × h` interior quads from `polys`.
-fn open_rect_cavity_on_grid(
+pub(crate) fn open_rect_cavity_on_grid(
     polys: &mut Vec<Vec<u32>>,
     patch: &RefinedQuadPatch,
     r0: usize,
@@ -686,7 +689,7 @@ fn y_inguinal_crease(x: f32, crotch_y: f32, sc: f32) -> f32 {
 /// inguinal crease (eliminating `DeepSquat` pointed lateral wings) while
 /// eliminating all weight cliffs around the 1-to-3 refined urogenital patch!
 #[allow(clippy::too_many_arguments)]
-fn smooth_inguinal_bounded_weights(
+pub(crate) fn smooth_inguinal_bounded_weights(
     rest_ref_verts: &[Vec3],
     polys: &[Vec<u32>],
     bones: &mut [[u8; 4]],
@@ -1785,442 +1788,16 @@ pub(crate) fn sculpt_female_cage_topology(
     pelvis_z: f32,
     sc: f32,
     drive: &PelvicTissueDrive,
-    _params: PelvicAnatomyParams,
+    params: PelvicAnatomyParams,
 ) -> PelvicTopologyMeta {
-    let mut meta = PelvicTopologyMeta::default();
-    if polys.len() != CANONICAL_POLY_COUNT {
-        return meta;
-    }
-    let Some(patch) = subdivide_quad_patch_1to3(
-        verts,
-        polys,
-        bones,
-        weights,
-        uvs,
-        &CANONICAL_FEMALE_PATCH_FACES,
-    ) else {
-        return meta;
-    };
-    meta.refined_all_quad = true;
-    meta.has_female_grid = true;
+    crate::pelvic_female_medical::sculpt_female_medical_cage(
+        verts, polys, bones, weights, uvs, crotch_y, pelvis_z, sc, drive, params,
+    )
+}
 
-    let mut rest_ref_verts = verts.clone();
-    let mut patch_band: HashSet<u32> = HashSet::with_capacity(256);
-    for r in 0..=patch.rows {
-        for c in 0..=patch.cols {
-            patch_band.insert(patch.grid[r][c]);
-        }
-    }
-    for &tv in &patch.transition_verts {
-        patch_band.insert(tv);
-    }
-    let mut locked_pelvis: HashSet<u32> = HashSet::with_capacity(256);
-    // Lock inner vulvar columns (`c = 2..=4`) + cavity interiors so the vestibule/anal rims
-    // move as a rigid Pelvis unit in DeepSquat/HighLegLift, while `c = 1, 5` -> `c = 0, 6` ->
-    // `p1, p2` carry the smooth C1 Pelvis->Thigh transition.
-    for r in 1..patch.rows {
-        for c in 2..=4 {
-            locked_pelvis.insert(patch.grid[r][c]);
-        }
-    }
-
-    let d = drive.sanitized();
-    let eng = d.engorgement;
-    let perf = d.perfusion;
-    let pf_tone = d.pelvic_floor_tone;
-    let comp_open = (d.compliance_scale - 1.0).clamp(-0.35, 0.85);
-
-    // Local pelvic tangent frame: `out_ax` points inferior-anterior (outward from vulva),
-    // `z_ax` points anterior-superior along the vulvar cleft axis.
-    let out_ax = vec3(0.0, -0.82, 0.57).normalize();
-    let z_ax = vec3(0.0, 0.57, 0.82).normalize();
-    meta.vulva_out_ax = out_ax;
-    meta.vulva_z_ax = z_ax;
-
-    // 1. Sculpt exact sagittal edge-loop anatomy on the `6 × 15` grid (`r = 0..=15, c = 0..=6`).
-    //    Boundary rows `r = 0, 15` and outer cols `c = 0, 6` remain 100% continuous with the
-    //    untouched host cage (zero seam steps, zero thigh-crease pinch).
-    let rows_f = patch.rows; // 15
-    let cols_f = patch.cols; // 6
-
-    let orig_grid_pos: Vec<Vec<Vec3>> = (0..=rows_f)
-        .map(|r| (0..=cols_f).map(|c| verts[patch.grid[r][c] as usize]).collect())
-        .collect();
-
-    for r in 1..rows_f {
-        let rf = r as f32;
-        // Row-aligned anatomical envelopes:
-        // Anterior commissure & mons transition: r = 1..=2
-        // Clitoral hood & glans: r = 2..=4
-        // Labia minora & vestibule: r = 5..=9
-        // Perineal body: r = 10..=11
-        // Anal sphincter: r = 12..=14
-        let majora_r = smootherstep(1.6, 4.0, rf) * (1.0 - smootherstep(8.2, 11.4, rf));
-        let minora_r = smoothstep(4.2, 5.5, rf) * (1.0 - smoothstep(8.2, 9.8, rf));
-        let perineum_r = gauss(rf - 10.6, 1.25);
-        // Smooth continuous pillowy mons/anterior-commissure dome peaking around r=2.8..4.0
-        // and tapering smoothly to 0 before r=0 and c=0,6 (zero boundary shadow or dark pits!).
-        let mons_r = smootherstep(0.9, 3.2, rf) * (1.0 - smootherstep(4.0, 6.4, rf));
-
-        // Local row normal blends outward vulvar axis with local anterior-posterior curve.
-        let p_prev = orig_grid_pos[r - 1][3];
-        let p_next = orig_grid_pos[r + 1][3];
-        let row_tan = (p_prev - p_next).normalize_or(z_ax);
-        let row_out_raw = Vec3::X.cross(row_tan).normalize_or(out_ax);
-        let row_out = if row_out_raw.dot(out_ax) >= 0.0 {
-            row_out_raw
-        } else {
-            -row_out_raw
-        };
-        let n_local = (row_out * 0.65 + out_ax * 0.35).normalize_or(out_ax);
-
-        for c in 1..cols_f {
-            let vi = patch.grid[r][c] as usize;
-            let p0 = orig_grid_pos[r][c];
-            let side: f32 = if c < 3 {
-                -1.0
-            } else if c > 3 {
-                1.0
-            } else {
-                0.0
-            };
-
-            let mut disp = Vec3::ZERO;
-
-            // Continuous smooth pillowy mons/anterior-commissure dome across ALL inner columns
-            // (`c = 1..=5`) so the upper vulva flows organically like a real human mons with
-            // ZERO vertical diamond pits and ZERO outer diagonal "cat ears".
-            if mons_r > 1e-4 {
-                let col_u = (c as f32 - 3.0) / 3.0;
-                let cx = (1.0 - col_u * col_u).max(0.0).powf(1.35);
-                disp += n_local * ((0.0038 + 0.0012 * eng) * mons_r * cx * sc);
-            }
-
-            match c {
-                // Cols `c = 1, 5`: Soft rounded pillowy teardrop Labia Majora cushions
-                // gently meeting at rest (`eng = 0`) and parting smoothly with arousal.
-                1 | 5 => {
-                    let teardrop_env = (0.58 + 0.46 * gauss(rf - 6.0, 2.25)) * majora_r;
-                    let plump_out = (0.0062 + 0.0026 * eng + 0.0007 * perf - 0.0015 * pf_tone)
-                        * teardrop_env;
-                    let teardrop_bow = gauss(rf - 6.0, 2.00) * majora_r;
-                    let post_taper = -0.0034 * gauss(rf - 10.1, 1.25) * smootherstep(7.0, 9.0, rf);
-                    let roll_lat = (0.0040 + 0.0020 * eng + 0.0005 * comp_open - 0.0012 * pf_tone)
-                        * teardrop_bow
-                        + post_taper
-                        - 0.0012 * majora_r;
-                    disp += n_local * (plump_out * sc) + Vec3::X * (side * roll_lat * sc);
-                }
-                // Cols `c = 2, 4`: Softly feathered anterior commissure & Clitoral Hood
-                // wings (`r = 2..5`, strictly zero at r=0,1!) flowing into softly nested
-                // Labia Minora rims (`r = 5..8`) that open smoothly on arousal.
-                2 | 4 => {
-                    let bridge_w = smootherstep(2.0, 3.8, rf) * (1.0 - smootherstep(4.2, 5.6, rf));
-                    let hood_out = (0.0022 + 0.0012 * eng - 0.0004 * pf_tone) * bridge_w;
-                    let min_out = (0.0028 + 0.0034 * eng + 0.0009 * perf)
-                        * (1.0 - 0.28 * pf_tone)
-                        * minora_r;
-                    let pleat = if r == 6 || r == 7 {
-                        (0.0004 + 0.0008 * eng) * (1.0 - 0.35 * pf_tone)
-                    } else {
-                        0.0
-                    };
-                    let min_lat = (-0.0016 + 0.0030 * eng + 0.0006 * comp_open - 0.0010 * pf_tone)
-                        * minora_r;
-                    let sulcus_pinch = -0.0003 * gauss(rf - 9.4, 1.15);
-                    disp += n_local * ((hood_out + min_out + pleat + sulcus_pinch) * sc)
-                        + Vec3::X * (side * min_lat * sc);
-                }
-                // Center sagittal col `c = 3`: Smoothly feathered overhanging Clitoral Hood
-                // sheltering nested Clitoral Glans, softly closed cleft & smooth Perineum.
-                3 => {
-                    let hood_arch = gauss(rf - 3.60, 1.15) * smootherstep(1.8, 3.0, rf);
-                    let hood_out = (0.0020 + 0.0014 * eng - 0.0004 * pf_tone) * hood_arch;
-                    let hood_overhang = (-0.0008 + 0.0024 * eng) * hood_arch;
-                    disp += n_local * (hood_out * sc) + row_tan * (hood_overhang * sc);
-
-                    // Clitoral Glans tubercle at `r = 4`: sheltered smoothly underneath at Rest.
-                    let glans_w = gauss(rf - 4.2, 0.72);
-                    let glans_out =
-                        (0.0014 + 0.0038 * eng + 0.0012 * perf - 0.0008 * pf_tone) * glans_w;
-                    let glans_nest = 0.0006 * (1.0 - eng) * glans_w;
-                    disp += n_local * (glans_out * sc) + row_tan * (glans_nest * sc);
-
-                    // Soft upper vestibule transition at `r = 5` (gentle roll, zero dark pit!).
-                    let upper_cleft = gauss(rf - 5.1, 0.68);
-                    disp += n_local * ((-0.0008 - 0.0010 * eng + 0.0004 * pf_tone) * upper_cleft * sc);
-
-                    // Smooth Perineal Body (`r = 10..11`) flowing gently toward anal dimple (no horizontal shelf!).
-                    let perin_out = (0.0008 - 0.0018 * pf_tone) * perineum_r
-                        - 0.0006 * gauss(rf - 11.4, 0.72);
-                    disp += n_local * (perin_out * sc);
-                }
-                _ => {}
-            }
-
-            // Unmistakable levator ani + bulbospongiosus inward/superior elevation (+6.8 mm Y,
-            // +2.4 mm inward) across posterior vulva, fourchette, perineum & anus on PFContract.
-            let pf_row = smoothstep(4.5, 7.5, rf) * (1.0 - smoothstep(13.5, 15.0, rf));
-            let pf_col = 1.0 - ((c as f32 - 3.0) / 3.0).powi(2);
-            if pf_tone > 1e-4 && pf_row > 1e-4 {
-                let w_pf = pf_tone * pf_row * pf_col * sc;
-                disp += vec3(0.0, 0.0068 * w_pf, 0.0018 * w_pf) - n_local * (0.0024 * w_pf);
-            }
-
-            verts[vi] = p0 + disp;
-        }
-    }
-
-    // Track clitoral glans landmark right at `grid[4][3]`.
-    meta.clit_center = verts[patch.grid[4][3] as usize];
-
-    // -------------------------------------------------------------------------
-    // 2. TOPOLOGICAL INWARD VESTIBULE / INTROITUS EXTRUSION (`c ∈ 2..=3, r ∈ 6..=8`)
-    //    10-vertex loop -> 20-sided post-CC, 4 inward tapering rings to 22 mm depth
-    //    + 2 × 3 all-quad inner cap (reuses 1 × 2 interior verts, wt = (0, 0)!)
-    // -------------------------------------------------------------------------
-    let (vest_loop, vest_interior) = open_rect_cavity_on_grid(polys, &patch, 6, 3, 2, 2);
-    let k_vest = vest_loop.len(); // 10
-    let vest_c_raw: Vec3 =
-        vest_loop.iter().map(|&vi| verts[vi as usize]).sum::<Vec3>() / k_vest as f32;
-
-    // Anatomical vaginal/vestibular axis tilts inward (`-out_ax`) and slightly posteriorly.
-    let vest_in_dir = (-out_ax * 0.86 + vec3(0.0, 0.34, -0.38)).normalize();
-    let vest_u = Vec3::X;
-    let vest_v_raw = vest_in_dir.cross(vest_u).normalize_or(z_ax);
-    let vest_v = if vest_v_raw.dot(z_ax) >= 0.0 {
-        vest_v_raw
-    } else {
-        -vest_v_raw
-    };
-
-    // Softly bevel `vest_loop` (`max_dih <= 64°`, `wt = (0, 0)`) while letting the plump
-    // majora cushions gently close the resting cleft with soft natural cavity shading.
-    let cleft_x = (0.98 + 0.02 * eng).clamp(0.96, 1.00);
-    for (ii, &vi) in vest_loop.iter().enumerate() {
-        let d = verts[vi as usize] - vest_c_raw;
-        let du = d.dot(vest_u);
-        let dv = d.dot(vest_v);
-        let dn = d.dot(vest_in_dir);
-        let is_corner = matches!(ii, 0 | 2 | 5 | 7);
-        let (su, sv, bevel_in) = if is_corner {
-            (0.84 * cleft_x, 0.88, 0.0006 * sc)
-        } else {
-            (0.98 * cleft_x, 1.00, 0.0004 * sc)
-        };
-        verts[vi as usize] =
-            vest_c_raw + vest_u * (du * su) + vest_v * (dv * sv) + vest_in_dir * (dn + bevel_in);
-    }
-    let vest_c: Vec3 =
-        vest_loop.iter().map(|&vi| verts[vi as usize]).sum::<Vec3>() / k_vest as f32;
-    meta.vest_center = vest_c;
-
-    let vest_offsets: Vec<(f32, f32, f32)> = vest_loop
-        .iter()
-        .map(|&vi| {
-            let d = verts[vi as usize] - vest_c;
-            (d.dot(vest_u), d.dot(vest_v), d.dot(vest_in_dir))
-        })
-        .collect();
-
-    let inner_open_x = (1.0 + 0.12 * eng + 0.05 * comp_open - 0.10 * pf_tone).clamp(0.90, 1.16);
-    let inner_open_y = (1.0 + 0.08 * eng - 0.08 * pf_tone).clamp(0.88, 1.12);
-    let vest_depth_scale = 0.96 + 0.04 * eng;
-    let pf_draw = 0.0036 * pf_tone * sc;
-
-    let vest_rings: [(f32, f32, f32, f32); 4] = [
-        (0.0036 * vest_depth_scale * sc + pf_draw * 0.35, (0.80 * inner_open_x).min(0.88), (0.84 * inner_open_y).min(0.91), 0.30),
-        (0.0092 * vest_depth_scale * sc + pf_draw * 0.65, (0.68 * inner_open_x).min(0.76), (0.71 * inner_open_y).min(0.78), 0.64),
-        (0.0150 * vest_depth_scale * sc + pf_draw * 0.88, (0.56 * inner_open_x).min(0.65), (0.59 * inner_open_y).min(0.67), 0.88),
-        (0.0205 * vest_depth_scale * sc + pf_draw, (0.42 * inner_open_x).min(0.50), (0.45 * inner_open_y).min(0.52), 1.00),
-    ];
-
-    let mut prev_vest = vest_loop;
-    for (ri, &(depth, sx, sy, flat_t)) in vest_rings.iter().enumerate() {
-        let uv_v = 0.505 + 0.008 * (ri as f32 + 1.0);
-        let mut cur_ring = Vec::with_capacity(k_vest);
-        for (ii, &(du, dv, dn)) in vest_offsets.iter().enumerate() {
-            let dn_keep = dn * (1.0 - flat_t);
-            let p = vest_c
-                + vest_in_dir * (depth + dn_keep)
-                + vest_u * (du * sx)
-                + vest_v * (dv * sy);
-            let id = verts.len() as u32;
-            verts.push(p);
-            uvs.push([0.70 + 0.08 * (ii as f32 / k_vest as f32), uv_v]);
-            bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
-            weights.push([1.0, 0.0, 0.0, 0.0]);
-            locked_pelvis.insert(id);
-            cur_ring.push(id);
-        }
-        for i in 0..k_vest {
-            let j = (i + 1) % k_vest;
-            let quad = if patch.bl_br_tr_tl {
-                vec![prev_vest[i], prev_vest[j], cur_ring[j], cur_ring[i]]
-            } else {
-                vec![prev_vest[j], prev_vest[i], cur_ring[i], cur_ring[j]]
-            };
-            polys.push(quad);
-        }
-        prev_vest = cur_ring;
-    }
-
-    let vest_cap_ids = cap_loop_all_quad(
-        verts,
-        polys,
-        bones,
-        weights,
-        uvs,
-        &prev_vest,
-        2,
-        3,
-        patch.bl_br_tr_tl,
-        Some(&vest_interior),
-        |u, v| {
-            let su = (u * core::f32::consts::PI).sin();
-            let sv = (v * core::f32::consts::PI).sin();
-            vest_in_dir * ((0.0011 + 0.0009 * eng) * sc * su * sv)
-        },
-        |u, v| [0.72 + 0.04 * u, 0.540 + 0.005 * v],
-    );
-    for id in vest_cap_ids {
-        locked_pelvis.insert(id);
-    }
-
-    // -------------------------------------------------------------------------
-    // 3. TOPOLOGICAL INWARD RADIAL ANAL SPHINCTER EXTRUSION (`c ∈ 2..=3, r ∈ 12..=13`)
-    //    8-vertex loop -> 16-sided post-CC, 3 inward rings to ~9.5 mm depth
-    //    + 2 × 2 all-quad inner cap (reuses 1 × 1 center vertex, wt = (0, 0)!)
-    // -------------------------------------------------------------------------
-    let (anus_loop, anus_interior) = open_rect_cavity_on_grid(polys, &patch, 12, 2, 2, 2);
-    let k_anus = anus_loop.len(); // 8
-    let anus_c_raw: Vec3 =
-        anus_loop.iter().map(|&vi| verts[vi as usize]).sum::<Vec3>() / k_anus as f32;
-
-    let anus_in_dir = vec3(0.0, 0.84, 0.54).normalize();
-    let anus_u = Vec3::X;
-    let anus_v_raw = anus_in_dir.cross(anus_u).normalize_or(z_ax);
-    let anus_v = if anus_v_raw.dot(z_ax) >= 0.0 {
-        anus_v_raw
-    } else {
-        -anus_v_raw
-    };
-
-    // Project `anus_loop` smoothly onto a compact concentric circle forming a soft shallow
-    // tucked anal dimple (no gaping mailbox slot, no spoke artifacts <= 0.06 mm!).
-    let anus_mean_r = anus_loop
-        .iter()
-        .map(|&vi| {
-            let d = verts[vi as usize] - anus_c_raw;
-            let du = d.dot(anus_u);
-            let dv = d.dot(anus_v);
-            (du * du + dv * dv).sqrt()
-        })
-        .sum::<f32>()
-        / k_anus as f32;
-    let anus_target_r = (anus_mean_r * 0.54).max(0.0028 * sc);
-    for (ii, &vi) in anus_loop.iter().enumerate() {
-        let d = verts[vi as usize] - anus_c_raw;
-        let dn = d.dot(anus_in_dir);
-        let theta = -0.75 * core::f32::consts::PI + (ii as f32) * (core::f32::consts::TAU / k_anus as f32);
-        let (st, ct) = theta.sin_cos();
-        verts[vi as usize] = anus_c_raw
-            + anus_u * (anus_target_r * ct)
-            + anus_v * (anus_target_r * st)
-            + anus_in_dir * (dn * 0.15);
-    }
-    let anus_c: Vec3 =
-        anus_loop.iter().map(|&vi| verts[vi as usize]).sum::<Vec3>() / k_anus as f32;
-    meta.anus_center = anus_c;
-
-    let anus_offsets: Vec<(f32, f32, f32)> = anus_loop
-        .iter()
-        .map(|&vi| {
-            let d = verts[vi as usize] - anus_c;
-            (d.dot(anus_u), d.dot(anus_v), d.dot(anus_in_dir))
-        })
-        .collect();
-
-    let pucker = (1.0 - 0.24 * pf_tone).clamp(0.72, 1.0);
-    let anus_pf_draw = 0.0022 * pf_tone * sc;
-    // (depth, radial_scale, concentric_gaussian_dimple_m, flat_t) — soft 3–4 mm tucked dimple.
-    let anus_rings: [(f32, f32, f32, f32); 3] = [
-        (0.0014 * sc + anus_pf_draw * 0.4, 0.72 * pucker, 0.0005 * sc, 0.65),
-        (0.0028 * sc + anus_pf_draw * 0.8, 0.48 * pucker, 0.0008 * sc, 0.92),
-        (0.0038 * sc + anus_pf_draw, 0.28 * pucker, 0.0009 * sc, 1.00),
-    ];
-
-    let mut prev_anus = anus_loop;
-    for (ri, &(depth, scale_r, dimple_amp, flat_t)) in anus_rings.iter().enumerate() {
-        let uv_v = 0.550 + 0.008 * (ri as f32 + 1.0);
-        let mut cur_ring = Vec::with_capacity(k_anus);
-        for (ii, &(du, dv, dn)) in anus_offsets.iter().enumerate() {
-            // Smooth concentric Gaussian dimple — ZERO parity-alternating star spokes!
-            let r_norm = scale_r.clamp(0.0, 1.0);
-            let z_dimple = dimple_amp * gauss(r_norm, 0.72) * (1.0 + 0.35 * pf_tone);
-            let p = anus_c
-                + anus_in_dir * (depth + dn * (1.0 - flat_t) + z_dimple)
-                + anus_u * (du * scale_r)
-                + anus_v * (dv * scale_r);
-            let id = verts.len() as u32;
-            verts.push(p);
-            uvs.push([0.74 + 0.06 * (ii as f32 / k_anus as f32), uv_v]);
-            bones.push([HumanBone::Pelvis as u8, 0, 0, 0]);
-            weights.push([1.0, 0.0, 0.0, 0.0]);
-            locked_pelvis.insert(id);
-            cur_ring.push(id);
-        }
-        for i in 0..k_anus {
-            let j = (i + 1) % k_anus;
-            let quad = if patch.bl_br_tr_tl {
-                vec![prev_anus[i], prev_anus[j], cur_ring[j], cur_ring[i]]
-            } else {
-                vec![prev_anus[j], prev_anus[i], cur_ring[i], cur_ring[j]]
-            };
-            polys.push(quad);
-        }
-        prev_anus = cur_ring;
-    }
-
-    let anus_cap_ids = cap_loop_all_quad(
-        verts,
-        polys,
-        bones,
-        weights,
-        uvs,
-        &prev_anus,
-        2,
-        2,
-        patch.bl_br_tr_tl,
-        Some(&anus_interior),
-        |u, v| {
-            let su = (u * core::f32::consts::PI).sin();
-            let sv = (v * core::f32::consts::PI).sin();
-            anus_in_dir * (0.0006 * sc * su * sv)
-        },
-        |u, v| [0.75 + 0.03 * u, 0.578 + 0.004 * v],
-    );
-    for id in anus_cap_ids {
-        locked_pelvis.insert(id);
-    }
-
-    if rest_ref_verts.len() < verts.len() {
-        rest_ref_verts.extend_from_slice(&verts[rest_ref_verts.len()..]);
-    }
-    smooth_inguinal_bounded_weights(
-        &rest_ref_verts,
-        polys,
-        bones,
-        weights,
-        &locked_pelvis,
-        &patch_band,
-        crotch_y,
-        sc,
-        5,
-    );
-
-    let _ = pelvis_z;
-    meta
+#[allow(dead_code)]
+fn _legacy_female_patch_faces_marker() -> usize {
+    CANONICAL_FEMALE_PATCH_FACES.len()
 }
 
 /// Curvature-guarded inversion-proof Laplacian fairing inside the sculpted pelvic ROI.
@@ -2228,7 +1805,7 @@ pub(crate) fn sculpt_female_cage_topology(
 /// Only acts where dihedral angles exceed `spike_lo_deg` (when `base_lambda == 0.0`),
 /// preserving crisp anatomical folds while relaxing extreme knife ridges cleanly
 /// below `68 deg` and rejecting any move that would invert an incident triangle.
-fn fair_pelvic_roi(
+pub(crate) fn fair_pelvic_roi(
     pos: &mut [Vec3],
     indices: &[u32],
     roi_weight: &[f32],
@@ -2366,6 +1943,11 @@ pub(crate) fn sculpt_native_pelvis(
     let mut mucosa_weights = vec![0.0f32; pos.len()];
     if kind == PelvicAnatomyKind::Neutral {
         return mucosa_weights;
+    }
+    if kind == PelvicAnatomyKind::Female {
+        return crate::pelvic_female_medical::finish_female_medical_post_cc(
+            pos, indices, normals, colors, pf, sc, drive, meta,
+        );
     }
     let d = drive.sanitized();
     let eng = d.engorgement;
