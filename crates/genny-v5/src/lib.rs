@@ -26,6 +26,7 @@ pub mod oral;
 pub mod pelvic_instinct;
 pub mod pelvic_instinct_bridge;
 pub mod pelvic_live;
+pub mod pelvic_male_sdf;
 pub mod pelvic_micro_rig;
 pub mod pelvic_sculpt;
 pub mod pelvic_shading;

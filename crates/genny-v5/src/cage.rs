@@ -1910,24 +1910,25 @@ fn apply_hanging_pelvic_clearance_psd(
     if p0.y >= hip_psd.hip_y - 0.097 * sc || p0.z <= -0.014 * sc || p0.x.abs() >= 0.064 * sc {
         return;
     }
-    // Widen & soften the vertical/anterior/lateral clearance ramps across the scrotal neck
-    // (61 mm vertical vs. 35 mm previously, 52 mm anterior vs. 34 mm) so DeepSquat cuts peak
-    // Jacobian shear ~45% while still keeping Female vulvar floor at 0.000000 mm effect.
-    let below = smoothstep(hip_psd.hip_y - 0.097 * sc, hip_psd.hip_y - 0.158 * sc, p0.y);
-    let ant_w = smoothstep(-0.014 * sc, 0.038 * sc, p0.z);
-    let mid_w = 1.0 - smoothstep(0.032 * sc, 0.064 * sc, p0.x.abs());
+    // Widen & soften the anterior/lateral clearance ramps across the scrotal neck
+    // while keeping Female vulvar floor at 0.000000 mm effect.
+    // WB2: ZERO negative `tuck_x` inward crush so the Male penoscrotal plinth is NEVER
+    // pinched laterally during Walk, Run, DeepSquat, or HighLegLift; pure volume-preserving
+    // lateral cradle (`asym_x`) + anterior glide (`fwd_z`) clears swinging thighs cleanly!
+    let below = smoothstep(hip_psd.hip_y - 0.097 * sc, hip_psd.hip_y - 0.156 * sc, p0.y);
+    let ant_w = smoothstep(-0.016 * sc, 0.040 * sc, p0.z);
+    let mid_w = 1.0 - smoothstep(0.036 * sc, 0.072 * sc, p0.x.abs());
     let pel_w = smoothstep(0.55, 0.96, w_pel);
     let gate = below * ant_w * mid_w * pel_w;
     if gate > 1e-4 {
         let sym_flex = hip_psd.flex_l.min(hip_psd.flex_r);
         let asym_flex = (max_flex - sym_flex).max(0.0);
         let diff_flex = hip_psd.flex_r - hip_psd.flex_l;
-        // Strictly positive, volume-preserving Jacobian everywhere with gentle neck gradient.
-        let asym_x = diff_flex.signum() * smoothstep(0.0, 0.35, diff_flex.abs()) * 0.0105 * sc;
-        let tuck_x = -p0.x * (0.06 * asym_flex + 0.06 * sym_flex);
-        let shift_y = (0.0012 * asym_flex - 0.0115 * sym_flex) * sc;
-        let fwd_z = (0.019 * asym_flex + 0.0125 * sym_flex) * sc;
-        let local_shift = vec3(asym_x + tuck_x, shift_y, fwd_z) * gate;
+        // Strictly volume-preserving lateral cradle & anterior glide with ZERO inward pinch.
+        let asym_x = diff_flex.signum() * smoothstep(0.0, 0.35, diff_flex.abs()) * 0.0110 * sc;
+        let shift_y = (0.0012 * asym_flex - 0.0095 * sym_flex) * sc;
+        let fwd_z = (0.0185 * asym_flex + 0.0120 * sym_flex) * sc;
+        let local_shift = vec3(asym_x, shift_y, fwd_z) * gate;
         *p += hip_psd.pelvis_q * local_shift;
     }
 }
