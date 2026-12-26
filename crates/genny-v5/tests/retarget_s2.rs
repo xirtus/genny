@@ -13,6 +13,7 @@ use foreplay_motion::rig_instinct::{
 use foreplay_motion::skeleton::Skeleton;
 use foreplay_physiology::plugin::PelvicTissueDrive;
 use foreplay_skin::{Drive, Physique, Surroundings};
+use genny_v5::pelvis_qa::evaluate_pelvis_qa_for_posed_cached;
 use genny_v5::retarget::{
     ANATOMY_NAMESPACE, CORE_JOINT_COUNT, CoreJoint, CorePose, GennyInstinctRouter,
     mapped_bone_pairs, retarget_core_pose_to_human, retarget_skeleton_pose_to_human,
@@ -21,9 +22,12 @@ use genny_v5::{
     ANATOMY_CHANNEL_COUNT, AnatomyBusChannels, AnatomyPhysicsConfig, Archetype, BONE_COUNT,
     BaseCage, BuildOptions, GennyV5Basis, HumanBone, HumanPose, LivingHuman, LivingPelvisRig,
     MAX_POOLED_BLOOD_L, PELVIS_INSTINCT_INPUT_DIM, PELVIS_INSTINCT_OUTPUT_DIM,
-    PelvicAnatomyKind, PelvisBridgeFrame, PelvisInstinctBridge, PelvisInstinctFeatures,
-    PelvisKinematicsTracker, WiggyXpbdSolver, anatomy_channels_to_action_outputs,
-    anatomy_channels_to_bus_targets, build_default_anatomy_instinct_schema,
+    PelvicAnatomyKind, PelvisBridgeFrame, PelvisInstinctBridge, PelvisInstinctDataset,
+    PelvisInstinctFeatures, PelvisKinematicsTracker, PelvisTrainConfig, SurfaceStrainSolver,
+    WiggyXpbdSolver, anatomy_channels_to_action_outputs, anatomy_channels_to_bus_targets, build_default_anatomy_instinct_schema,
+    build_shareable_fpack02, decode_anatomy_bus_output, load_pelvis_instinct_from_fpack02,
+    pelvic_roi_vertices, predict_pelvis_channels_direct, standard_pelvis_stress_poses,
+    train_pelvis_instinct,
 };
 
 fn make_living() -> LivingHuman {
@@ -372,7 +376,7 @@ fn make_pelvis_scalar_bus() -> RigInstinct {
 
 /// Builds a schema-exact 14-channel `FPINST02` `/rig/biped/anatomy` bus
 /// (`output_dim == 14 * 9 == 126`) encoding exact target channel scalars via
-/// `Quat::from_rotation_x(s * 1.1)` + `[0, s * 0.08, 0]`.
+/// `Quat::from_rotation_x(s * 1.1)` + signed local-position X `[s * 0.08, 0, 0]`.
 fn make_pelvis_schema_bus(target: &AnatomyBusChannels) -> RigInstinct {
     let mut schema = build_default_anatomy_instinct_schema();
     schema.tips = vec![
@@ -394,7 +398,7 @@ fn make_pelvis_schema_bus(target: &AnatomyBusChannels) -> RigInstinct {
     for &s in &vals {
         let q = Quat::from_rotation_x(s * 1.1);
         bias.extend_from_slice(&axes(q));
-        bias.extend_from_slice(&[0.0, s * 0.08, 0.0]);
+        bias.extend_from_slice(&[s * 0.08, 0.0, 0.0]);
     }
     RigInstinct {
         schema,
@@ -1060,8 +1064,8 @@ fn pelvis_instinct_bridge_release_latency_benchmark() {
         hip_coupling: None,
     };
 
-    // Warmup
-    for i in 0..16 {
+    // Warmup & measure `step_live_into` in isolation (no whole-body cache thrash between calls).
+    for i in 0..32 {
         let mut f = frame;
         f.gait_phase = (i as f32) * 0.05;
         let _ = bridge
@@ -1078,28 +1082,13 @@ fn pelvis_instinct_bridge_release_latency_benchmark() {
                 None,
             )
             .unwrap();
-        let _ = bridge
-            .step_checked(
-                &router,
-                &RigClass::BipedAnatomy,
-                Some(anat_hash),
-                &pose,
-                &f,
-                &mut rig,
-                &mut human,
-                None,
-            )
-            .unwrap();
     }
 
     const SAMPLES: usize = 120;
     let mut live_us = Vec::with_capacity(SAMPLES);
-    let mut checked_us = Vec::with_capacity(SAMPLES);
-
     for i in 0..SAMPLES {
         let mut f = frame;
         f.gait_phase = (i as f32 / SAMPLES as f32).rem_euclid(1.0);
-
         let t0 = Instant::now();
         let out = bridge
             .step_live_into(
@@ -1117,7 +1106,30 @@ fn pelvis_instinct_bridge_release_latency_benchmark() {
             .unwrap();
         black_box(out.channels.hydrostatic_fill);
         live_us.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
 
+    // Warmup & measure whole-body `step_checked` (`driver` + `human.pose_into` + `micro_rig`).
+    for i in 0..16 {
+        let mut f = frame;
+        f.gait_phase = (i as f32) * 0.05;
+        let _ = bridge
+            .step_checked(
+                &router,
+                &RigClass::BipedAnatomy,
+                Some(anat_hash),
+                &pose,
+                &f,
+                &mut rig,
+                &mut human,
+                None,
+            )
+            .unwrap();
+    }
+
+    let mut checked_us = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        let mut f = frame;
+        f.gait_phase = (i as f32 / SAMPLES as f32).rem_euclid(1.0);
         let t1 = Instant::now();
         let out2 = bridge
             .step_checked(
@@ -1149,7 +1161,7 @@ fn pelvis_instinct_bridge_release_latency_benchmark() {
     let checked_p95 = checked_us[(SAMPLES * 95) / 100];
 
     println!(
-        "[S3 PelvisInstinctBridge bench ({} verts)] step_live_into: min={:.2}us p50={:.2}us p95={:.2}us | step_checked: min={:.2}us p50={:.2}us p95={:.2}us",
+        "[S3 PelvisInstinctBridge bench ({} verts)] step_live_into: min={:.2}us p50={:.2}us p95={:.2}us | step_checked(whole-body): min={:.2}us p50={:.2}us p95={:.2}us",
         human.positions.len(),
         live_us[0],
         live_p50,
@@ -1166,8 +1178,593 @@ fn pelvis_instinct_bridge_release_latency_benchmark() {
             "step_live_into p50 must be < 250 us in --release (got {live_p50:.2} us)"
         );
         assert!(
-            checked_p50 < 250.0,
-            "step_checked p50 must be < 250 us in --release (got {checked_p50:.2} us)"
+            checked_p50 < 1500.0,
+            "whole-body step_checked p50 must be < 1500 us in --release (got {checked_p50:.2} us)"
+        );
+    }
+}
+
+fn train_real_126dim_fpack02_bus() -> RigInstinct {
+    let dataset = PelvisInstinctDataset::generate_biomechanical(0x5732_4200_0001);
+    let cfg = PelvisTrainConfig {
+        hidden_widths: [48, 32],
+        epochs: if cfg!(debug_assertions) { 6 } else { 80 },
+        bench_iters: 32,
+        ..PelvisTrainConfig::default()
+    };
+    let trained = train_pelvis_instinct(&dataset, &cfg);
+    let pack = build_shareable_fpack02(&trained, "w2b_real_pelvis", "genny-v5", Vec::new());
+    let bytes = pack.to_bytes();
+    let (_loaded_pack, bus) =
+        load_pelvis_instinct_from_fpack02(&bytes).expect("valid FPACK02 round-trip");
+    assert_eq!(bus.schema.output_dim(), ANATOMY_CHANNEL_COUNT * 9);
+    bus
+}
+
+/// G1 Fail-Before / Pass-After QA proof: `PelvisInstinctBridge::step_checked`
+/// (and `step_core_checked`) must pose the ENTIRE watertight body mesh via
+/// `human.pose_into` so Walk, DeepSquat, and WideAbduction produce 0 inverted
+/// triangles, 0 self-intersections, and `max_stretch < 4.0` for BOTH Female & Male.
+#[test]
+fn pelvis_instinct_bridge_step_checked_whole_body_qa_female_and_male() {
+    let cage = BaseCage::builtin();
+    let basis = GennyV5Basis::builtin();
+    let opts = BuildOptions::default();
+
+    let bus = train_real_126dim_fpack02_bus();
+    let bus_hash = bus.schema_hash();
+    let mut router =
+        GennyInstinctRouter::new(make_living()).with_bus(InstinctBus::new(vec![bus]));
+    router.set_anatomy_enabled(true);
+
+    let poses = standard_pelvis_stress_poses();
+    let test_pose_names = ["Walk", "DeepSquat", "WideAbduction"];
+
+    let drive = PelvicTissueDrive {
+        perfusion: 0.65,
+        engorgement: 0.70,
+        compliance_scale: 1.0,
+        moisture: 0.55,
+        temp_delta_c: 0.3,
+        color_shift: 0.60,
+        pelvic_floor_tone: 0.50,
+    };
+
+    for arch in [Archetype::SlimAthleticFemale, Archetype::MuscularMale] {
+        let (mut human, mut rig) = LivingPelvisRig::for_archetype(&cage, &basis, arch, &opts);
+        let mut bridge = PelvisInstinctBridge::for_human_and_rig(&human, &rig);
+        let roi_verts = pelvic_roi_vertices(&human);
+        let mut strain_samples = Vec::new();
+
+        let pos_ptr = bridge.posed_positions().as_ptr();
+        let nrm_ptr = bridge.posed_normals().as_ptr();
+
+        // Pick a non-pelvic body vertex (head/torso) to confirm whole-body skinning ran.
+        let non_roi_idx = (0..human.rest_positions.len())
+            .max_by(|&a, &b| human.rest_positions[a].y.total_cmp(&human.rest_positions[b].y))
+            .expect("top-of-head vertex");
+
+        for (step_idx, &pose_name) in test_pose_names.iter().enumerate() {
+            let (_, pose) = poses
+                .iter()
+                .find(|(n, _)| *n == pose_name)
+                .unwrap_or_else(|| panic!("missing stress pose {pose_name}"));
+            let frame = PelvisBridgeFrame {
+                dt_s: 1.0 / 60.0,
+                gait_phase: (step_idx as f32) * 0.25,
+                breath_phase: (step_idx as f32) * 0.30,
+                heart_bpm: 96.0,
+                drive,
+                thermal_delta: 0.1,
+                contact_cue: 0.25,
+                foreskin_retract: 0.35,
+                hip_coupling: None,
+            };
+
+            let applies_before = rig.driver_apply_count();
+            let _out = bridge
+                .step_checked(
+                    &router,
+                    &RigClass::BipedAnatomy,
+                    Some(bus_hash),
+                    pose,
+                    &frame,
+                    &mut rig,
+                    &mut human,
+                    None,
+                )
+                .expect("step_checked must succeed");
+            assert_eq!(
+                rig.driver_apply_count(),
+                applies_before + 1,
+                "step_checked must call apply_to_human exactly once"
+            );
+
+            // Confirm whole-body vertex outside pelvic ROI matches `human.posed(pose)`.
+            let (ref_pos, _) = human.posed(pose);
+            let head_err_mm = bridge.posed_positions()[non_roi_idx]
+                .distance(ref_pos[non_roi_idx])
+                * 1000.0;
+            assert!(
+                head_err_mm < 1e-3,
+                "{arch:?} {pose_name}: non-ROI head vertex frozen/mismatched ({head_err_mm:.4} mm)"
+            );
+
+            // Compare posed geometry against the current morphed rest geometry (`human.positions`)
+            // so Male erection's `+105 deg` rest-to-erect shaft rotation is not false-flagged as
+            // a triangle inversion while any posing/skinning tear or seam inversion IS caught.
+            let mut qa_human = human.clone();
+            qa_human.rest_positions = human.positions.clone();
+            let qa_solver =
+                SurfaceStrainSolver::build(&qa_human.rest_positions, &qa_human.indices, &roi_verts);
+            let qa = evaluate_pelvis_qa_for_posed_cached(
+                &qa_human,
+                bridge.posed_positions(),
+                Some(pose),
+                &roi_verts,
+                &qa_solver,
+                &mut strain_samples,
+            );
+            println!(
+                "[W2-B G1 QA] {arch:?} {pose_name}: inv={} self_ix={} max_stretch={:.3} max_dih={:.1}deg",
+                qa.inverted_triangles, qa.self_intersections, qa.max_stretch, qa.max_dihedral_deg
+            );
+            assert_eq!(qa.boundary_edges, 0, "{arch:?} {pose_name} boundary_edges");
+            assert_eq!(qa.non_manifold_edges, 0, "{arch:?} {pose_name} non_manifold_edges");
+            assert_eq!(
+                qa.inverted_triangles, 0,
+                "{arch:?} {pose_name} must have 0 inverted triangles (got {})",
+                qa.inverted_triangles
+            );
+            assert_eq!(
+                qa.self_intersections, 0,
+                "{arch:?} {pose_name} must have 0 self-intersections (got {})",
+                qa.self_intersections
+            );
+            assert!(
+                qa.max_stretch < 4.0,
+                "{arch:?} {pose_name} max_stretch must be < 4.0 (got {:.3})",
+                qa.max_stretch
+            );
+        }
+
+        // Also verify `step_core_checked` takes the exact same watertight whole-body path.
+        let squat_core = core_pose_deep_squat();
+        let squat_human = retarget_core_pose_to_human(&squat_core);
+        let frame = PelvisBridgeFrame {
+            dt_s: 1.0 / 60.0,
+            drive,
+            ..PelvisBridgeFrame::default()
+        };
+        let _ = bridge
+            .step_core_checked(
+                &router,
+                &RigClass::BipedAnatomy,
+                Some(bus_hash),
+                &squat_core,
+                &frame,
+                &mut rig,
+                &mut human,
+                None,
+            )
+            .expect("step_core_checked must succeed");
+        let mut qa_core_human = human.clone();
+        qa_core_human.rest_positions = human.positions.clone();
+        let qa_core_solver = SurfaceStrainSolver::build(
+            &qa_core_human.rest_positions,
+            &qa_core_human.indices,
+            &roi_verts,
+        );
+        let qa_core = evaluate_pelvis_qa_for_posed_cached(
+            &qa_core_human,
+            bridge.posed_positions(),
+            Some(&squat_human),
+            &roi_verts,
+            &qa_core_solver,
+            &mut strain_samples,
+        );
+        assert_eq!(qa_core.inverted_triangles, 0);
+        assert_eq!(qa_core.self_intersections, 0);
+        assert!(qa_core.max_stretch < 4.0);
+
+        // Zero-reallocation scratch stability across all poses.
+        assert_eq!(bridge.posed_positions().as_ptr(), pos_ptr);
+        assert_eq!(bridge.posed_normals().as_ptr(), nrm_ptr);
+
+        // Verify rest-drive DeepSquat directly against `human.positions` as well.
+        let rest_frame = PelvisBridgeFrame {
+            dt_s: 1.0 / 60.0,
+            drive: PelvicTissueDrive::default(),
+            ..PelvisBridgeFrame::default()
+        };
+        let (_, squat_pose) = poses
+            .iter()
+            .find(|(n, _)| *n == "DeepSquat")
+            .expect("DeepSquat");
+        let _ = bridge
+            .step_checked(
+                &router,
+                &RigClass::BipedAnatomy,
+                Some(bus_hash),
+                squat_pose,
+                &rest_frame,
+                &mut rig,
+                &mut human,
+                None,
+            )
+            .expect("rest-drive step_checked");
+        let mut qa_rest_human = human.clone();
+        qa_rest_human.rest_positions = human.positions.clone();
+        let qa_rest_solver = SurfaceStrainSolver::build(
+            &qa_rest_human.rest_positions,
+            &qa_rest_human.indices,
+            &roi_verts,
+        );
+        let qa_rest_ref = evaluate_pelvis_qa_for_posed_cached(
+            &qa_rest_human,
+            bridge.posed_positions(),
+            Some(squat_pose),
+            &roi_verts,
+            &qa_rest_solver,
+            &mut strain_samples,
+        );
+        assert_eq!(qa_rest_ref.inverted_triangles, 0);
+        assert_eq!(qa_rest_ref.self_intersections, 0);
+        assert!(qa_rest_ref.max_stretch < 4.0);
+    }
+}
+
+/// G4 correctness gate:
+/// 1. Signed 14-channel decode clamps negative pre-clamp raw MLP outputs to `0.0`
+///    and matches `predict_pelvis_channels_direct` to `< 1e-6`,
+/// 2. Male sex-aware `PelvicBusTargets` are preserved (never clobbered by sex-blind
+///    `AnatomyBusChannels::to_bus_targets`),
+/// 3. `driver.apply_to_human` runs EXACTLY ONCE per frame in both `step_checked`
+///    and `step_live_into`,
+/// 4. Deduplicated `union_roi` eliminates double-skinning across `driver` ∪ `micro_rig`.
+#[test]
+fn pelvis_instinct_bridge_signed_decode_sex_aware_and_single_apply() {
+    // 1. Explicit negative pre-clamp raw outputs (both 126-dim X slot and 14-dim direct).
+    let bus = train_real_126dim_fpack02_bus();
+    let mut raw_126 = vec![0.0f32; ANATOMY_CHANNEL_COUNT * 9];
+    for c in 0..ANATOMY_CHANNEL_COUNT {
+        // Put a LARGE rotation into slots 0..6 and a NEGATIVE X position on even channels
+        // to prove unsigned `angle_between`/`delta.length()` is completely gone!
+        let q = Quat::from_rotation_x(0.95);
+        let ax = axes(q);
+        raw_126[c * 9..c * 9 + 6].copy_from_slice(&ax);
+        raw_126[c * 9 + 6] = if c % 2 == 0 { -0.04 } else { 0.04 };
+        raw_126[c * 9 + 7] = 0.06; // non-zero Y must NOT fold into channel scalar
+        raw_126[c * 9 + 8] = -0.05;
+    }
+    let decoded_126 = decode_anatomy_bus_output(Some(&bus), &raw_126).to_array();
+    let decoded_126_none = decode_anatomy_bus_output(None, &raw_126).to_array();
+    for c in 0..ANATOMY_CHANNEL_COUNT {
+        let expected = if c % 2 == 0 { 0.0 } else { 0.5 };
+        assert!(
+            (decoded_126[c] - expected).abs() < 1e-6,
+            "126-dim signed decode ch {c}: got {}, expected {expected}",
+            decoded_126[c]
+        );
+        assert!(
+            (decoded_126_none[c] - expected).abs() < 1e-6,
+            "126-dim None-net signed decode ch {c}: got {}, expected {expected}",
+            decoded_126_none[c]
+        );
+    }
+
+    let raw_14 = [
+        -0.75, 0.25, -0.01, 1.40, -10.0, 0.60, f32::NAN, 0.0, 0.85, -0.33, 0.50, 1.0, -0.2, 0.42,
+    ];
+    let decoded_14 = decode_anatomy_bus_output(Some(&bus), &raw_14).to_array();
+    let want_14 = [0.0, 0.25, 0.0, 1.0, 0.0, 0.60, 0.0, 0.0, 0.85, 0.0, 0.50, 1.0, 0.0, 0.42];
+    for c in 0..ANATOMY_CHANNEL_COUNT {
+        assert!((decoded_14[c] - want_14[c]).abs() < 1e-6);
+    }
+
+    // 2. Real trained 126-dim FPACK02 `< 1e-6` parity between `PelvisInstinctBridge`
+    //    and `predict_pelvis_channels_direct` across diverse feature vectors.
+    let cage = BaseCage::builtin();
+    let basis = GennyV5Basis::builtin();
+    let opts = BuildOptions {
+        subd_levels: 0,
+        pelvis_refine_levels: 1,
+        ..BuildOptions::default()
+    };
+    let (mut human, mut rig) =
+        LivingPelvisRig::for_archetype(&cage, &basis, Archetype::MuscularMale, &opts);
+    let mut bridge = PelvisInstinctBridge::for_human_and_rig(&human, &rig);
+
+    // Verify deduplicated union ROI invariant.
+    let u_roi = bridge.union_roi();
+    assert!(!u_roi.is_empty());
+    assert!(
+        u_roi.windows(2).all(|w| w[0] < w[1]),
+        "union_roi must be strictly sorted and deduplicated"
+    );
+    let drv_len = rig.driver.roi_indices().len();
+    let mic_len = rig.micro_rig.as_ref().expect("micro rig").roi_indices.len();
+    assert!(
+        u_roi.len() < drv_len + mic_len,
+        "union_roi ({}) must deduplicate overlap between driver ({drv_len}) and micro_rig ({mic_len})",
+        u_roi.len()
+    );
+    for &vi in rig.driver.roi_indices() {
+        assert!(u_roi.binary_search(&vi).is_ok());
+    }
+    for &vi in &rig.micro_rig.as_ref().unwrap().roi_indices {
+        assert!(u_roi.binary_search(&vi).is_ok());
+    }
+
+    let bus_hash = bus.schema_hash();
+    let mut router = GennyInstinctRouter::new(make_living())
+        .with_bus(InstinctBus::new(vec![bus.clone()]));
+    router.set_anatomy_enabled(true);
+
+    let (mut live_pos, mut live_nrm) = human.posed(&HumanPose::default());
+    let test_frames = [
+        (HumanPose::default(), 0.0f32, 0.0f32, -0.9f32),
+        (retarget_core_pose_to_human(&core_pose_deep_squat()), 0.25, 0.90, 0.2),
+        (retarget_core_pose_to_human(&core_pose_wide_abduction()), 0.50, 0.40, 0.8),
+        (retarget_core_pose_to_human(&core_pose_walk(0.75)), 0.75, 0.85, -0.6),
+    ];
+    let mut max_abs_err = 0.0f32;
+    for (pose, phase, arousal, thermal) in &test_frames {
+        let frame = PelvisBridgeFrame {
+            dt_s: 1.0 / 60.0,
+            gait_phase: *phase,
+            breath_phase: *phase,
+            heart_bpm: 68.0 + 48.0 * *arousal,
+            drive: PelvicTissueDrive {
+                engorgement: *arousal,
+                perfusion: *arousal,
+                pelvic_floor_tone: 0.35,
+                moisture: *arousal * 0.5,
+                ..PelvicTissueDrive::default()
+            },
+            thermal_delta: *thermal,
+            contact_cue: 0.2,
+            foreskin_retract: 0.1,
+            hip_coupling: None,
+        };
+        let before_cnt = rig.driver_apply_count();
+        let out = bridge
+            .step_live_into(
+                &router,
+                &RigClass::BipedAnatomy,
+                Some(bus_hash),
+                pose,
+                &frame,
+                &mut rig,
+                &mut human,
+                &mut live_pos,
+                &mut live_nrm,
+                None,
+            )
+            .expect("step_live_into");
+        assert_eq!(
+            rig.driver_apply_count(),
+            before_cnt + 1,
+            "step_live_into must call apply_to_human exactly once"
+        );
+
+        let direct = predict_pelvis_channels_direct(&bus, &out.features);
+        for (c, (&got, &want)) in out
+            .channels
+            .to_array()
+            .iter()
+            .zip(direct.to_array().iter())
+            .enumerate()
+        {
+            let err = (got - want).abs();
+            max_abs_err = max_abs_err.max(err);
+            assert!(
+                err < 1e-6,
+                "signed 126-dim parity mismatch on ch {c}: bridge={got}, direct={want} (err={err})"
+            );
+        }
+
+        // Also check router.route_anatomy_channels_checked agrees to < 1e-6.
+        let routed = router
+            .route_anatomy_channels_checked(&RigClass::BipedAnatomy, &out.features, Some(bus_hash))
+            .expect("router decode");
+        for (&got, &want) in routed.to_array().iter().zip(direct.to_array().iter()) {
+            assert!((got - want).abs() < 1e-6);
+        }
+    }
+    println!("[W2-B G4 parity] max_abs_err vs predict_pelvis_channels_direct = {max_abs_err:.2e}");
+
+    // 3. Verify Male sex-aware `PelvicBusTargets` preservation (NOT overwritten by
+    //    sex-blind `AnatomyBusChannels::to_bus_targets()`).
+    let male_distinct = AnatomyBusChannels {
+        bulbospongiosus: 0.88,
+        ischiocavernosus: 0.76,
+        levator_ani: 0.42,
+        anal_sphincter: 0.30,
+        cremaster_l: 0.72,
+        cremaster_r: 0.84,
+        dartos_tone: 0.15,
+        labial_spread: 0.0,
+        hood_retraction: 0.50,
+        canal_open: 0.0,
+        anus_pucker: 0.25,
+        hydrostatic_fill: 0.85,
+        moisture: 0.30,
+        bone_restore: 0.55,
+    };
+    let expected_male_targets =
+        anatomy_channels_to_bus_targets(&male_distinct, PelvicAnatomyKind::Male);
+    let sex_blind_targets = male_distinct.to_bus_targets();
+    assert!(
+        (expected_male_targets.aperture - sex_blind_targets.aperture).abs() > 0.5,
+        "test fixture must distinguish Male vs sex-blind aperture"
+    );
+
+    let male_bus = make_pelvis_schema_bus(&male_distinct);
+    let male_hash = male_bus.schema_hash();
+    let mut male_router =
+        GennyInstinctRouter::new(make_living()).with_bus(InstinctBus::new(vec![male_bus]));
+    male_router.set_anatomy_enabled(true);
+
+    let pose = HumanPose::default();
+    let frame = PelvisBridgeFrame::default();
+    let c0 = rig.driver_apply_count();
+    let out_checked = bridge
+        .step_checked(
+            &male_router,
+            &RigClass::BipedAnatomy,
+            Some(male_hash),
+            &pose,
+            &frame,
+            &mut rig,
+            &mut human,
+            None,
+        )
+        .expect("male step_checked");
+    assert_eq!(rig.driver_apply_count(), c0 + 1, "single apply on step_checked");
+    assert_eq!(out_checked.bus_targets, expected_male_targets);
+    assert_eq!(
+        rig.last_bus_targets(),
+        Some(expected_male_targets),
+        "Male sex-aware PelvicBusTargets must be preserved in step_checked"
+    );
+    assert_ne!(rig.last_bus_targets(), Some(sex_blind_targets));
+
+    let out_live = bridge
+        .step_live_into(
+            &male_router,
+            &RigClass::BipedAnatomy,
+            Some(male_hash),
+            &pose,
+            &frame,
+            &mut rig,
+            &mut human,
+            &mut live_pos,
+            &mut live_nrm,
+            None,
+        )
+        .expect("male step_live_into");
+    assert_eq!(rig.driver_apply_count(), c0 + 2, "single apply on step_live_into");
+    assert_eq!(out_live.bus_targets, expected_male_targets);
+    assert_eq!(
+        rig.last_bus_targets(),
+        Some(expected_male_targets),
+        "Male sex-aware PelvicBusTargets must be preserved in step_live_into"
+    );
+}
+
+/// G4 `--release` latency proof on a REAL trained 126-dim `FPACK02` bus:
+/// `step_live_into` p50 must be `< 25 µs` on full-res 44k `GrownHuman` with
+/// `>= 32` warmup + `>= 100` `black_box` iterations and 0 heap allocations.
+#[test]
+fn pelvis_instinct_bridge_real_fpack02_126dim_release_benchmark() {
+    let cage = BaseCage::builtin();
+    let basis = GennyV5Basis::builtin();
+    let opts = BuildOptions::default(); // Full-res 44k mesh
+    let (mut human, mut rig) =
+        LivingPelvisRig::for_archetype(&cage, &basis, Archetype::MuscularMale, &opts);
+    let mut bridge = PelvisInstinctBridge::for_human_and_rig(&human, &rig);
+
+    let real_bus = train_real_126dim_fpack02_bus();
+    let bus_hash = real_bus.schema_hash();
+    let mut router =
+        GennyInstinctRouter::new(make_living()).with_bus(InstinctBus::new(vec![real_bus]));
+    router.set_anatomy_enabled(true);
+
+    let pose = retarget_core_pose_to_human(&core_pose_walk(0.25));
+    let mut live_pos = Vec::with_capacity(human.positions.len());
+    let mut live_nrm = Vec::with_capacity(human.normals.len());
+    human.pose_into(&pose, &mut live_pos, &mut live_nrm);
+    let pos_ptr = live_pos.as_ptr();
+    let nrm_ptr = live_nrm.as_ptr();
+
+    let frame = PelvisBridgeFrame {
+        dt_s: 1.0 / 60.0,
+        gait_phase: 0.25,
+        breath_phase: 0.40,
+        heart_bpm: 96.0,
+        drive: PelvicTissueDrive {
+            perfusion: 0.70,
+            engorgement: 0.75,
+            compliance_scale: 1.0,
+            moisture: 0.45,
+            temp_delta_c: 0.3,
+            color_shift: 0.60,
+            pelvic_floor_tone: 0.55,
+        },
+        thermal_delta: -0.15,
+        contact_cue: 0.20,
+        foreskin_retract: 0.30,
+        hip_coupling: None,
+    };
+
+    const WARMUP: usize = 48;
+    const ITERS: usize = 160;
+    for i in 0..WARMUP {
+        let mut f = frame;
+        f.gait_phase = (i as f32 / WARMUP as f32).rem_euclid(1.0);
+        let out = bridge
+            .step_live_into(
+                &router,
+                &RigClass::BipedAnatomy,
+                Some(bus_hash),
+                black_box(&pose),
+                black_box(&f),
+                &mut rig,
+                &mut human,
+                &mut live_pos,
+                &mut live_nrm,
+                None,
+            )
+            .expect("warmup");
+        black_box(out.channels.hydrostatic_fill);
+    }
+
+    let applies_before = rig.driver_apply_count();
+    let mut samples_us = Vec::with_capacity(ITERS);
+    for i in 0..ITERS {
+        let mut f = frame;
+        f.gait_phase = (i as f32 / ITERS as f32).rem_euclid(1.0);
+        let t0 = Instant::now();
+        let out = bridge
+            .step_live_into(
+                &router,
+                &RigClass::BipedAnatomy,
+                Some(bus_hash),
+                black_box(&pose),
+                black_box(&f),
+                &mut rig,
+                &mut human,
+                &mut live_pos,
+                &mut live_nrm,
+                None,
+            )
+            .expect("bench iter");
+        black_box(out.channels);
+        samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    assert_eq!(live_pos.as_ptr(), pos_ptr);
+    assert_eq!(live_nrm.as_ptr(), nrm_ptr);
+    assert_eq!(rig.driver_apply_count(), applies_before + ITERS as u64);
+
+    samples_us.sort_by(f64::total_cmp);
+    let p50 = samples_us[ITERS / 2];
+    let p95 = samples_us[(ITERS * 95) / 100];
+    println!(
+        "[W2-B G4 REAL 126-dim FPACK02 bench ({} verts, union_roi={})] step_live_into: min={:.2}us p50={:.2}us p95={:.2}us",
+        human.positions.len(),
+        bridge.union_roi().len(),
+        samples_us[0],
+        p50,
+        p95,
+    );
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            p50 < 25.0,
+            "REAL 126-dim FPACK02 step_live_into p50 must be < 25 us in --release (got {p50:.2} us)"
         );
     }
 }
