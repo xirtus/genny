@@ -3,10 +3,10 @@
 //! Cleanroom `Wiggy` + `GN_Tools` XPBD soft-tissue solver.
 //!
 //! Pure-Rust, `#![forbid(unsafe_code)]`, zero hot-loop heap allocations.
-//! Uses packed 16-byte `[x, y, z, inv_mass]` flat workspaces, compact
-//! streaming constraint records, and temporally coherent 1D Sweep-and-Prune
-//! (SAP) broadphase so an active 500-vertex pelvic ROI (`4×6`) stays far
-//! below frame budget.
+//! Uses 16-byte SIMD `Vec3A` particle state, build-time pinned-constraint culling,
+//! 32-byte cache-line-aligned pre-baked edge/bend constraints, O(1) pinned-triangle
+//! volume invariants, and principal-axis 1D Sweep-and-Prune (SAP) broadphase so
+//! active 1,480-vertex Male pelvic ROIs stay well under `180 µs`.
 //!
 //! Features:
 //! - Area-weighted vertex masses (`Wiggy Area Mass Weight`), resolution-invariant.
@@ -14,13 +14,13 @@
 //!   rest-relative damping `v_goal = (target - prev_target) / dt`).
 //! - XPBD edge stretch (`α = stretch^2 * 0.01 * L_0 / h^2`) and 3-color
 //!   rotation-invariant isometric opposite-vertex bend (`|p3 - p2| = d_0`,
-//!   zero-`sqrt` normal-strain fast path) with pressure-scaled compliance.
+//!   zero-`sqrt` / zero-`div` normal-strain fast path) with pressure-scaled compliance.
 //! - Open-ended hydrostatic cone volume preservation (`r = max(V_0 / |V|, 0.05)`)
 //!   with persistent `inflation` accumulator (`0.995` leak per substep).
 //! - `Wiggy Squeeze` outward area-compression bulge.
 //! - `Wiggy Self Collision` with `Far-At-Rest` pair mask + 3-ray odd-parity
-//!   `sb_rest_in` mask, 1D SAP broadphase, energy-free depenetration, and
-//!   exponential tangential friction.
+//!   `sb_rest_in` mask, principal-axis 1D SAP broadphase, energy-free depenetration,
+//!   and exponential tangential friction.
 //! - `Wiggy Return Wave` (CFL-safe membrane wave) + 3-slot damped normal ripple
 //!   and 3-slot contact dent with `relax_time_s` decay and `0.2 m/s` closing-speed
 //!   deadzone.
@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-use bevy_math::{Vec3, vec3};
+use bevy_math::{Vec3, Vec3A, vec3};
 
 use crate::anatomy_contracts::{AnatomyPhysicsConfig, AnatomyTelemetry};
 
@@ -48,6 +48,8 @@ const MIN_PRESSURE_RATIO: f32 = 0.05;
 const INFLATION_LEAK_PER_SUBSTEP: f32 = 0.995;
 /// Closing-speed deadzone (m/s) before contact presses emit ripples/dents/waves.
 const PRESS_SPEED_DEADZONE_MPS: f32 = 0.2;
+/// Pin weight threshold treated as infinitely massive (`inv_mass == 0.0`).
+const PIN_RIGID_THRESH: f32 = 1.0 - 1.0e-5;
 /// Fixed number of damped normal ripple slots (`Wave Soft Bodies`).
 pub const RIPPLE_SLOT_COUNT: usize = 3;
 /// Fixed number of spherical contact dent slots (`Wave Soft Bodies`).
@@ -150,6 +152,45 @@ struct BendHinge {
     edge_len: f32,
 }
 
+/// 32-byte L1-aligned pre-baked edge stretch constraint (2 edges per cache line,
+/// zero `fdiv`, zero `fsqrt`, and zero `inv_mass` lookup on the 99.9% normal-strain path).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, Default)]
+struct EdgeHot {
+    a: u32,
+    b: u32,
+    l0_sq: f32,
+    /// `0.5 * inv_l0 * inv_denom`
+    c_err: f32,
+    /// `alpha * inv_denom`
+    c_lam: f32,
+    /// `wa * inv_l0`
+    wa_l: f32,
+    /// `wb * inv_l0`
+    wb_l: f32,
+    /// `1.0 / l0`
+    inv_l0: f32,
+}
+
+/// 32-byte L1-aligned pre-baked opposite-vertex bend constraint (zero `fdiv`,
+/// zero `fsqrt`, zero `w_sum == 0` branch on the 99.9% normal-strain path).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, Default)]
+struct BendHot {
+    a: u32,
+    b: u32,
+    l0_sq: f32,
+    /// `0.5 * inv_l0 * inv_l0 * inv_denom * wa`
+    k_a: f32,
+    /// `0.5 * inv_l0 * inv_l0 * inv_denom * wb`
+    k_b: f32,
+    l0: f32,
+    /// `inv_denom * wa` (extreme-strain fallback)
+    inv_d_wa: f32,
+    /// `inv_denom * wb` (extreme-strain fallback)
+    inv_d_wb: f32,
+}
+
 /// Immutable topology, rest geometry, area weights, 3-color bend hinges, and
 /// precomputed rest-overlap self-collision masks for a soft-tissue ROI.
 #[derive(Clone, Debug)]
@@ -171,13 +212,26 @@ pub struct WiggyXpbdMesh {
     pub volume_sign: f32,
     pub avg_edge_len: f32,
     pub contact_radius: f32,
-    // Compact streaming constraint records.
+    // SIMD rest positions & normals for zero-unpack hot loops.
+    rest_pos_a: Vec<Vec3A>,
+    rest_norm_a: Vec<Vec3A>,
+    // Disjoint sorted vertex lists separating active dynamic vs rigidly pinned verts.
+    dynamic_verts: Vec<u32>,
+    pinned_verts: Vec<u32>,
+    // Active-only triangles (>= 1 dynamic vertex) & fully-pinned triangles (O(1) volume cache).
+    active_tris: Vec<[u32; 3]>,
+    /// `[a_rest, 4.0 * a_rest^2, sqrt(a_rest) * 0.045]` parallel to `active_tris`.
+    active_tri_squeeze: Vec<[f32; 3]>,
+    pinned_tris: Vec<[u32; 3]>,
+    // Principal SAP sweep axis (`0 = X, 1 = Y, 2 = Z`) with widest rest AABB span.
+    sap_axis: u8,
+    // Compact streaming constraint records (fully-pinned constraints culled at build time).
     edges: Vec<EdgeConstraint>,
     bends: Vec<BendHinge>,
-    bend_color_bounds: [usize; BEND_COLOR_COUNT + 1],
     // CSR 1-ring adjacency for corrective smooth, membrane wave, and collision exclusion.
     adj_offsets: Vec<usize>,
     adj_neighbors: Vec<u32>,
+    inv_adj_deg: Vec<f32>,
     // Open-addressed sorted-pair hash table of `Far-At-Rest` excluded pairs.
     rest_overlap_keys: Vec<u64>,
     rest_overlap_mask: usize,
@@ -216,6 +270,7 @@ impl WiggyXpbdMesh {
         let mut local_pins = Vec::with_capacity(roi_indices.len());
         let mut global_to_local: HashMap<u32, u32> = HashMap::with_capacity(roi_indices.len());
         let mut rest_pos = Vec::with_capacity(roi_indices.len());
+        let mut rest_pos_a = Vec::with_capacity(roi_indices.len());
 
         for (i, &gidx) in roi_indices.iter().enumerate() {
             let Some(&p) = positions.get(gidx as usize) else {
@@ -229,6 +284,7 @@ impl WiggyXpbdMesh {
             local_roi.push(gidx);
             let p_clean = if p.is_finite() { p } else { Vec3::ZERO };
             rest_pos.push([p_clean.x, p_clean.y, p_clean.z, 0.0]);
+            rest_pos_a.push(Vec3A::from(p_clean));
             let pin = pin_weights
                 .get(i)
                 .copied()
@@ -239,6 +295,16 @@ impl WiggyXpbdMesh {
         }
 
         let n = local_roi.len();
+        let mut dynamic_verts = Vec::with_capacity(n);
+        let mut pinned_verts = Vec::new();
+        for (i, &pin) in local_pins.iter().enumerate() {
+            if pin >= PIN_RIGID_THRESH {
+                pinned_verts.push(i as u32);
+            } else {
+                dynamic_verts.push(i as u32);
+            }
+        }
+
         let mut local_tris = Vec::with_capacity(triangles.len());
         for &tri in triangles {
             let mapped = if is_local {
@@ -267,27 +333,40 @@ impl WiggyXpbdMesh {
             }
         }
 
-        // Area-weighted vertex fractions & rest normals.
+        // Area-weighted vertex fractions, rest normals, rest AABB (for principal SAP axis),
+        // and split active vs fully-pinned triangles.
         let mut tri_rest_area = Vec::with_capacity(local_tris.len());
+        let mut active_tris = Vec::with_capacity(local_tris.len());
+        let mut active_tri_squeeze = Vec::with_capacity(local_tris.len());
+        let mut pinned_tris = Vec::new();
         let mut vert_area = vec![0.0_f32; n];
         let mut rest_norm = vec![[0.0_f32; 4]; n];
 
-        let mut centroid = Vec3::ZERO;
+        let mut centroid = Vec3A::ZERO;
+        let mut bb_min = Vec3A::splat(f32::INFINITY);
+        let mut bb_max = Vec3A::splat(f32::NEG_INFINITY);
         if n > 0 {
-            let inv_n = 1.0 / n as f32;
-            for p in &rest_pos {
-                centroid.x += p[0];
-                centroid.y += p[1];
-                centroid.z += p[2];
+            for &p in &rest_pos_a {
+                centroid += p;
+                bb_min = bb_min.min(p);
+                bb_max = bb_max.max(p);
             }
-            centroid *= inv_n;
+            centroid *= 1.0 / n as f32;
         }
+        let span = if n > 0 { bb_max - bb_min } else { Vec3A::ZERO };
+        let sap_axis = if span.y >= span.x && span.y >= span.z {
+            1_u8
+        } else if span.z >= span.x && span.z >= span.y {
+            2_u8
+        } else {
+            0_u8
+        };
 
         let mut raw_signed_vol = 0.0_f32;
         for &[i0, i1, i2] in &local_tris {
-            let p0 = p4_vec3(rest_pos[i0 as usize]);
-            let p1 = p4_vec3(rest_pos[i1 as usize]);
-            let p2 = p4_vec3(rest_pos[i2 as usize]);
+            let p0 = rest_pos_a[i0 as usize];
+            let p1 = rest_pos_a[i1 as usize];
+            let p2 = rest_pos_a[i2 as usize];
             let cross = (p1 - p0).cross(p2 - p0);
             let area = 0.5 * cross.length();
             tri_rest_area.push(area);
@@ -302,19 +381,32 @@ impl WiggyXpbdMesh {
                 rest_norm[idx][2] += cross.z;
             }
             raw_signed_vol += (p0 - centroid).dot(cross) * (1.0 / 6.0);
+
+            let all_pinned = local_pins[i0 as usize] >= PIN_RIGID_THRESH
+                && local_pins[i1 as usize] >= PIN_RIGID_THRESH
+                && local_pins[i2 as usize] >= PIN_RIGID_THRESH;
+            if all_pinned {
+                pinned_tris.push([i0, i1, i2]);
+            } else {
+                active_tris.push([i0, i1, i2]);
+                active_tri_squeeze.push([area, 4.0 * area * area, area.sqrt() * 0.045]);
+            }
         }
 
         let volume_sign = if raw_signed_vol >= 0.0 { 1.0 } else { -1.0 };
         let rest_volume = raw_signed_vol.abs();
 
+        let mut rest_norm_a = Vec::with_capacity(n);
         for rn in &mut rest_norm {
-            let v = vec3(rn[0], rn[1], rn[2]);
+            let v = Vec3A::new(rn[0], rn[1], rn[2]);
             let len = v.length();
             if len > EPS {
-                let inv = 1.0 / len;
-                *rn = [v.x * inv, v.y * inv, v.z * inv, 0.0];
+                let u = v * (1.0 / len);
+                *rn = [u.x, u.y, u.z, 0.0];
+                rest_norm_a.push(u);
             } else {
                 *rn = [0.0, 1.0, 0.0, 0.0];
+                rest_norm_a.push(Vec3A::Y);
             }
         }
 
@@ -337,10 +429,15 @@ impl WiggyXpbdMesh {
         }
 
         // Single HashMap pass for unique stretch edges + directed dihedral hinges.
+        // Adjacency and `avg_edge_len` include all mesh edges; constraint arrays cull
+        // fully-pinned pairs (`pin >= PIN_RIGID_THRESH` on both endpoints) so hot
+        // substeps never touch rigid collar edges or hinges.
         let mut edge_dir_map: HashMap<u64, (u32, u32, u32, Option<u32>)> =
             HashMap::with_capacity(local_tris.len() * 2);
         let mut edges = Vec::with_capacity(local_tris.len() * 2);
         let mut adj_sets: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut all_edge_len_sum = 0.0_f32;
+        let mut all_edge_count = 0_usize;
 
         for &[i0, i1, i2] in &local_tris {
             for (u, v, opp) in [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)] {
@@ -354,24 +451,28 @@ impl WiggyXpbdMesh {
                         }
                     })
                     .or_insert_with(|| {
-                        let p0 = p4_vec3(rest_pos[lo as usize]);
-                        let p1 = p4_vec3(rest_pos[hi as usize]);
-                        let len = (p1 - p0).length();
+                        let len = (rest_pos_a[hi as usize] - rest_pos_a[lo as usize]).length();
                         if len > EPS {
-                            edges.push(EdgeConstraint {
-                                a: lo,
-                                b: hi,
-                                rest_len: len,
-                            });
+                            all_edge_len_sum += len;
+                            all_edge_count += 1;
                             adj_sets[lo as usize].push(hi);
                             adj_sets[hi as usize].push(lo);
+                            let both_pinned = local_pins[lo as usize] >= PIN_RIGID_THRESH
+                                && local_pins[hi as usize] >= PIN_RIGID_THRESH;
+                            if !both_pinned {
+                                edges.push(EdgeConstraint {
+                                    a: lo,
+                                    b: hi,
+                                    rest_len: len,
+                                });
+                            }
                         }
                         (u, v, opp, None)
                     });
             }
         }
 
-        // Reorder stretch edges into greedy conflict-free waves so consecutive
+        // Reorder active stretch edges into greedy conflict-free waves so consecutive
         // edges share zero vertices (eliminates RAW store-forwarding stalls).
         edges.sort_unstable_by_key(|e| (e.a, e.b));
         let mut edge_color = vec![0_u8; edges.len()];
@@ -392,16 +493,18 @@ impl WiggyXpbdMesh {
         paired_edges.sort_unstable_by_key(|&(c, e)| (c, e.a, e.b));
         let edges: Vec<EdgeConstraint> = paired_edges.into_iter().map(|(_, e)| e).collect();
 
-        // Build rotation-invariant isometric opposite-vertex bend hinges (`|p3 - p2| = d_0`).
+        // Build rotation-invariant isometric opposite-vertex bend hinges (`|p3 - p2| = d_0`),
+        // culling hinges where both opposite vertices are rigidly pinned.
         let mut raw_hinges = Vec::with_capacity(edge_dir_map.len());
         for &(v0, v1, v2, opt_v3) in edge_dir_map.values() {
             let Some(v3) = opt_v3 else { continue };
-            let p0 = p4_vec3(rest_pos[v0 as usize]);
-            let p1 = p4_vec3(rest_pos[v1 as usize]);
-            let p2 = p4_vec3(rest_pos[v2 as usize]);
-            let p3 = p4_vec3(rest_pos[v3 as usize]);
-            let e_len = (p1 - p0).length();
-            let opp_len = (p3 - p2).length();
+            if local_pins[v2 as usize] >= PIN_RIGID_THRESH
+                && local_pins[v3 as usize] >= PIN_RIGID_THRESH
+            {
+                continue;
+            }
+            let e_len = (rest_pos_a[v1 as usize] - rest_pos_a[v0 as usize]).length();
+            let opp_len = (rest_pos_a[v3 as usize] - rest_pos_a[v2 as usize]).length();
             if e_len <= EPS || opp_len <= EPS {
                 continue;
             }
@@ -450,31 +553,31 @@ impl WiggyXpbdMesh {
 
         let total_hinges: usize = color_buckets.iter().map(Vec::len).sum();
         let mut bends = Vec::with_capacity(total_hinges);
-        let mut bend_color_bounds = [0_usize; BEND_COLOR_COUNT + 1];
-        for c in 0..BEND_COLOR_COUNT {
-            color_buckets[c].sort_unstable_by_key(|&(sw, _)| sw);
-            for (_, h) in color_buckets[c].drain(..) {
+        for bucket in &mut color_buckets {
+            bucket.sort_unstable_by_key(|&(sw, _)| sw);
+            for (_, h) in bucket.drain(..) {
                 bends.push(h);
             }
-            bend_color_bounds[c + 1] = bends.len();
         }
 
-        // CSR 1-ring adjacency (sorted & deduped).
+        // CSR 1-ring adjacency (sorted & deduped) + precomputed reciprocal degree.
         let mut adj_offsets = Vec::with_capacity(n + 1);
-        let mut adj_neighbors = Vec::with_capacity(edges.len() * 2);
+        let mut adj_neighbors = Vec::with_capacity(all_edge_count * 2);
+        let mut inv_adj_deg = Vec::with_capacity(n);
         adj_offsets.push(0);
         for mut nbrs in adj_sets {
             nbrs.sort_unstable();
             nbrs.dedup();
+            let deg = nbrs.len();
+            inv_adj_deg.push(if deg > 0 { 1.0 / deg as f32 } else { 0.0 });
             adj_neighbors.extend_from_slice(&nbrs);
             adj_offsets.push(adj_neighbors.len());
         }
 
-        let avg_edge_len = if edges.is_empty() {
+        let avg_edge_len = if all_edge_count == 0 {
             0.01
         } else {
-            let sum: f32 = edges.iter().map(|e| e.rest_len).sum();
-            (sum / edges.len() as f32).max(1.0e-4)
+            (all_edge_len_sum / all_edge_count as f32).max(1.0e-4)
         };
         let contact_radius = (avg_edge_len * 0.42).clamp(0.001, 0.015);
 
@@ -501,11 +604,19 @@ impl WiggyXpbdMesh {
             volume_sign,
             avg_edge_len,
             contact_radius,
+            rest_pos_a,
+            rest_norm_a,
+            dynamic_verts,
+            pinned_verts,
+            active_tris,
+            active_tri_squeeze,
+            pinned_tris,
+            sap_axis,
             edges,
             bends,
-            bend_color_bounds,
             adj_offsets,
             adj_neighbors,
+            inv_adj_deg,
             rest_overlap_keys,
             rest_overlap_mask,
             sb_rest_in,
@@ -539,7 +650,8 @@ impl WiggyXpbdMesh {
     pub fn are_adjacent(&self, a: u32, b: u32) -> bool {
         let start = self.adj_offsets[a as usize];
         let end = self.adj_offsets[a as usize + 1];
-        self.adj_neighbors[start..end].binary_search(&b).is_ok()
+        // Typical mesh vertex valence is 4..8: linear scan avoids binary-search mispredicts.
+        self.adj_neighbors[start..end].contains(&b)
     }
 
     #[inline]
@@ -576,24 +688,42 @@ struct SelfContact {
 pub struct WiggyXpbdSolver {
     mesh: WiggyXpbdMesh,
     config: AnatomyPhysicsConfig,
-    // Packed 16-byte SoA/AoSoA particle state (`pos_w[i] = [x, y, z, inv_mass]`).
-    pos_w: Vec<[f32; 4]>,
-    prev_p: Vec<[f32; 4]>,
-    vel: Vec<[f32; 4]>,
-    prev_t: Vec<[f32; 4]>,
+    // 16-byte SIMD particle state (`Vec3A`) + separate read-only `inv_mass`.
+    pos: Vec<Vec3A>,
+    inv_mass: Vec<f32>,
+    prev_p: Vec<Vec3A>,
+    vel: Vec<Vec3A>,
+    prev_t: Vec<Vec3A>,
+    cur_t: Vec<Vec3A>,
     mass: Vec<f32>,
-    // Preallocated XPBD constraint multipliers & scratch arrays.
+    // Preallocated XPBD constraint multipliers & 32-byte pre-baked constraint caches.
     edge_lambda: Vec<f32>,
-    /// Packed `[alpha, inv_denom, l0_sq, inv_l0]` per edge, refreshed only when `alpha` or mass changes.
-    edge_params: Vec<[f32; 4]>,
+    edge_hot: Vec<EdgeHot>,
     cached_edge_alpha_scale: f32,
-    cached_mass_kg: f32,
-    vol_g: Vec<[f32; 3]>,
-    norm: Vec<[f32; 3]>,
-    sqz: Vec<[f32; 3]>,
-    // Delta-only corrective smooth ping-pong scratch.
-    delta_a: Vec<[f32; 3]>,
-    delta_b: Vec<[f32; 3]>,
+    cached_edge_mass_kg: f32,
+    bend_hot: Vec<BendHot>,
+    cached_bend_alpha_eff: f32,
+    cached_bend_mass_kg: f32,
+    // Precomputed `[c_v, c_g, c_t]` implicit predict coefficients parallel to `mesh.dynamic_verts`.
+    dyn_predict: Vec<[f32; 3]>,
+    cached_pred_s: f32,
+    cached_pred_drag: f32,
+    cached_pred_h: f32,
+    cached_pred_mass: f32,
+    // O(1) pinned-geometry caches for centroid, volume, and AABB.
+    pinned_pos_sum: Vec3A,
+    pinned_vol_const: f32,
+    pinned_vol_area_vec: Vec3A,
+    pinned_aabb_min: Vec3A,
+    pinned_aabb_max: Vec3A,
+    pinned_cache_valid: bool,
+    // Preallocated scratch arrays.
+    vol_g: Vec<Vec3A>,
+    norm: Vec<Vec3A>,
+    sqz: Vec<Vec3A>,
+    // Delta-only corrective smooth ping-pong scratch (pinned verts stay `Vec3A::ZERO`).
+    delta_a: Vec<Vec3A>,
+    delta_b: Vec<Vec3A>,
     // Membrane wave field (`Wiggy Return Wave`).
     wave_u: Vec<f32>,
     wave_v: Vec<f32>,
@@ -607,10 +737,13 @@ pub struct WiggyXpbdSolver {
     // Preallocated 1D Sweep-and-Prune (SAP) broadphase arrays (zero alloc).
     sap_order: Vec<u32>,
     sap_x: Vec<f32>,
-    /// Contiguous `[x, y, z, inv_mass]` copy sorted in `sap_order` for L1-resident sweeps.
+    /// Contiguous `[axis0, axis1, axis2, inv_mass]` sorted in `sap_order` for L1-resident sweeps.
     sap_pos: Vec<[f32; 4]>,
-    /// Per-vertex flag (`1` when `|pos - rest| > 0.125 * contact_radius`), for exact SAP pruning.
+    /// Per-vertex moved flag indexed by vertex id.
     sap_moved: Vec<u8>,
+    /// Packed `[moved | (rest_in<<1) | (dynamic<<2)]` sorted in `sap_order` for linear scans.
+    sap_flags: Vec<u8>,
+    sap_sorted_axis: u8,
     contacts: Vec<SelfContact>,
     // Cached telemetry / diagnostics.
     current_volume: f32,
@@ -630,25 +763,46 @@ impl WiggyXpbdSolver {
         let n = mesh.vertex_count;
         let max_contacts = (n * 4).max(16);
         let sap_order: Vec<u32> = (0..n as u32).collect();
-        let sap_x: Vec<f32> = mesh.rest_pos.iter().map(|p| p[0]).collect();
-        let sap_pos: Vec<[f32; 4]> = mesh.rest_pos.clone();
+        let sap_x: Vec<f32> = vec![0.0; n];
+        let sap_pos: Vec<[f32; 4]> = vec![[0.0; 4]; n];
         let sap_moved: Vec<u8> = vec![0_u8; n];
+        let sap_flags: Vec<u8> = vec![0_u8; n];
+        let sap_axis = mesh.sap_axis;
+        let n_edges = mesh.edges.len();
+        let n_bends = mesh.bends.len();
+        let n_dyn = mesh.dynamic_verts.len();
 
         let mut solver = Self {
-            pos_w: mesh.rest_pos.clone(),
-            prev_p: mesh.rest_pos.clone(),
-            vel: vec![[0.0; 4]; n],
-            prev_t: mesh.rest_pos.clone(),
+            pos: mesh.rest_pos_a.clone(),
+            inv_mass: vec![0.0; n],
+            prev_p: mesh.rest_pos_a.clone(),
+            vel: vec![Vec3A::ZERO; n],
+            prev_t: mesh.rest_pos_a.clone(),
+            cur_t: mesh.rest_pos_a.clone(),
             mass: vec![0.0; n],
-            edge_lambda: vec![0.0; mesh.edges.len()],
-            edge_params: vec![[0.0; 4]; mesh.edges.len()],
+            edge_lambda: vec![0.0; n_edges],
+            edge_hot: vec![EdgeHot::default(); n_edges],
             cached_edge_alpha_scale: -1.0,
-            cached_mass_kg: -1.0,
-            vol_g: vec![[0.0; 3]; n],
-            norm: mesh.rest_norm.iter().map(|r| [r[0], r[1], r[2]]).collect(),
-            sqz: vec![[0.0; 3]; n],
-            delta_a: vec![[0.0; 3]; n],
-            delta_b: vec![[0.0; 3]; n],
+            cached_edge_mass_kg: -1.0,
+            bend_hot: vec![BendHot::default(); n_bends],
+            cached_bend_alpha_eff: -1.0,
+            cached_bend_mass_kg: -1.0,
+            dyn_predict: vec![[0.0; 3]; n_dyn],
+            cached_pred_s: -1.0,
+            cached_pred_drag: -1.0,
+            cached_pred_h: -1.0,
+            cached_pred_mass: -1.0,
+            pinned_pos_sum: Vec3A::ZERO,
+            pinned_vol_const: 0.0,
+            pinned_vol_area_vec: Vec3A::ZERO,
+            pinned_aabb_min: Vec3A::splat(f32::INFINITY),
+            pinned_aabb_max: Vec3A::splat(f32::NEG_INFINITY),
+            pinned_cache_valid: false,
+            vol_g: vec![Vec3A::ZERO; n],
+            norm: mesh.rest_norm_a.clone(),
+            sqz: vec![Vec3A::ZERO; n],
+            delta_a: vec![Vec3A::ZERO; n],
+            delta_b: vec![Vec3A::ZERO; n],
             wave_u: vec![0.0; n],
             wave_v: vec![0.0; n],
             wave_next: vec![0.0; n],
@@ -660,6 +814,8 @@ impl WiggyXpbdSolver {
             sap_x,
             sap_pos,
             sap_moved,
+            sap_flags,
+            sap_sorted_axis: sap_axis,
             contacts: Vec::with_capacity(max_contacts),
             current_volume: mesh.rest_volume,
             cached_max_disp_mm: 0.0,
@@ -672,8 +828,9 @@ impl WiggyXpbdSolver {
             config: cfg,
         };
         solver.recompute_masses();
+        solver.recompute_pinned_caches();
         solver.recompute_aabb();
-        solver.sort_sap();
+        solver.sort_sap_axis(sap_axis, false);
         solver
     }
 
@@ -731,7 +888,7 @@ impl WiggyXpbdSolver {
         for i in 0..n {
             let m = (self.config.mass_kg * self.mesh.area_frac[i]).max(1.0e-5);
             self.mass[i] = m;
-            self.pos_w[i][3] = if self.mesh.pin_weights[i] >= 1.0 - 1.0e-5 {
+            self.inv_mass[i] = if self.mesh.pin_weights[i] >= PIN_RIGID_THRESH {
                 0.0
             } else {
                 1.0 / m
@@ -739,17 +896,44 @@ impl WiggyXpbdSolver {
         }
     }
 
+    /// Recomputes O(1) pinned centroid sum, pinned AABB, and exact O(1) pinned-triangle
+    /// volume invariants `(A, B)` where `V_pinned(c) = A - c · B`.
+    fn recompute_pinned_caches(&mut self) {
+        let mut p_sum = Vec3A::ZERO;
+        let mut bb_min = Vec3A::splat(f32::INFINITY);
+        let mut bb_max = Vec3A::splat(f32::NEG_INFINITY);
+        for &vi in &self.mesh.pinned_verts {
+            let p = self.pos[vi as usize];
+            p_sum += p;
+            bb_min = bb_min.min(p);
+            bb_max = bb_max.max(p);
+        }
+        self.pinned_pos_sum = p_sum;
+        self.pinned_aabb_min = bb_min;
+        self.pinned_aabb_max = bb_max;
+
+        let v_scale = self.mesh.volume_sign * (1.0 / 6.0);
+        let mut vol_c = 0.0_f32;
+        let mut area_v = Vec3A::ZERO;
+        for &[i0, i1, i2] in &self.mesh.pinned_tris {
+            let p0 = self.pos[i0 as usize];
+            let p1 = self.pos[i1 as usize];
+            let p2 = self.pos[i2 as usize];
+            vol_c += p0.dot(p1.cross(p2));
+            area_v += (p1 - p0).cross(p2 - p0);
+        }
+        self.pinned_vol_const = vol_c * v_scale;
+        self.pinned_vol_area_vec = area_v * v_scale;
+        self.pinned_cache_valid = true;
+    }
+
     /// Resets all particle state, velocities, waves, ripples, dents, and inflation to rest.
     pub fn reset_to_rest(&mut self) {
-        for i in 0..self.mesh.vertex_count {
-            let r = self.mesh.rest_pos[i];
-            self.pos_w[i][0] = r[0];
-            self.pos_w[i][1] = r[1];
-            self.pos_w[i][2] = r[2];
-            self.prev_p[i] = r;
-            self.prev_t[i] = r;
-        }
-        self.vel.fill([0.0; 4]);
+        self.pos.copy_from_slice(&self.mesh.rest_pos_a);
+        self.prev_p.copy_from_slice(&self.mesh.rest_pos_a);
+        self.prev_t.copy_from_slice(&self.mesh.rest_pos_a);
+        self.cur_t.copy_from_slice(&self.mesh.rest_pos_a);
+        self.vel.fill(Vec3A::ZERO);
         self.wave_u.fill(0.0);
         self.wave_v.fill(0.0);
         self.has_membrane_wave = false;
@@ -761,18 +945,20 @@ impl WiggyXpbdSolver {
         self.last_reset_count = 0;
         self.prev_targets_initialized = true;
         self.sleeping = true;
+        self.recompute_pinned_caches();
         self.recompute_aabb();
-        self.sort_sap();
+        self.sort_sap_axis(self.mesh.sap_axis, false);
     }
 
     /// Directly sets a particle's position and velocity (useful for perturbation
     /// and NaN/Inf self-recovery testing).
     pub fn inject_vertex_state(&mut self, idx: usize, pos: Vec3, vel: Vec3) {
         if idx < self.mesh.vertex_count {
-            self.pos_w[idx][0] = pos.x;
-            self.pos_w[idx][1] = pos.y;
-            self.pos_w[idx][2] = pos.z;
-            self.vel[idx] = [vel.x, vel.y, vel.z, 0.0];
+            self.pos[idx] = Vec3A::from(pos);
+            self.vel[idx] = Vec3A::from(vel);
+            if self.inv_mass[idx] == 0.0 {
+                self.pinned_cache_valid = false;
+            }
             self.sleeping = false;
         }
     }
@@ -784,26 +970,20 @@ impl WiggyXpbdSolver {
         }
         let r = radius.max(1.0e-4);
         let inv_r2 = 1.0 / (r * r);
+        let max_d2 = r * r * 9.0;
         let mag = impulse_mps.length();
-        for i in 0..self.mesh.vertex_count {
-            let pw = self.pos_w[i];
-            if pw[3] == 0.0 {
-                continue;
-            }
-            let dx = pw[0] - center.x;
-            let dy = pw[1] - center.y;
-            let dz = pw[2] - center.z;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < r * r * 9.0 {
+        let c = Vec3A::from(center);
+        let imp = Vec3A::from(impulse_mps);
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            let d2 = (self.pos[i] - c).length_squared();
+            if d2 < max_d2 {
                 let w = (-d2 * inv_r2).exp();
-                self.vel[i][0] += impulse_mps.x * w;
-                self.vel[i][1] += impulse_mps.y * w;
-                self.vel[i][2] += impulse_mps.z * w;
-                let nm = self.norm[i];
-                let vn = (impulse_mps.x * nm[0] + impulse_mps.y * nm[1] + impulse_mps.z * nm[2]) * w;
+                self.vel[i] += imp * w;
+                let vn = imp.dot(self.norm[i]) * w;
                 if mag * w > PRESS_SPEED_DEADZONE_MPS {
-                    self.wave_v[i] = (self.wave_v[i] + vn * 0.08 * self.config.ripple_amp)
-                        .clamp(-2.0, 2.0);
+                    self.wave_v[i] =
+                        (self.wave_v[i] + vn * 0.08 * self.config.ripple_amp).clamp(-2.0, 2.0);
                     self.has_membrane_wave = true;
                 }
             }
@@ -875,13 +1055,13 @@ impl WiggyXpbdSolver {
     #[inline]
     #[must_use]
     pub fn position(&self, idx: usize) -> Vec3 {
-        p4_vec3(self.pos_w[idx])
+        Vec3::from(self.pos[idx])
     }
 
     #[inline]
     #[must_use]
     pub fn velocity(&self, idx: usize) -> Vec3 {
-        p4_vec3(self.vel[idx])
+        Vec3::from(self.vel[idx])
     }
 
     #[inline]
@@ -893,7 +1073,7 @@ impl WiggyXpbdSolver {
     #[inline]
     #[must_use]
     pub fn vertex_inv_mass(&self, idx: usize) -> f32 {
-        self.pos_w[idx][3]
+        self.inv_mass[idx]
     }
 
     #[inline]
@@ -942,7 +1122,7 @@ impl WiggyXpbdSolver {
     pub fn apply_to_host_into(&self, host_positions: &mut [Vec3]) {
         for (i, &gidx) in self.mesh.roi_indices.iter().enumerate() {
             if let Some(slot) = host_positions.get_mut(gidx as usize) {
-                *slot = p4_vec3(self.pos_w[i]);
+                *slot = Vec3::from(self.pos[i]);
             }
         }
     }
@@ -954,7 +1134,12 @@ impl WiggyXpbdSolver {
         input: WiggyStepInput<'_>,
         out_positions: &mut [Vec3],
     ) -> AnatomyTelemetry {
-        self.step_with_schedule(input, self.config.substeps, self.config.solver_passes, out_positions)
+        self.step_with_schedule(
+            input,
+            self.config.substeps,
+            self.config.solver_passes,
+            out_positions,
+        )
     }
 
     fn step_with_schedule(
@@ -980,8 +1165,10 @@ impl WiggyXpbdSolver {
             return self.build_telemetry_cached(true);
         };
         let inv_dt = 1.0 / dt;
+        let inv_dt_sq = inv_dt * inv_dt;
 
-        // 1. Pre-step NaN / Inf / teleport guard + idle scan in one tight L1 pass.
+        // 1. Pre-step target sanitization (`cur_t`), NaN/Inf/teleport guard, and idle scan
+        //    in a single L1 pass (eliminates 7 redundant `is_finite()` target passes later).
         let max_dist = self.config.max_distance_m;
         let max_reach = max_dist * 4.0;
         let max_reach_sq = max_reach * max_reach;
@@ -992,41 +1179,40 @@ impl WiggyXpbdSolver {
         let mut max_target_speed_sq = 0.0_f32;
         let mut max_vel_sq = 0.0_f32;
         let mut max_disp_sq = 0.0_f32;
+        let mut pinned_moved = false;
         let prev_init = self.prev_targets_initialized;
 
         for i in 0..n {
             let t_raw = input.targets[i];
-            let r = self.mesh.rest_pos[i];
-            let (tx, ty, tz) = if t_raw.is_finite() {
-                (t_raw.x, t_raw.y, t_raw.z)
+            let t = if t_raw.is_finite() {
+                Vec3A::from(t_raw)
             } else {
                 resets += 1;
-                (r[0], r[1], r[2])
+                self.mesh.rest_pos_a[i]
             };
+            self.cur_t[i] = t;
 
-            let pw = self.pos_w[i];
-            let vv = self.vel[i];
-            let dtx = pw[0] - tx;
-            let dty = pw[1] - ty;
-            let dtz = pw[2] - tz;
-            let d_sq = dtx * dtx + dty * dty + dtz * dtz;
-            let state_ok = pw[0].is_finite()
-                && pw[1].is_finite()
-                && pw[2].is_finite()
-                && vv[0].is_finite()
-                && vv[1].is_finite()
-                && vv[2].is_finite()
+            let p = self.pos[i];
+            let v = self.vel[i];
+            let d_sq = (p - t).length_squared();
+            let state_ok = p.is_finite()
+                && v.is_finite()
                 && d_sq.is_finite()
-                && d_sq < max_reach_sq;
-            if !state_ok || !self.wave_u[i].is_finite() || !self.wave_v[i].is_finite() {
-                self.pos_w[i] = [tx, ty, tz, pw[3]];
-                self.prev_p[i] = [tx, ty, tz, pw[3]];
-                self.vel[i] = [0.0; 4];
+                && d_sq < max_reach_sq
+                && self.wave_u[i].is_finite()
+                && self.wave_v[i].is_finite();
+            if !state_ok {
+                self.pos[i] = t;
+                self.prev_p[i] = t;
+                self.vel[i] = Vec3A::ZERO;
                 self.wave_u[i] = 0.0;
                 self.wave_v[i] = 0.0;
+                if self.inv_mass[i] == 0.0 {
+                    pinned_moved = true;
+                }
                 resets += 1;
-            } else if pw[3] > 0.0 {
-                let v_sq = vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2];
+            } else if self.inv_mass[i] > 0.0 {
+                let v_sq = v.length_squared();
                 if v_sq > max_vel_sq {
                     max_vel_sq = v_sq;
                 }
@@ -1036,13 +1222,15 @@ impl WiggyXpbdSolver {
             }
 
             if prev_init {
-                let pt = self.prev_t[i];
-                let gdx = tx - pt[0];
-                let gdy = ty - pt[1];
-                let gdz = tz - pt[2];
-                let gs_sq = (gdx * gdx + gdy * gdy + gdz * gdz) * (inv_dt * inv_dt);
-                if gs_sq > max_target_speed_sq {
-                    max_target_speed_sq = gs_sq;
+                let g_sq = (t - self.prev_t[i]).length_squared();
+                if g_sq > 0.0 {
+                    let gs_sq = g_sq * inv_dt_sq;
+                    if gs_sq > max_target_speed_sq {
+                        max_target_speed_sq = gs_sq;
+                    }
+                    if self.inv_mass[i] == 0.0 {
+                        pinned_moved = true;
+                    }
                 }
             }
         }
@@ -1053,19 +1241,19 @@ impl WiggyXpbdSolver {
         let thresh = self.config.idle_threshold_mps;
         let thresh_sq = thresh * thresh;
         let grav = if input.gravity.is_finite() {
-            input.gravity
+            Vec3A::from(input.gravity)
         } else {
-            Vec3::ZERO
+            Vec3A::ZERO
         };
         let ext_acc = if input.external_accel.is_finite() {
-            input.external_accel
+            Vec3A::from(input.external_accel)
         } else {
-            Vec3::ZERO
+            Vec3A::ZERO
         };
         let ext_imp = if input.external_impulse.is_finite() {
-            input.external_impulse
+            Vec3A::from(input.external_impulse)
         } else {
-            Vec3::ZERO
+            Vec3A::ZERO
         };
         let total_acc = grav + ext_acc;
         let has_waves =
@@ -1083,8 +1271,8 @@ impl WiggyXpbdSolver {
         {
             self.sleeping = true;
             self.cached_max_disp_mm = max_disp_sq.sqrt() * 1000.0;
-            for (dst, src) in out_positions.iter_mut().zip(&self.pos_w) {
-                *dst = vec3(src[0], src[1], src[2]);
+            for (dst, &src) in out_positions.iter_mut().zip(&self.pos) {
+                *dst = Vec3::from(src);
             }
             return self.build_telemetry_cached(true);
         }
@@ -1102,12 +1290,12 @@ impl WiggyXpbdSolver {
         };
 
         let s_global = self.config.bone_restore_strength;
-        let s3_k_base = s_global * s_global * s_global * 1600.0;
         let drag_c = self.config.damping * 8.0;
         let hc = h * drag_c;
         let edge_alpha_scale = self.config.stretchiness * self.config.stretchiness * 0.01 / h2;
         let bend_alpha_scale =
             (self.config.bendiness * self.config.bendiness * 0.05) / (h2 * bend_scale);
+        let bend_alpha_eff = bend_alpha_scale * if sub_n >= 4 { 0.25 } else { 1.0 };
         let friction_damp = (-self.config.friction * h * 60.0).exp().clamp(0.0, 1.0);
         let bounce = self.config.bounce;
         let v0 = self.mesh.rest_volume;
@@ -1121,15 +1309,12 @@ impl WiggyXpbdSolver {
         };
         let has_squeeze = has_volume && self.config.squeeze_strength > 1.0e-4;
         let has_colliders = !input.colliders.is_empty();
+        let targets_moved = max_target_speed_sq > 0.0;
 
-        // One-shot external velocity impulse distributed at start of frame.
+        // One-shot external velocity impulse distributed across dynamic vertices.
         if ext_imp.length_squared() > 0.0 {
-            for i in 0..n {
-                if self.pos_w[i][3] > 0.0 {
-                    self.vel[i][0] += ext_imp.x;
-                    self.vel[i][1] += ext_imp.y;
-                    self.vel[i][2] += ext_imp.z;
-                }
+            for &vi in &self.mesh.dynamic_verts {
+                self.vel[vi as usize] += ext_imp;
             }
         }
 
@@ -1150,67 +1335,70 @@ impl WiggyXpbdSolver {
         }
         let has_self_contacts = !self.contacts.is_empty();
 
-        // Precompute per-edge `[alpha, inv_denom, l0_sq, inv_l0]` when `alpha` or mass changes
-        // (eliminates both fsqrt and fdiv from the 99.9% hot stretch path).
+        // Refresh pre-baked constraint & predict caches only when dt / compliance / mass changes.
         if (edge_alpha_scale - self.cached_edge_alpha_scale).abs() > 1.0e-12
-            || (self.config.mass_kg - self.cached_mass_kg).abs() > 1.0e-7
+            || (self.config.mass_kg - self.cached_edge_mass_kg).abs() > 1.0e-7
         {
-            for (edge, params) in self.mesh.edges.iter().zip(self.edge_params.iter_mut()) {
-                let w_sum = self.pos_w[edge.a as usize][3] + self.pos_w[edge.b as usize][3];
+            for (edge, hot) in self.mesh.edges.iter().zip(self.edge_hot.iter_mut()) {
+                let wa = self.inv_mass[edge.a as usize];
+                let wb = self.inv_mass[edge.b as usize];
+                let w_sum = wa + wb;
                 let l0 = edge.rest_len;
+                let inv_l0 = 1.0 / l0;
                 let alpha = edge_alpha_scale * l0;
-                *params = if w_sum > 0.0 {
-                    [alpha, 1.0 / (w_sum + alpha), l0 * l0, 1.0 / l0]
-                } else {
-                    [0.0, 0.0, l0 * l0, 0.0]
+                let inv_denom = 1.0 / (w_sum + alpha);
+                *hot = EdgeHot {
+                    a: edge.a,
+                    b: edge.b,
+                    l0_sq: l0 * l0,
+                    c_err: 0.5 * inv_l0 * inv_denom,
+                    c_lam: alpha * inv_denom,
+                    wa_l: wa * inv_l0,
+                    wb_l: wb * inv_l0,
+                    inv_l0,
                 };
             }
             self.cached_edge_alpha_scale = edge_alpha_scale;
-            self.cached_mass_kg = self.config.mass_kg;
+            self.cached_edge_mass_kg = self.config.mass_kg;
         }
 
-        let inv_sub = 1.0 / sub_n as f32;
-        let inv_n = 1.0 / n as f32;
-        let mut last_vol = self.mesh.rest_volume;
-        for sub in 0..sub_n {
-            let frac = (sub + 1) as f32 * inv_sub;
-
-            // A. Integrate external forces + GN_Tools Bone Restore + rest-relative damping,
-            // fusing centroid accumulation to avoid a separate vertex pass.
-            let mut cx = 0.0_f32;
-            let mut cy = 0.0_f32;
-            let mut cz = 0.0_f32;
-            for i in 0..n {
-                let t_raw = input.targets[i];
-                let r = self.mesh.rest_pos[i];
-                let (t_end_x, t_end_y, t_end_z) = if t_raw.is_finite() {
-                    (t_raw.x, t_raw.y, t_raw.z)
-                } else {
-                    (r[0], r[1], r[2])
+        if (bend_alpha_eff - self.cached_bend_alpha_eff).abs() > 1.0e-12
+            || (self.config.mass_kg - self.cached_bend_mass_kg).abs() > 1.0e-7
+        {
+            for (hinge, hot) in self.mesh.bends.iter().zip(self.bend_hot.iter_mut()) {
+                let wa = self.inv_mass[hinge.v2 as usize];
+                let wb = self.inv_mass[hinge.v3 as usize];
+                let inv_denom = 1.0 / (wa + wb + bend_alpha_eff * hinge.edge_len);
+                let half_inv_l0_sq_d = 0.5 * hinge.inv_opp_len * hinge.inv_opp_len * inv_denom;
+                *hot = BendHot {
+                    a: hinge.v2,
+                    b: hinge.v3,
+                    l0_sq: hinge.opp_len * hinge.opp_len,
+                    k_a: half_inv_l0_sq_d * wa,
+                    k_b: half_inv_l0_sq_d * wb,
+                    l0: hinge.opp_len,
+                    inv_d_wa: inv_denom * wa,
+                    inv_d_wb: inv_denom * wb,
                 };
-                let pt = self.prev_t[i];
-                let tx = pt[0] + (t_end_x - pt[0]) * frac;
-                let ty = pt[1] + (t_end_y - pt[1]) * frac;
-                let tz = pt[2] + (t_end_z - pt[2]) * frac;
+            }
+            self.cached_bend_alpha_eff = bend_alpha_eff;
+            self.cached_bend_mass_kg = self.config.mass_kg;
+        }
 
-                let pw = self.pos_w[i];
-                let w = pw[3];
-                if w == 0.0 {
-                    self.pos_w[i] = [tx, ty, tz, 0.0];
-                    self.prev_p[i] = [tx, ty, tz, 0.0];
-                    self.vel[i] = [
-                        (t_end_x - pt[0]) * inv_dt,
-                        (t_end_y - pt[1]) * inv_dt,
-                        (t_end_z - pt[2]) * inv_dt,
-                        0.0,
-                    ];
-                    cx += tx;
-                    cy += ty;
-                    cz += tz;
-                    continue;
-                }
-
-                self.prev_p[i] = pw;
+        if (s_global - self.cached_pred_s).abs() > 1.0e-7
+            || (drag_c - self.cached_pred_drag).abs() > 1.0e-7
+            || (h - self.cached_pred_h).abs() > 1.0e-9
+            || (self.config.mass_kg - self.cached_pred_mass).abs() > 1.0e-7
+        {
+            let s3_k_base = s_global * s_global * s_global * 1600.0;
+            for (&vi, pred) in self
+                .mesh
+                .dynamic_verts
+                .iter()
+                .zip(self.dyn_predict.iter_mut())
+            {
+                let i = vi as usize;
+                let w = self.inv_mass[i];
                 let pin = self.mesh.pin_weights[i];
                 let k_restore = if pin > 0.0 && pin > s_global {
                     pin * pin * pin * 1600.0 * w
@@ -1218,55 +1406,101 @@ impl WiggyXpbdSolver {
                     s3_k_base * w
                 };
                 let d_imp = 1.0 + k_restore * h2;
-                let v_gx = (t_end_x - pt[0]) * inv_dt;
-                let v_gy = (t_end_y - pt[1]) * inv_dt;
-                let v_gz = (t_end_z - pt[2]) * inv_dt;
-
-                let mut vx = self.vel[i][0] + total_acc.x * h;
-                let mut vy = self.vel[i][1] + total_acc.y * h;
-                let mut vz = self.vel[i][2] + total_acc.z * h;
-
-                // Rest-relative damping: v = (v*D + v_goal*drag*h*c) / (D + h*c), drag = 1.0.
-                let inv_damp = 1.0 / (d_imp + hc);
-                vx = (vx * d_imp + v_gx * hc) * inv_damp;
-                vy = (vy * d_imp + v_gy * hc) * inv_damp;
-                vz = (vz * d_imp + v_gz * hc) * inv_damp;
-
-                // Implicit GN_Tools Bone Restore spring pull (A-stable Backward Euler).
-                if k_restore > 0.0 {
-                    let kh = k_restore * h;
-                    let inv_d = 1.0 / d_imp;
-                    vx = (vx + (tx - pw[0]) * kh) * inv_d;
-                    vy = (vy + (ty - pw[1]) * kh) * inv_d;
-                    vz = (vz + (tz - pw[2]) * kh) * inv_d;
-                }
-
-                let nx = pw[0] + vx * h;
-                let ny = pw[1] + vy * h;
-                let nz = pw[2] + vz * h;
-                self.vel[i] = [vx, vy, vz, 0.0];
-                self.pos_w[i] = [nx, ny, nz, w];
-                cx += nx;
-                cy += ny;
-                cz += nz;
+                let inv_d_hc = 1.0 / (d_imp + hc);
+                let inv_d = 1.0 / d_imp;
+                *pred = [inv_d_hc, hc * inv_d_hc * inv_d, k_restore * h * inv_d];
             }
-            let centroid = vec3(cx * inv_n, cy * inv_n, cz * inv_n);
+            self.cached_pred_s = s_global;
+            self.cached_pred_drag = drag_c;
+            self.cached_pred_h = h;
+            self.cached_pred_mass = self.config.mass_kg;
+        }
+
+        // Refresh O(1) pinned-geometry caches if pinned targets moved or were invalidated.
+        if !targets_moved && (!self.pinned_cache_valid || pinned_moved) {
+            for &vi in &self.mesh.pinned_verts {
+                let i = vi as usize;
+                let t = self.cur_t[i];
+                self.pos[i] = t;
+                self.prev_p[i] = t;
+                self.vel[i] = Vec3A::ZERO;
+            }
+            self.recompute_pinned_caches();
+        }
+
+        let inv_sub = 1.0 / sub_n as f32;
+        let inv_n = 1.0 / n as f32;
+        let acc_h = total_acc * h;
+        let mut last_vol = self.mesh.rest_volume;
+
+        for sub in 0..sub_n {
+            let frac = (sub + 1) as f32 * inv_sub;
+
+            // A. Integrate external forces + GN_Tools Bone Restore + rest-relative damping,
+            //    zero `fdiv`, skipping rigidly pinned vertices when targets are static.
+            let mut centroid_sum = if targets_moved {
+                for &vi in &self.mesh.pinned_verts {
+                    let i = vi as usize;
+                    let pt = self.prev_t[i];
+                    let diff = self.cur_t[i] - pt;
+                    let t = pt + diff * frac;
+                    self.pos[i] = t;
+                    self.prev_p[i] = t;
+                    self.vel[i] = diff * inv_dt;
+                }
+                self.recompute_pinned_caches();
+                self.pinned_pos_sum
+            } else {
+                self.pinned_pos_sum
+            };
+
+            if targets_moved {
+                for (&vi, &[c_v, c_g, c_t]) in
+                    self.mesh.dynamic_verts.iter().zip(self.dyn_predict.iter())
+                {
+                    let i = vi as usize;
+                    let p = self.pos[i];
+                    self.prev_p[i] = p;
+                    let pt = self.prev_t[i];
+                    let diff = self.cur_t[i] - pt;
+                    let t = pt + diff * frac;
+                    let v = (self.vel[i] + acc_h) * c_v
+                        + diff * (inv_dt * c_g)
+                        + (t - p) * c_t;
+                    let np = p + v * h;
+                    self.vel[i] = v;
+                    self.pos[i] = np;
+                    centroid_sum += np;
+                }
+            } else {
+                for (&vi, &[c_v, _, c_t]) in
+                    self.mesh.dynamic_verts.iter().zip(self.dyn_predict.iter())
+                {
+                    let i = vi as usize;
+                    let p = self.pos[i];
+                    self.prev_p[i] = p;
+                    let t = self.cur_t[i];
+                    let v = (self.vel[i] + acc_h) * c_v + (t - p) * c_t;
+                    let np = p + v * h;
+                    self.vel[i] = v;
+                    self.pos[i] = np;
+                    centroid_sum += np;
+                }
+            }
+            let centroid = centroid_sum * inv_n;
 
             // B. Substep constraint solver:
-            // - Edge stretch runs `solver_passes` times (first pass overwrites `edge_lambda`,
-            //   so zeroing `edge_lambda` beforehand is unnecessary).
-            // - 3-color dihedral bend, external colliders, and fused squeeze + volume pressure
-            //   run at most once per substep (zero redundant passes inside the edge loop).
+            // - Edge stretch runs `solver_passes` times (first pass overwrites `edge_lambda`).
+            // - Pre-baked 3-color bend, external colliders, and fused squeeze + volume pressure
+            //   run at most once per substep.
             for pass in 0..pass_n {
                 self.solve_edges(pass == 0);
                 if has_self_contacts {
                     self.solve_self_contact_positions();
                 }
             }
-            let run_bend_sub = sub_n < 4 || (sub & 1) == 0;
-            if run_bend_sub {
-                let b_scale = if sub_n >= 4 { 0.25 } else { 1.0 };
-                self.solve_bends_3color(bend_alpha_scale * b_scale);
+            if sub_n < 4 || (sub & 1) == 0 {
+                self.solve_bends_3color();
             }
             if has_colliders {
                 self.solve_external_colliders(input.colliders, h, friction_damp, bounce);
@@ -1280,19 +1514,10 @@ impl WiggyXpbdSolver {
                 );
             }
 
-            // C. Derive post-constraint velocities & apply energy-free self-collision impulse.
-            for i in 0..n {
-                let pw = self.pos_w[i];
-                if pw[3] == 0.0 {
-                    continue;
-                }
-                let pp = self.prev_p[i];
-                self.vel[i] = [
-                    (pw[0] - pp[0]) * inv_h,
-                    (pw[1] - pp[1]) * inv_h,
-                    (pw[2] - pp[2]) * inv_h,
-                    0.0,
-                ];
+            // C. Derive post-constraint velocities (dynamic verts only) & self-collision impulse.
+            for &vi in &self.mesh.dynamic_verts {
+                let i = vi as usize;
+                self.vel[i] = (self.pos[i] - self.prev_p[i]) * inv_h;
             }
             if has_self_contacts {
                 self.solve_self_contact_velocities(friction_damp);
@@ -1303,201 +1528,144 @@ impl WiggyXpbdSolver {
                 self.step_membrane_wave(h);
             }
 
-            // E. Max-distance leash & bounce reflection (per-substep guard).
-            self.enforce_max_distance_leash(input.targets, frac, max_dist, bounce, max_reach_sq);
+            // E. Max-distance leash & bounce reflection (dynamic verts only).
+            self.enforce_max_distance_leash(targets_moved, frac, max_dist, bounce, max_reach_sq);
         }
 
         // F. Delta-only Wiggy Corrective Smooth (preserves sharp rest anatomy!),
-        // followed by the final substep's squeeze + volume projection so smoothing
-        // never introduces post-solve volume drift.
+        //    followed by final substep's squeeze + volume projection.
         if self.config.smoothing_passes > 0 {
-            self.apply_corrective_smooth(input.targets);
+            self.apply_corrective_smooth();
             if has_volume {
                 let centroid = self.compute_centroid();
                 last_vol = self.solve_volume_and_squeeze(centroid, vol_alpha, true, has_squeeze);
             }
         }
 
-        // Refresh previous-frame targets, cached disp, volume, and AABB telemetry.
+        // Fused end-of-step `max_d_sq` + AABB over dynamic vertices + O(1) target swap.
         let mut max_d_sq = 0.0_f32;
-        for i in 0..n {
-            let t_raw = input.targets[i];
-            let r = self.mesh.rest_pos[i];
-            let t = if t_raw.is_finite() {
-                [t_raw.x, t_raw.y, t_raw.z, 0.0]
-            } else {
-                r
-            };
-            self.prev_t[i] = t;
-            let pw = self.pos_w[i];
-            let dx = pw[0] - t[0];
-            let dy = pw[1] - t[1];
-            let dz = pw[2] - t[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
+        let mut bb_min = self.pinned_aabb_min;
+        let mut bb_max = self.pinned_aabb_max;
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            let p = self.pos[i];
+            bb_min = bb_min.min(p);
+            bb_max = bb_max.max(p);
+            let d2 = (p - self.cur_t[i]).length_squared();
             if d2 > max_d_sq {
                 max_d_sq = d2;
             }
         }
+        core::mem::swap(&mut self.prev_t, &mut self.cur_t);
+        self.aabb_min = Vec3::from(bb_min);
+        self.aabb_max = Vec3::from(bb_max);
         self.cached_max_disp_mm = max_d_sq.sqrt() * 1000.0;
         self.current_volume = if has_volume && (has_colliders || max_d_sq > 1.0e-5) {
             self.compute_signed_volume()
         } else {
             last_vol
         };
-        self.recompute_aabb();
         self.write_outputs(out_positions, true);
         self.build_telemetry_cached(false)
     }
 
-    /// Zero-`sqrt`/zero-`div` XPBD stretch solver for normal strain (`0.45..1.7 * L_0²`),
-    /// falling back to exact `sqrt` only on extreme deformation.
+    /// Zero-`sqrt`/zero-`div` SIMD `Vec3A` XPBD stretch solver for normal strain
+    /// (`0.45..1.7 * L_0²`), falling back to exact `sqrt` only on extreme deformation.
     #[inline]
     fn solve_edges(&mut self, first_pass: bool) {
-        let pos_w = &mut self.pos_w;
-        let edges = &self.mesh.edges;
+        let pos = &mut self.pos;
+        let edges = &self.edge_hot;
         let lambdas = &mut self.edge_lambda;
-        let params = &self.edge_params;
         if first_pass {
-            for ((edge, lambda), &[_, inv_denom, l0_sq, inv_l0]) in
-                edges.iter().zip(lambdas.iter_mut()).zip(params.iter())
-            {
-                let ia = edge.a as usize;
-                let ib = edge.b as usize;
-                let pa = pos_w[ia];
-                let pb = pos_w[ib];
-                let dx = pb[0] - pa[0];
-                let dy = pb[1] - pa[1];
-                let dz = pb[2] - pa[2];
-                let len_sq = dx * dx + dy * dy + dz * dz;
-                let (dl, s) = if len_sq >= 0.45 * l0_sq && len_sq <= 1.70 * l0_sq {
-                    let dl = (l0_sq - len_sq) * (0.5 * inv_l0) * inv_denom;
-                    (dl, dl * inv_l0)
+            for (e, lambda) in edges.iter().zip(lambdas.iter_mut()) {
+                let ia = e.a as usize;
+                let ib = e.b as usize;
+                let pa = pos[ia];
+                let pb = pos[ib];
+                let d = pb - pa;
+                let len_sq = d.length_squared();
+                if (len_sq - 1.075 * e.l0_sq).abs() <= 0.625 * e.l0_sq {
+                    let dl = (e.l0_sq - len_sq) * e.c_err;
+                    *lambda = dl;
+                    pos[ia] = pa - d * (dl * e.wa_l);
+                    pos[ib] = pb + d * (dl * e.wb_l);
                 } else if len_sq > 1.0e-16 {
                     let len = len_sq.sqrt();
-                    let inv_len = 1.0 / len;
-                    let dl = (edge.rest_len - len) * inv_denom;
-                    (dl, dl * inv_len)
+                    let l0 = e.l0_sq * e.inv_l0;
+                    let inv_denom = e.c_err * (2.0 * l0);
+                    let dl = (l0 - len) * inv_denom;
+                    *lambda = dl;
+                    let s_rel = dl * (l0 / len);
+                    pos[ia] = pa - d * (s_rel * e.wa_l);
+                    pos[ib] = pb + d * (s_rel * e.wb_l);
                 } else {
-                    (0.0, 0.0)
-                };
-                *lambda = dl;
-                let cx = dx * s;
-                let cy = dy * s;
-                let cz = dz * s;
-                let wa = pa[3];
-                let wb = pb[3];
-                pos_w[ia][0] = pa[0] - cx * wa;
-                pos_w[ia][1] = pa[1] - cy * wa;
-                pos_w[ia][2] = pa[2] - cz * wa;
-                pos_w[ib][0] = pb[0] + cx * wb;
-                pos_w[ib][1] = pb[1] + cy * wb;
-                pos_w[ib][2] = pb[2] + cz * wb;
+                    *lambda = 0.0;
+                }
             }
         } else {
-            for ((edge, lambda), &[alpha, inv_denom, l0_sq, inv_l0]) in
-                edges.iter().zip(lambdas.iter_mut()).zip(params.iter())
-            {
-                let ia = edge.a as usize;
-                let ib = edge.b as usize;
-                let pa = pos_w[ia];
-                let pb = pos_w[ib];
-                let dx = pb[0] - pa[0];
-                let dy = pb[1] - pa[1];
-                let dz = pb[2] - pa[2];
-                let len_sq = dx * dx + dy * dy + dz * dz;
-                let lam_term = alpha * *lambda;
-                let (dl, s) = if len_sq >= 0.45 * l0_sq && len_sq <= 1.70 * l0_sq {
-                    let dl = ((l0_sq - len_sq) * (0.5 * inv_l0) - lam_term) * inv_denom;
-                    (dl, dl * inv_l0)
+            for (e, lambda) in edges.iter().zip(lambdas.iter_mut()) {
+                let ia = e.a as usize;
+                let ib = e.b as usize;
+                let pa = pos[ia];
+                let pb = pos[ib];
+                let d = pb - pa;
+                let len_sq = d.length_squared();
+                let lam = *lambda;
+                if (len_sq - 1.075 * e.l0_sq).abs() <= 0.625 * e.l0_sq {
+                    let dl = (e.l0_sq - len_sq) * e.c_err - e.c_lam * lam;
+                    *lambda = lam + dl;
+                    pos[ia] = pa - d * (dl * e.wa_l);
+                    pos[ib] = pb + d * (dl * e.wb_l);
                 } else if len_sq > 1.0e-16 {
                     let len = len_sq.sqrt();
-                    let inv_len = 1.0 / len;
-                    let dl = (edge.rest_len - len - lam_term) * inv_denom;
-                    (dl, dl * inv_len)
-                } else {
-                    (0.0, 0.0)
-                };
-                *lambda += dl;
-                let cx = dx * s;
-                let cy = dy * s;
-                let cz = dz * s;
-                let wa = pa[3];
-                let wb = pb[3];
-                pos_w[ia][0] = pa[0] - cx * wa;
-                pos_w[ia][1] = pa[1] - cy * wa;
-                pos_w[ia][2] = pa[2] - cz * wa;
-                pos_w[ib][0] = pb[0] + cx * wb;
-                pos_w[ib][1] = pb[1] + cy * wb;
-                pos_w[ib][2] = pb[2] + cz * wb;
-            }
-        }
-    }
-
-    /// 3-color rotation-invariant isometric opposite-vertex bend solver (`|p3 - p2| = d_0`),
-    /// using the exact zero-`sqrt` normal-strain fast path and touching only 2 vertices per hinge.
-    #[inline]
-    fn solve_bends_3color(&mut self, alpha_scale: f32) {
-        let pos_w = &mut self.pos_w;
-        for color in 0..BEND_COLOR_COUNT {
-            let start = self.mesh.bend_color_bounds[color];
-            let end = self.mesh.bend_color_bounds[color + 1];
-            let hinges = &self.mesh.bends[start..end];
-            for h in hinges {
-                let ia = h.v2 as usize;
-                let ib = h.v3 as usize;
-                let pa = pos_w[ia];
-                let pb = pos_w[ib];
-                let wa = pa[3];
-                let wb = pb[3];
-                let w_sum = wa + wb;
-                if w_sum == 0.0 {
-                    continue;
+                    let l0 = e.l0_sq * e.inv_l0;
+                    let inv_denom = e.c_err * (2.0 * l0);
+                    let dl = (l0 - len) * inv_denom - e.c_lam * lam;
+                    *lambda = lam + dl;
+                    let s_rel = dl * (l0 / len);
+                    pos[ia] = pa - d * (s_rel * e.wa_l);
+                    pos[ib] = pb + d * (s_rel * e.wb_l);
                 }
-                let dx = pb[0] - pa[0];
-                let dy = pb[1] - pa[1];
-                let dz = pb[2] - pa[2];
-                let len_sq = dx * dx + dy * dy + dz * dz;
-                let l0 = h.opp_len;
-                let l0_sq = l0 * l0;
-                let inv_denom = 1.0 / (w_sum + alpha_scale * h.edge_len);
-                let s = if len_sq >= 0.45 * l0_sq && len_sq <= 1.70 * l0_sq {
-                    let inv_l0 = h.inv_opp_len;
-                    ((l0_sq - len_sq) * (0.5 * inv_l0) * inv_denom) * inv_l0
-                } else if len_sq > 1.0e-16 {
-                    let len = len_sq.sqrt();
-                    ((l0 - len) * inv_denom) / len
-                } else {
-                    0.0
-                };
-                let cx = dx * s;
-                let cy = dy * s;
-                let cz = dz * s;
-                pos_w[ia][0] = pa[0] - cx * wa;
-                pos_w[ia][1] = pa[1] - cy * wa;
-                pos_w[ia][2] = pa[2] - cz * wa;
-                pos_w[ib][0] = pb[0] + cx * wb;
-                pos_w[ib][1] = pb[1] + cy * wb;
-                pos_w[ib][2] = pb[2] + cz * wb;
+            }
+        }
+    }
+
+    /// Pre-baked 3-color rotation-invariant isometric opposite-vertex bend solver
+    /// (`|p3 - p2| = d_0`), zero `fdiv` / zero `fsqrt` on normal strain.
+    #[inline]
+    fn solve_bends_3color(&mut self) {
+        let pos = &mut self.pos;
+        for h in &self.bend_hot {
+            let ia = h.a as usize;
+            let ib = h.b as usize;
+            let pa = pos[ia];
+            let pb = pos[ib];
+            let d = pb - pa;
+            let len_sq = d.length_squared();
+            if (len_sq - 1.075 * h.l0_sq).abs() <= 0.625 * h.l0_sq {
+                let err = h.l0_sq - len_sq;
+                pos[ia] = pa - d * (err * h.k_a);
+                pos[ib] = pb + d * (err * h.k_b);
+            } else if len_sq > 1.0e-16 {
+                let len = len_sq.sqrt();
+                let s = (h.l0 - len) / len;
+                pos[ia] = pa - d * (s * h.inv_d_wa);
+                pos[ib] = pb + d * (s * h.inv_d_wb);
             }
         }
     }
 
     #[inline]
-    fn compute_centroid(&self) -> Vec3 {
+    fn compute_centroid(&self) -> Vec3A {
         let n = self.mesh.vertex_count;
         if n == 0 {
-            return Vec3::ZERO;
+            return Vec3A::ZERO;
         }
-        let mut cx = 0.0_f32;
-        let mut cy = 0.0_f32;
-        let mut cz = 0.0_f32;
-        for p in &self.pos_w {
-            cx += p[0];
-            cy += p[1];
-            cz += p[2];
+        let mut sum = self.pinned_pos_sum;
+        for &vi in &self.mesh.dynamic_verts {
+            sum += self.pos[vi as usize];
         }
-        let inv_n = 1.0 / n as f32;
-        vec3(cx * inv_n, cy * inv_n, cz * inv_n)
+        sum * (1.0 / n as f32)
     }
 
     fn compute_signed_volume(&self) -> f32 {
@@ -1505,35 +1673,26 @@ impl WiggyXpbdSolver {
             return 0.0;
         }
         let c = self.compute_centroid();
-        let mut vol = 0.0_f32;
-        for &[i0, i1, i2] in &self.mesh.triangles {
-            let p0 = self.pos_w[i0 as usize];
-            let p1 = self.pos_w[i1 as usize];
-            let p2 = self.pos_w[i2 as usize];
-            let ax = p0[0] - c.x;
-            let ay = p0[1] - c.y;
-            let az = p0[2] - c.z;
-            let bx = p1[0] - p0[0];
-            let by = p1[1] - p0[1];
-            let bz = p1[2] - p0[2];
-            let ex = p2[0] - p0[0];
-            let ey = p2[1] - p0[1];
-            let ez = p2[2] - p0[2];
-            let nx = by * ez - bz * ey;
-            let ny = bz * ex - bx * ez;
-            let nz = bx * ey - by * ex;
-            vol += ax * nx + ay * ny + az * nz;
+        let v_scale = self.mesh.volume_sign * (1.0 / 6.0);
+        let mut vol = self.pinned_vol_const - c.dot(self.pinned_vol_area_vec);
+        let pos = &self.pos;
+        let mut active_acc = 0.0_f32;
+        for &[i0, i1, i2] in &self.mesh.active_tris {
+            let p0 = pos[i0 as usize];
+            let p1 = pos[i1 as usize];
+            let p2 = pos[i2 as usize];
+            active_acc += (p0 - c).dot((p1 - p0).cross(p2 - p0));
         }
-        vol * (1.0 / 6.0) * self.mesh.volume_sign
+        vol += active_acc * v_scale;
+        vol
     }
 
-    /// Fused `Wiggy Squeeze` + open-ended hydrostatic volume preservation in a single
-    /// triangle pass and single vertex pass. Skips `vol_g.fill` / `sqz.fill` when
-    /// `pressure <= 1e-4`, and skips `sqrt` on every uncompressed triangle.
+    /// Fused `Wiggy Squeeze` + open-ended hydrostatic volume preservation using SIMD `Vec3A`,
+    /// iterating only `active_tris` and adding `pinned_tris` in O(1) via `A - c · B`.
     #[inline]
     fn solve_volume_and_squeeze(
         &mut self,
-        centroid: Vec3,
+        centroid: Vec3A,
         vol_alpha: f32,
         update_inflation: bool,
         do_squeeze: bool,
@@ -1546,121 +1705,105 @@ impl WiggyXpbdSolver {
         {
             return v0;
         }
-        self.vol_g.fill([0.0; 3]);
+        self.vol_g.fill(Vec3A::ZERO);
         if do_squeeze {
-            self.sqz.fill([0.0; 3]);
+            self.sqz.fill(Vec3A::ZERO);
         }
-        let v_scale = self.mesh.volume_sign * (1.0 / 6.0);
+        let v_sign = self.mesh.volume_sign;
+        let v_scale = v_sign * (1.0 / 6.0);
         let sqz_strength = self.config.squeeze_strength;
-        let mut vol_acc = 0.0_f32;
-        let cx = centroid.x;
-        let cy = centroid.y;
-        let cz = centroid.z;
+        let mut vol_raw = 0.0_f32;
 
-        for (ti, &[i0, i1, i2]) in self.mesh.triangles.iter().enumerate() {
-            let i0 = i0 as usize;
-            let i1 = i1 as usize;
-            let i2 = i2 as usize;
-            let p0 = self.pos_w[i0];
-            let p1 = self.pos_w[i1];
-            let p2 = self.pos_w[i2];
-            // Exact cone-volume vertex Jacobians w.r.t. fixed centroid `c`:
-            // g0 = (r1 x r2)/6, g1 = (r2 x r0)/6, g2 = (r0 x r1)/6;
-            // exact on both closed shells and open pelvic ROI patches.
-            let r0x = p0[0] - cx;
-            let r0y = p0[1] - cy;
-            let r0z = p0[2] - cz;
-            let r1x = p1[0] - cx;
-            let r1y = p1[1] - cy;
-            let r1z = p1[2] - cz;
-            let r2x = p2[0] - cx;
-            let r2y = p2[1] - cy;
-            let r2z = p2[2] - cz;
+        let pos = &self.pos;
+        let vol_g = &mut self.vol_g;
+        let sqz = &mut self.sqz;
 
-            let g0x = (r1y * r2z - r1z * r2y) * v_scale;
-            let g0y = (r1z * r2x - r1x * r2z) * v_scale;
-            let g0z = (r1x * r2y - r1y * r2x) * v_scale;
-            let g1x = (r2y * r0z - r2z * r0y) * v_scale;
-            let g1y = (r2z * r0x - r2x * r0z) * v_scale;
-            let g1z = (r2x * r0y - r2y * r0x) * v_scale;
-            let g2x = (r0y * r1z - r0z * r1y) * v_scale;
-            let g2y = (r0z * r1x - r0x * r1z) * v_scale;
-            let g2z = (r0x * r1y - r0y * r1x) * v_scale;
+        // Hoist `v_scale` out of the triangle loop (eliminates 3 vector multiplies per active tri).
+        if do_squeeze {
+            for (&[i0, i1, i2], &[a_rest, four_a_rest_sq, sqrt_a_k]) in self
+                .mesh
+                .active_tris
+                .iter()
+                .zip(self.mesh.active_tri_squeeze.iter())
+            {
+                let i0 = i0 as usize;
+                let i1 = i1 as usize;
+                let i2 = i2 as usize;
+                let r0 = pos[i0] - centroid;
+                let r1 = pos[i1] - centroid;
+                let r2 = pos[i2] - centroid;
+                let g0 = r1.cross(r2);
+                let g1 = r2.cross(r0);
+                let g2 = r0.cross(r1);
 
-            vol_acc += r0x * g0x + r0y * g0y + r0z * g0z;
-            self.vol_g[i0][0] += g0x;
-            self.vol_g[i0][1] += g0y;
-            self.vol_g[i0][2] += g0z;
-            self.vol_g[i1][0] += g1x;
-            self.vol_g[i1][1] += g1y;
-            self.vol_g[i1][2] += g1z;
-            self.vol_g[i2][0] += g2x;
-            self.vol_g[i2][1] += g2y;
-            self.vol_g[i2][2] += g2z;
+                vol_raw += r0.dot(g0);
+                vol_g[i0] += g0;
+                vol_g[i1] += g1;
+                vol_g[i2] += g2;
 
-            if do_squeeze {
-                // `g0 + g1 + g2 == ((p1 - p0) x (p2 - p0)) * v_sign / 6`.
-                let nx = (g0x + g1x + g2x) * 6.0;
-                let ny = (g0y + g1y + g2y) * 6.0;
-                let nz = (g0z + g1z + g2z) * 6.0;
-                let a_rest = self.mesh.tri_rest_area[ti];
-                let area2_sq = nx * nx + ny * ny + nz * nz;
-                // Only take `sqrt` on compressed triangles (`0.5 * area2 < a_rest`).
-                if a_rest > 1.0e-12 && area2_sq < 4.0 * a_rest * a_rest && area2_sq > 1.0e-20 {
+                // `g0 + g1 + g2 == (p1 - p0) x (p2 - p0)`.
+                let n_tri = g0 + g1 + g2;
+                let area2_sq = n_tri.length_squared();
+                if a_rest > 1.0e-12 && area2_sq < four_a_rest_sq && area2_sq > 1.0e-20 {
                     let area2 = area2_sq.sqrt();
                     let ratio = ((0.5 * area2) / a_rest).max(0.2);
-                    let mag = (1.0 - ratio).min(0.65) * sqz_strength * a_rest.sqrt() * 0.045 / area2;
-                    let ox = nx * mag;
-                    let oy = ny * mag;
-                    let oz = nz * mag;
-                    self.sqz[i0][0] += ox;
-                    self.sqz[i0][1] += oy;
-                    self.sqz[i0][2] += oz;
-                    self.sqz[i1][0] += ox;
-                    self.sqz[i1][1] += oy;
-                    self.sqz[i1][2] += oz;
-                    self.sqz[i2][0] += ox;
-                    self.sqz[i2][1] += oy;
-                    self.sqz[i2][2] += oz;
+                    let mag = (1.0 - ratio).min(0.65) * sqz_strength * sqrt_a_k * v_sign / area2;
+                    let off = n_tri * mag;
+                    sqz[i0] += off;
+                    sqz[i1] += off;
+                    sqz[i2] += off;
                 }
+            }
+        } else {
+            for &[i0, i1, i2] in &self.mesh.active_tris {
+                let i0 = i0 as usize;
+                let i1 = i1 as usize;
+                let i2 = i2 as usize;
+                let r0 = pos[i0] - centroid;
+                let r1 = pos[i1] - centroid;
+                let r2 = pos[i2] - centroid;
+                let g0 = r1.cross(r2);
+                let g1 = r2.cross(r0);
+                let g2 = r0.cross(r1);
+
+                vol_raw += r0.dot(g0);
+                vol_g[i0] += g0;
+                vol_g[i1] += g1;
+                vol_g[i2] += g2;
             }
         }
 
-        let mut sum_wg2 = 0.0_f32;
+        let mut vol_acc =
+            vol_raw * v_scale + (self.pinned_vol_const - centroid.dot(self.pinned_vol_area_vec));
+        let mut sum_wg2_raw = 0.0_f32;
         if do_squeeze {
             let max_bulge = self.config.max_distance_m * 0.15;
             let max_bulge_sq = max_bulge * max_bulge;
-            let mut d_vol = 0.0_f32;
-            for ((pw, g), s) in self.pos_w.iter_mut().zip(&self.vol_g).zip(&self.sqz) {
-                let w = pw[3];
-                if w > 0.0 {
-                    let sq = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-                    if sq > 0.0 {
-                        let scale = if sq > max_bulge_sq {
-                            max_bulge / sq.sqrt()
-                        } else {
-                            1.0
-                        };
-                        let sx = s[0] * scale;
-                        let sy = s[1] * scale;
-                        let sz = s[2] * scale;
-                        pw[0] += sx;
-                        pw[1] += sy;
-                        pw[2] += sz;
-                        d_vol += sx * g[0] + sy * g[1] + sz * g[2];
-                    }
-                    sum_wg2 += w * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+            let mut d_vol_raw = 0.0_f32;
+            for &vi in &self.mesh.dynamic_verts {
+                let i = vi as usize;
+                let g = self.vol_g[i];
+                let s = self.sqz[i];
+                let sq = s.length_squared();
+                if sq > 0.0 {
+                    let s_clamped = if sq > max_bulge_sq {
+                        s * (max_bulge / sq.sqrt())
+                    } else {
+                        s
+                    };
+                    self.pos[i] += s_clamped;
+                    d_vol_raw += s_clamped.dot(g);
                 }
+                sum_wg2_raw += self.inv_mass[i] * g.length_squared();
             }
-            vol_acc += d_vol;
+            vol_acc += d_vol_raw * v_scale;
         } else {
-            for (pw, g) in self.pos_w.iter().zip(&self.vol_g) {
-                let w = pw[3];
-                if w > 0.0 {
-                    sum_wg2 += w * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
-                }
+            for &vi in &self.mesh.dynamic_verts {
+                let i = vi as usize;
+                sum_wg2_raw += self.inv_mass[i] * self.vol_g[i].length_squared();
             }
         }
+        let sum_wg2 = sum_wg2_raw * (1.0 / 36.0);
 
         // Open-ended hydrostatic pressure ratio `r` + persistent `inflation` accumulator.
         let r = (v0 / vol_acc.abs().max(MIN_ABS_VOL)).max(MIN_PRESSURE_RATIO);
@@ -1676,44 +1819,112 @@ impl WiggyXpbdSolver {
         let boost = (r.min(4.0) - 1.0).max(0.0) * 0.002 * self.inflation;
         let c = (vol_acc - v0) - v0 * boost;
         let dl = -c / (sum_wg2 + vol_alpha);
-        for (pw, g) in self.pos_w.iter_mut().zip(&self.vol_g) {
-            let sw = dl * pw[3];
-            if sw != 0.0 {
-                pw[0] += g[0] * sw;
-                pw[1] += g[1] * sw;
-                pw[2] += g[2] * sw;
-            }
+        let dl_scaled = dl * v_scale;
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            self.pos[i] += self.vol_g[i] * (dl_scaled * self.inv_mass[i]);
         }
         vol_acc + dl * sum_wg2
     }
 
-    /// Insertion-sorts `sap_order` by `pos_w[i][0]` (O(N) for coherent motion, 0 alloc).
-    fn sort_sap(&mut self) {
+    /// Insertion-sorts `sap_order` along `axis` (`0 = X, 1 = Y, 2 = Z`; O(N) for coherent motion, 0 alloc).
+    fn sort_sap_axis(&mut self, axis: u8, pack_flags: bool) {
         let n = self.sap_order.len();
-        for k in 1..n {
-            let idx = self.sap_order[k];
-            let key_x = self.pos_w[idx as usize][0];
-            let mut j = k;
-            while j > 0 {
-                let prev = self.sap_order[j - 1];
-                if self.pos_w[prev as usize][0] <= key_x {
-                    break;
-                }
-                self.sap_order[j] = prev;
-                j -= 1;
-            }
-            self.sap_order[j] = idx;
+        let pos = &self.pos;
+        if self.sap_sorted_axis != axis {
+            self.sap_sorted_axis = axis;
         }
-        for (k, &idx) in self.sap_order.iter().enumerate() {
-            let p = self.pos_w[idx as usize];
-            self.sap_x[k] = p[0];
-            self.sap_pos[k] = p;
+        match axis {
+            1 => {
+                for k in 1..n {
+                    let idx = self.sap_order[k];
+                    let key = pos[idx as usize].y;
+                    let mut j = k;
+                    while j > 0 {
+                        let prev = self.sap_order[j - 1];
+                        if pos[prev as usize].y <= key {
+                            break;
+                        }
+                        self.sap_order[j] = prev;
+                        j -= 1;
+                    }
+                    self.sap_order[j] = idx;
+                }
+                for (k, &idx) in self.sap_order.iter().enumerate() {
+                    let i = idx as usize;
+                    let p = pos[i];
+                    let w = self.inv_mass[i];
+                    self.sap_x[k] = p.y;
+                    self.sap_pos[k] = [p.y, p.x, p.z, w];
+                    if pack_flags {
+                        self.sap_flags[k] = self.sap_moved[i]
+                            | ((self.mesh.sb_rest_in[i] as u8) << 1)
+                            | (((w > 0.0) as u8) << 2);
+                    }
+                }
+            }
+            2 => {
+                for k in 1..n {
+                    let idx = self.sap_order[k];
+                    let key = pos[idx as usize].z;
+                    let mut j = k;
+                    while j > 0 {
+                        let prev = self.sap_order[j - 1];
+                        if pos[prev as usize].z <= key {
+                            break;
+                        }
+                        self.sap_order[j] = prev;
+                        j -= 1;
+                    }
+                    self.sap_order[j] = idx;
+                }
+                for (k, &idx) in self.sap_order.iter().enumerate() {
+                    let i = idx as usize;
+                    let p = pos[i];
+                    let w = self.inv_mass[i];
+                    self.sap_x[k] = p.z;
+                    self.sap_pos[k] = [p.z, p.x, p.y, w];
+                    if pack_flags {
+                        self.sap_flags[k] = self.sap_moved[i]
+                            | ((self.mesh.sb_rest_in[i] as u8) << 1)
+                            | (((w > 0.0) as u8) << 2);
+                    }
+                }
+            }
+            _ => {
+                for k in 1..n {
+                    let idx = self.sap_order[k];
+                    let key = pos[idx as usize].x;
+                    let mut j = k;
+                    while j > 0 {
+                        let prev = self.sap_order[j - 1];
+                        if pos[prev as usize].x <= key {
+                            break;
+                        }
+                        self.sap_order[j] = prev;
+                        j -= 1;
+                    }
+                    self.sap_order[j] = idx;
+                }
+                for (k, &idx) in self.sap_order.iter().enumerate() {
+                    let i = idx as usize;
+                    let p = pos[i];
+                    let w = self.inv_mass[i];
+                    self.sap_x[k] = p.x;
+                    self.sap_pos[k] = [p.x, p.y, p.z, w];
+                    if pack_flags {
+                        self.sap_flags[k] = self.sap_moved[i]
+                            | ((self.mesh.sb_rest_in[i] as u8) << 1)
+                            | (((w > 0.0) as u8) << 2);
+                    }
+                }
+            }
         }
     }
 
-    /// Temporally coherent 1D Sweep-and-Prune self-collision broadphase (0 alloc,
-    /// linear L1-resident `sap_pos` scan with exact triangle-inequality moved-vertex filter:
-    /// two unmoved non-rest-overlap vertices remain `>= 2.0 * contact_radius` apart).
+    /// Temporally coherent principal-axis 1D Sweep-and-Prune self-collision broadphase
+    /// (0 alloc, L1-resident packed `sap_pos` + `sap_flags`, forward-only single-visit
+    /// sweep when > 25% of vertices moved).
     fn detect_self_contacts_sap(&mut self) {
         self.contacts.clear();
         let n = self.mesh.vertex_count;
@@ -1722,101 +1933,157 @@ impl WiggyXpbdSolver {
         }
         let move_thresh = self.mesh.contact_radius * 0.125;
         let move_thresh_sq = move_thresh * move_thresh;
-        let mut any_moved = false;
-        let rest_pos = &self.mesh.rest_pos;
+        let mut moved_count = 0_usize;
+        let rest_pos = &self.mesh.rest_pos_a;
         for i in 0..n {
-            let p = self.pos_w[i];
-            let r = rest_pos[i];
-            let dx = p[0] - r[0];
-            let dy = p[1] - r[1];
-            let dz = p[2] - r[2];
-            let m = dx * dx + dy * dy + dz * dz > move_thresh_sq;
+            let m = (self.pos[i] - rest_pos[i]).length_squared() > move_thresh_sq;
             self.sap_moved[i] = m as u8;
-            any_moved |= m;
+            moved_count += m as usize;
         }
-        if !any_moved {
+        if moved_count == 0 {
             return;
         }
-        self.sort_sap();
+        self.sort_sap_axis(self.mesh.sap_axis, true);
         let max_contacts = self.contacts.capacity();
         let min_dist = self.mesh.contact_radius * 2.0;
         let min_dist_sq = min_dist * min_dist;
-        let rest_in = &self.mesh.sb_rest_in;
         let sap_order = &self.sap_order;
         let sap_pos = &self.sap_pos;
         let sap_x = &self.sap_x;
-        let sap_moved = &self.sap_moved;
+        let sap_flags = &self.sap_flags;
 
-        for a_k in 0..n {
-            let ia = sap_order[a_k] as usize;
-            if sap_moved[ia] == 0 || rest_in[ia] {
-                continue;
-            }
-            if self.contacts.len() >= max_contacts {
-                break;
-            }
-            let pa = sap_pos[a_k];
-            let x_lo = pa[0] - min_dist;
-            let x_hi = pa[0] + min_dist;
-            // Walk backward to the start of `[x_lo, x_hi]` (short L1 scan for localized movers).
-            let mut b_start = a_k;
-            while b_start > 0 && sap_x[b_start - 1] >= x_lo {
-                b_start -= 1;
-            }
-            for b_k in b_start..n {
-                let pb = sap_pos[b_k];
-                if pb[0] > x_hi {
-                    break;
-                }
-                if b_k == a_k {
+        if moved_count * 4 > n {
+            // Broad-motion fast path: single forward-only sweep visits every close pair ONCE
+            // with 100% linear L1 streaming (zero backward walk, zero duplicate checks).
+            for a_k in 0..n {
+                let fa = sap_flags[a_k];
+                if (fa & 2) != 0 {
                     continue;
                 }
-                let ib = sap_order[b_k] as usize;
-                // Deduplicate pairs where both endpoints moved.
-                if sap_moved[ib] != 0 && ib <= ia {
-                    continue;
-                }
-                let ry = pb[1] - pa[1];
-                if ry.abs() >= min_dist {
-                    continue;
-                }
-                let rz = pb[2] - pa[2];
-                if rz.abs() >= min_dist {
-                    continue;
-                }
-                let rx = pb[0] - pa[0];
-                let d_sq = rx * rx + ry * ry + rz * rz;
-                if d_sq >= min_dist_sq || d_sq <= 1.0e-14 {
-                    continue;
-                }
-                if rest_in[ib] || (pa[3] == 0.0 && pb[3] == 0.0) {
-                    continue;
-                }
-                let (lo, hi) = if ia < ib {
-                    (ia as u32, ib as u32)
-                } else {
-                    (ib as u32, ia as u32)
-                };
-                if self.mesh.are_adjacent(lo, hi) || self.mesh.is_rest_overlap_pair(lo, hi) {
-                    continue;
-                }
-                let inv_d = 1.0 / d_sq.sqrt();
-                let nx = rx * inv_d;
-                let ny = ry * inv_d;
-                let nz = rz * inv_d;
-                let va = self.vel[ia];
-                let vb = self.vel[ib];
-                let v_n_in = (vb[0] - va[0]) * nx + (vb[1] - va[1]) * ny + (vb[2] - va[2]) * nz;
-                self.contacts.push(SelfContact {
-                    a: ia as u32,
-                    b: ib as u32,
-                    nx,
-                    ny,
-                    nz,
-                    v_n_in,
-                });
                 if self.contacts.len() >= max_contacts {
                     break;
+                }
+                let pa = sap_pos[a_k];
+                let x_hi = pa[0] + min_dist;
+                for b_k in (a_k + 1)..n {
+                    let pb = sap_pos[b_k];
+                    if pb[0] > x_hi {
+                        break;
+                    }
+                    let fb = sap_flags[b_k];
+                    if ((fa | fb) & 1) == 0 || (fb & 2) != 0 || ((fa | fb) & 4) == 0 {
+                        continue;
+                    }
+                    let ry = pb[1] - pa[1];
+                    if ry.abs() >= min_dist {
+                        continue;
+                    }
+                    let rz = pb[2] - pa[2];
+                    if rz.abs() >= min_dist {
+                        continue;
+                    }
+                    let rx = pb[0] - pa[0];
+                    let d_sq = rx * rx + ry * ry + rz * rz;
+                    if d_sq >= min_dist_sq || d_sq <= 1.0e-14 {
+                        continue;
+                    }
+                    let ia = sap_order[a_k] as usize;
+                    let ib = sap_order[b_k] as usize;
+                    let (lo, hi) = if ia < ib {
+                        (ia as u32, ib as u32)
+                    } else {
+                        (ib as u32, ia as u32)
+                    };
+                    if self.mesh.are_adjacent(lo, hi) || self.mesh.is_rest_overlap_pair(lo, hi) {
+                        continue;
+                    }
+                    let r_w = self.pos[ib] - self.pos[ia];
+                    let inv_d = 1.0 / d_sq.sqrt();
+                    let n_w = r_w * inv_d;
+                    let v_n_in = (self.vel[ib] - self.vel[ia]).dot(n_w);
+                    self.contacts.push(SelfContact {
+                        a: ia as u32,
+                        b: ib as u32,
+                        nx: n_w.x,
+                        ny: n_w.y,
+                        nz: n_w.z,
+                        v_n_in,
+                    });
+                    if self.contacts.len() >= max_contacts {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Localized-poke fast path: only iterate moved vertices.
+            for a_k in 0..n {
+                let fa = sap_flags[a_k];
+                if (fa & 1) == 0 || (fa & 2) != 0 {
+                    continue;
+                }
+                if self.contacts.len() >= max_contacts {
+                    break;
+                }
+                let pa = sap_pos[a_k];
+                let x_lo = pa[0] - min_dist;
+                let x_hi = pa[0] + min_dist;
+                let mut b_start = a_k;
+                while b_start > 0 && sap_x[b_start - 1] >= x_lo {
+                    b_start -= 1;
+                }
+                for b_k in b_start..n {
+                    let pb = sap_pos[b_k];
+                    if pb[0] > x_hi {
+                        break;
+                    }
+                    if b_k == a_k {
+                        continue;
+                    }
+                    let fb = sap_flags[b_k];
+                    if (fb & 2) != 0 || ((fa | fb) & 4) == 0 {
+                        continue;
+                    }
+                    if (fb & 1) != 0 && b_k < a_k {
+                        continue;
+                    }
+                    let ry = pb[1] - pa[1];
+                    if ry.abs() >= min_dist {
+                        continue;
+                    }
+                    let rz = pb[2] - pa[2];
+                    if rz.abs() >= min_dist {
+                        continue;
+                    }
+                    let rx = pb[0] - pa[0];
+                    let d_sq = rx * rx + ry * ry + rz * rz;
+                    if d_sq >= min_dist_sq || d_sq <= 1.0e-14 {
+                        continue;
+                    }
+                    let ia = sap_order[a_k] as usize;
+                    let ib = sap_order[b_k] as usize;
+                    let (lo, hi) = if ia < ib {
+                        (ia as u32, ib as u32)
+                    } else {
+                        (ib as u32, ia as u32)
+                    };
+                    if self.mesh.are_adjacent(lo, hi) || self.mesh.is_rest_overlap_pair(lo, hi) {
+                        continue;
+                    }
+                    let r_w = self.pos[ib] - self.pos[ia];
+                    let inv_d = 1.0 / d_sq.sqrt();
+                    let n_w = r_w * inv_d;
+                    let v_n_in = (self.vel[ib] - self.vel[ia]).dot(n_w);
+                    self.contacts.push(SelfContact {
+                        a: ia as u32,
+                        b: ib as u32,
+                        nx: n_w.x,
+                        ny: n_w.y,
+                        nz: n_w.z,
+                        v_n_in,
+                    });
+                    if self.contacts.len() >= max_contacts {
+                        break;
+                    }
                 }
             }
         }
@@ -1828,36 +2095,27 @@ impl WiggyXpbdSolver {
         for c in &mut self.contacts {
             let ia = c.a as usize;
             let ib = c.b as usize;
-            let pa = self.pos_w[ia];
-            let pb = self.pos_w[ib];
-            let wa = pa[3];
-            let wb = pb[3];
+            let wa = self.inv_mass[ia];
+            let wb = self.inv_mass[ib];
             let w_sum = wa + wb;
             if w_sum == 0.0 {
                 continue;
             }
-            let rx = pb[0] - pa[0];
-            let ry = pb[1] - pa[1];
-            let rz = pb[2] - pa[2];
-            let d_sq = rx * rx + ry * ry + rz * rz;
+            let pa = self.pos[ia];
+            let pb = self.pos[ib];
+            let r = pb - pa;
+            let d_sq = r.length_squared();
             if d_sq >= min_dist_sq || d_sq <= 1.0e-14 {
                 continue;
             }
             let dist = d_sq.sqrt();
-            let inv_d = 1.0 / dist;
-            let nx = rx * inv_d;
-            let ny = ry * inv_d;
-            let nz = rz * inv_d;
+            let n = r * (1.0 / dist);
             let inv_w = (min_dist - dist) / w_sum;
-            self.pos_w[ia][0] = pa[0] - nx * wa * inv_w;
-            self.pos_w[ia][1] = pa[1] - ny * wa * inv_w;
-            self.pos_w[ia][2] = pa[2] - nz * wa * inv_w;
-            self.pos_w[ib][0] = pb[0] + nx * wb * inv_w;
-            self.pos_w[ib][1] = pb[1] + ny * wb * inv_w;
-            self.pos_w[ib][2] = pb[2] + nz * wb * inv_w;
-            c.nx = nx;
-            c.ny = ny;
-            c.nz = nz;
+            self.pos[ia] = pa - n * (wa * inv_w);
+            self.pos[ib] = pb + n * (wb * inv_w);
+            c.nx = n.x;
+            c.ny = n.y;
+            c.nz = n.z;
         }
     }
 
@@ -1868,48 +2126,34 @@ impl WiggyXpbdSolver {
         let mut hit_center = Vec3::ZERO;
         let mut hit_normal = Vec3::Y;
         let mut hit_speed = 0.0_f32;
+        let f_m1 = friction_damp - 1.0;
 
         for c in &self.contacts {
             let ia = c.a as usize;
             let ib = c.b as usize;
-            let wa = self.pos_w[ia][3];
-            let wb = self.pos_w[ib][3];
+            let wa = self.inv_mass[ia];
+            let wb = self.inv_mass[ib];
             let w_sum = wa + wb;
             if w_sum == 0.0 {
                 continue;
             }
+            let n = Vec3A::new(c.nx, c.ny, c.nz);
             let va = self.vel[ia];
             let vb = self.vel[ib];
-            let vrx = vb[0] - va[0];
-            let vry = vb[1] - va[1];
-            let vrz = vb[2] - va[2];
-            let v_n = vrx * c.nx + vry * c.ny + vrz * c.nz;
+            let vr = vb - va;
+            let v_n = vr.dot(n);
             let v_n_out = v_n.max(0.0).min(c.v_n_in.max(0.0));
             let dvn = v_n_out - v_n;
-            let f_m1 = friction_damp - 1.0;
-            let dvx = c.nx * dvn + (vrx - c.nx * v_n) * f_m1;
-            let dvy = c.ny * dvn + (vry - c.ny * v_n) * f_m1;
-            let dvz = c.nz * dvn + (vrz - c.nz * v_n) * f_m1;
-            let sa = wa / w_sum;
-            let sb = wb / w_sum;
-            self.vel[ia][0] = va[0] - dvx * sa;
-            self.vel[ia][1] = va[1] - dvy * sa;
-            self.vel[ia][2] = va[2] - dvz * sa;
-            self.vel[ib][0] = vb[0] + dvx * sb;
-            self.vel[ib][1] = vb[1] + dvy * sb;
-            self.vel[ib][2] = vb[2] + dvz * sb;
+            let dv = n * dvn + (vr - n * v_n) * f_m1;
+            let inv_ws = 1.0 / w_sum;
+            self.vel[ia] = va - dv * (wa * inv_ws);
+            self.vel[ib] = vb + dv * (wb * inv_ws);
 
             let closing = -c.v_n_in;
             if closing > PRESS_SPEED_DEADZONE_MPS && closing > hit_speed {
                 hit_speed = closing;
                 emit_wave = true;
-                let pa = self.pos_w[ia];
-                let pb = self.pos_w[ib];
-                hit_center = vec3(
-                    0.5 * (pa[0] + pb[0]),
-                    0.5 * (pa[1] + pb[1]),
-                    0.5 * (pa[2] + pb[2]),
-                );
+                hit_center = Vec3::from((self.pos[ia] + self.pos[ib]) * 0.5);
                 hit_normal = vec3(c.nx, c.ny, c.nz);
             }
         }
@@ -1944,50 +2188,36 @@ impl WiggyXpbdSolver {
                     if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
                         continue;
                     }
+                    let c = Vec3A::from(center);
                     let r = radius + pad;
                     let r_sq = r * r;
-                    for i in 0..self.mesh.vertex_count {
-                        let pw = self.pos_w[i];
-                        if pw[3] == 0.0 {
-                            continue;
-                        }
-                        let dx = pw[0] - center.x;
-                        let dy = pw[1] - center.y;
-                        let dz = pw[2] - center.z;
-                        let d_sq = dx * dx + dy * dy + dz * dz;
+                    for &vi in &self.mesh.dynamic_verts {
+                        let i = vi as usize;
+                        let p = self.pos[i];
+                        let d_vec = p - c;
+                        let d_sq = d_vec.length_squared();
                         if d_sq < r_sq {
-                            let (nx, ny, nz, pen) = if d_sq > 1.0e-14 {
+                            let (n, pen) = if d_sq > 1.0e-14 {
                                 let d = d_sq.sqrt();
-                                (dx / d, dy / d, dz / d, r - d)
+                                (d_vec * (1.0 / d), r - d)
                             } else {
-                                (0.0, 1.0, 0.0, r)
+                                (Vec3A::Y, r)
                             };
-                            let pp = self.prev_p[i];
-                            let v_n_in = ((pw[0] - pp[0]) * nx
-                                + (pw[1] - pp[1]) * ny
-                                + (pw[2] - pp[2]) * nz)
-                                * inv_h;
-                            let npx = pw[0] + nx * pen;
-                            let npy = pw[1] + ny * pen;
-                            let npz = pw[2] + nz * pen;
-                            self.pos_w[i] = [npx, npy, npz, pw[3]];
+                            let v_n_in = (p - self.prev_p[i]).dot(n) * inv_h;
+                            let np = p + n * pen;
+                            self.pos[i] = np;
                             let vv = self.vel[i];
-                            let v_dot = vv[0] * nx + vv[1] * ny + vv[2] * nz;
+                            let v_dot = vv.dot(n);
                             let vn_out = if v_n_in < 0.0 {
                                 (-v_n_in) * bounce * 0.25
                             } else {
                                 0.0
                             };
-                            self.vel[i] = [
-                                nx * vn_out + (vv[0] - nx * v_dot) * friction_damp,
-                                ny * vn_out + (vv[1] - ny * v_dot) * friction_damp,
-                                nz * vn_out + (vv[2] - nz * v_dot) * friction_damp,
-                                0.0,
-                            ];
+                            self.vel[i] = n * vn_out + (vv - n * v_dot) * friction_damp;
                             if -v_n_in > PRESS_SPEED_DEADZONE_MPS && -v_n_in > emit_speed {
                                 emit_speed = -v_n_in;
-                                emit_center = vec3(npx, npy, npz);
-                                emit_normal = vec3(-nx, -ny, -nz);
+                                emit_center = Vec3::from(np);
+                                emit_normal = Vec3::from(-n);
                             }
                         }
                     }
@@ -1996,60 +2226,41 @@ impl WiggyXpbdSolver {
                     if !a.is_finite() || !b.is_finite() || !radius.is_finite() || radius <= 0.0 {
                         continue;
                     }
-                    let ab = b - a;
+                    let a_a = Vec3A::from(a);
+                    let ab = Vec3A::from(b) - a_a;
                     let ab_sq = ab.length_squared();
+                    let inv_ab_sq = if ab_sq > 1.0e-12 { 1.0 / ab_sq } else { 0.0 };
                     let r = radius + pad;
                     let r_sq = r * r;
-                    for i in 0..self.mesh.vertex_count {
-                        let pw = self.pos_w[i];
-                        if pw[3] == 0.0 {
-                            continue;
-                        }
-                        let p = vec3(pw[0], pw[1], pw[2]);
-                        let t = if ab_sq > 1.0e-12 {
-                            (p - a).dot(ab) / ab_sq
-                        } else {
-                            0.0
-                        }
-                        .clamp(0.0, 1.0);
-                        let q = a + ab * t;
-                        let dx = p.x - q.x;
-                        let dy = p.y - q.y;
-                        let dz = p.z - q.z;
-                        let d_sq = dx * dx + dy * dy + dz * dz;
+                    for &vi in &self.mesh.dynamic_verts {
+                        let i = vi as usize;
+                        let p = self.pos[i];
+                        let t = ((p - a_a).dot(ab) * inv_ab_sq).clamp(0.0, 1.0);
+                        let q = a_a + ab * t;
+                        let d_vec = p - q;
+                        let d_sq = d_vec.length_squared();
                         if d_sq < r_sq {
-                            let (nx, ny, nz, pen) = if d_sq > 1.0e-14 {
+                            let (n, pen) = if d_sq > 1.0e-14 {
                                 let d = d_sq.sqrt();
-                                (dx / d, dy / d, dz / d, r - d)
+                                (d_vec * (1.0 / d), r - d)
                             } else {
-                                (0.0, 1.0, 0.0, r)
+                                (Vec3A::Y, r)
                             };
-                            let pp = self.prev_p[i];
-                            let v_n_in = ((pw[0] - pp[0]) * nx
-                                + (pw[1] - pp[1]) * ny
-                                + (pw[2] - pp[2]) * nz)
-                                * inv_h;
-                            let npx = pw[0] + nx * pen;
-                            let npy = pw[1] + ny * pen;
-                            let npz = pw[2] + nz * pen;
-                            self.pos_w[i] = [npx, npy, npz, pw[3]];
+                            let v_n_in = (p - self.prev_p[i]).dot(n) * inv_h;
+                            let np = p + n * pen;
+                            self.pos[i] = np;
                             let vv = self.vel[i];
-                            let v_dot = vv[0] * nx + vv[1] * ny + vv[2] * nz;
+                            let v_dot = vv.dot(n);
                             let vn_out = if v_n_in < 0.0 {
                                 (-v_n_in) * bounce * 0.25
                             } else {
                                 0.0
                             };
-                            self.vel[i] = [
-                                nx * vn_out + (vv[0] - nx * v_dot) * friction_damp,
-                                ny * vn_out + (vv[1] - ny * v_dot) * friction_damp,
-                                nz * vn_out + (vv[2] - nz * v_dot) * friction_damp,
-                                0.0,
-                            ];
+                            self.vel[i] = n * vn_out + (vv - n * v_dot) * friction_damp;
                             if -v_n_in > PRESS_SPEED_DEADZONE_MPS && -v_n_in > emit_speed {
                                 emit_speed = -v_n_in;
-                                emit_center = vec3(npx, npy, npz);
-                                emit_normal = vec3(-nx, -ny, -nz);
+                                emit_center = Vec3::from(np);
+                                emit_normal = Vec3::from(-n);
                             }
                         }
                     }
@@ -2088,33 +2299,28 @@ impl WiggyXpbdSolver {
         }
     }
 
-    /// CFL-safe explicit membrane wave (`Wiggy Return Wave`).
+    /// CFL-safe explicit membrane wave (`Wiggy Return Wave`), dynamic vertices only.
     fn step_membrane_wave(&mut self, h: f32) {
-        let n = self.mesh.vertex_count;
         let c_wave = (14.0 * h).min(0.45);
         let c2_inv_h = (c_wave * c_wave) / h.max(1.0e-4);
         let damp = (-self.config.wave_decay * h * 4.5).exp().clamp(0.0, 1.0);
         let max_u = self.config.max_distance_m * 0.08 * self.config.ripple_amp;
 
         let mut max_w = 0.0_f32;
-        for i in 0..n {
-            if self.pos_w[i][3] == 0.0 {
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            let inv_deg = self.mesh.inv_adj_deg[i];
+            if inv_deg == 0.0 {
                 self.wave_next[i] = 0.0;
-                self.wave_v[i] = 0.0;
                 continue;
             }
             let start = self.mesh.adj_offsets[i];
             let end = self.mesh.adj_offsets[i + 1];
-            let deg = end - start;
-            if deg == 0 {
-                self.wave_next[i] = 0.0;
-                continue;
-            }
             let mut sum = 0.0_f32;
             for &nbr in &self.mesh.adj_neighbors[start..end] {
                 sum += self.wave_u[nbr as usize];
             }
-            let lap = sum / deg as f32 - self.wave_u[i];
+            let lap = sum * inv_deg - self.wave_u[i];
             let v_new = (self.wave_v[i] + c2_inv_h * lap - self.wave_u[i] * 8.0 * h) * damp;
             let vc = v_new.clamp(-2.0, 2.0);
             let un = (self.wave_u[i] + vc * h).clamp(-max_u, max_u);
@@ -2130,151 +2336,117 @@ impl WiggyXpbdSolver {
 
     fn enforce_max_distance_leash(
         &mut self,
-        targets: &[Vec3],
+        targets_moved: bool,
         frac: f32,
         max_dist: f32,
         bounce: f32,
         max_reach_sq: f32,
     ) {
         let max_dist_sq = max_dist * max_dist;
-        for i in 0..self.mesh.vertex_count {
-            let pw = self.pos_w[i];
-            if pw[3] == 0.0 {
-                continue;
+        let bounce_k = 1.0 + bounce * 0.5;
+        if targets_moved {
+            for &vi in &self.mesh.dynamic_verts {
+                let i = vi as usize;
+                let pt = self.prev_t[i];
+                let t = pt + (self.cur_t[i] - pt) * frac;
+                let d = self.pos[i] - t;
+                let d_sq = d.length_squared();
+                if !(d_sq.is_finite() && d_sq < max_reach_sq) {
+                    self.pos[i] = t;
+                    self.prev_p[i] = t;
+                    self.vel[i] = Vec3A::ZERO;
+                    self.last_reset_count += 1;
+                } else if d_sq > max_dist_sq {
+                    let n = d * (1.0 / d_sq.sqrt());
+                    self.pos[i] = t + n * max_dist;
+                    let vv = self.vel[i];
+                    let v_out = vv.dot(n);
+                    if v_out > 0.0 {
+                        self.vel[i] = vv - n * (bounce_k * v_out);
+                    }
+                }
             }
-            let t_raw = targets[i];
-            let r = self.mesh.rest_pos[i];
-            let (t_end_x, t_end_y, t_end_z) = if t_raw.is_finite() {
-                (t_raw.x, t_raw.y, t_raw.z)
-            } else {
-                (r[0], r[1], r[2])
-            };
-            let pt = self.prev_t[i];
-            let tx = pt[0] + (t_end_x - pt[0]) * frac;
-            let ty = pt[1] + (t_end_y - pt[1]) * frac;
-            let tz = pt[2] + (t_end_z - pt[2]) * frac;
-
-            let dx = pw[0] - tx;
-            let dy = pw[1] - ty;
-            let dz = pw[2] - tz;
-            let d_sq = dx * dx + dy * dy + dz * dz;
-            if !(d_sq.is_finite() && d_sq < max_reach_sq) {
-                self.pos_w[i] = [tx, ty, tz, pw[3]];
-                self.prev_p[i] = [tx, ty, tz, pw[3]];
-                self.vel[i] = [0.0; 4];
-                self.last_reset_count += 1;
-            } else if d_sq > max_dist_sq {
-                let inv_d = 1.0 / d_sq.sqrt();
-                let nx = dx * inv_d;
-                let ny = dy * inv_d;
-                let nz = dz * inv_d;
-                self.pos_w[i] = [tx + nx * max_dist, ty + ny * max_dist, tz + nz * max_dist, pw[3]];
-                let vv = self.vel[i];
-                let v_out = vv[0] * nx + vv[1] * ny + vv[2] * nz;
-                if v_out > 0.0 {
-                    let refl = (1.0 + bounce * 0.5) * v_out;
-                    self.vel[i] = [vv[0] - nx * refl, vv[1] - ny * refl, vv[2] - nz * refl, 0.0];
+        } else {
+            for &vi in &self.mesh.dynamic_verts {
+                let i = vi as usize;
+                let t = self.cur_t[i];
+                let d = self.pos[i] - t;
+                let d_sq = d.length_squared();
+                if !(d_sq.is_finite() && d_sq < max_reach_sq) {
+                    self.pos[i] = t;
+                    self.prev_p[i] = t;
+                    self.vel[i] = Vec3A::ZERO;
+                    self.last_reset_count += 1;
+                } else if d_sq > max_dist_sq {
+                    let n = d * (1.0 / d_sq.sqrt());
+                    self.pos[i] = t + n * max_dist;
+                    let vv = self.vel[i];
+                    let v_out = vv.dot(n);
+                    if v_out > 0.0 {
+                        self.vel[i] = vv - n * (bounce_k * v_out);
+                    }
                 }
             }
         }
     }
 
-    /// Delta-only `Wiggy Corrective Smooth`: `delta = x - target`,
-    /// `delta += (avg(delta) - delta) * amount`, preserving sharp rest anatomy.
-    fn apply_corrective_smooth(&mut self, targets: &[Vec3]) {
-        let n = self.mesh.vertex_count;
+    /// Delta-only `Wiggy Corrective Smooth` (dynamic vertices only, zero `fdiv`,
+    /// pinned deltas remain `Vec3A::ZERO`), preserving sharp rest anatomy verbatim.
+    fn apply_corrective_smooth(&mut self) {
         let passes = self.config.smoothing_passes;
         let amount = 0.35_f32;
-        for i in 0..n {
-            let t_raw = targets[i];
-            let r = self.mesh.rest_pos[i];
-            let (tx, ty, tz) = if t_raw.is_finite() {
-                (t_raw.x, t_raw.y, t_raw.z)
-            } else {
-                (r[0], r[1], r[2])
-            };
-            let pw = self.pos_w[i];
-            self.delta_a[i] = [pw[0] - tx, pw[1] - ty, pw[2] - tz];
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            self.delta_a[i] = self.pos[i] - self.cur_t[i];
         }
         for _ in 0..passes {
-            for i in 0..n {
-                let cur = self.delta_a[i];
-                if self.pos_w[i][3] == 0.0 {
-                    self.delta_b[i] = cur;
+            let adj_offsets = &self.mesh.adj_offsets;
+            let adj_neighbors = &self.mesh.adj_neighbors;
+            let inv_adj_deg = &self.mesh.inv_adj_deg;
+            let delta_a = &self.delta_a;
+            let delta_b = &mut self.delta_b;
+            for &vi in &self.mesh.dynamic_verts {
+                let i = vi as usize;
+                let cur = delta_a[i];
+                let inv_deg = inv_adj_deg[i];
+                if inv_deg == 0.0 {
+                    delta_b[i] = cur;
                     continue;
                 }
-                let start = self.mesh.adj_offsets[i];
-                let end = self.mesh.adj_offsets[i + 1];
-                let deg = end - start;
-                if deg == 0 {
-                    self.delta_b[i] = cur;
-                    continue;
+                let start = adj_offsets[i];
+                let end = adj_offsets[i + 1];
+                let mut sum = Vec3A::ZERO;
+                for &nbr in &adj_neighbors[start..end] {
+                    sum += delta_a[nbr as usize];
                 }
-                let mut sx = 0.0_f32;
-                let mut sy = 0.0_f32;
-                let mut sz = 0.0_f32;
-                for &nbr in &self.mesh.adj_neighbors[start..end] {
-                    let dn = self.delta_a[nbr as usize];
-                    sx += dn[0];
-                    sy += dn[1];
-                    sz += dn[2];
-                }
-                let inv_deg = 1.0 / deg as f32;
-                self.delta_b[i] = [
-                    cur[0] + (sx * inv_deg - cur[0]) * amount,
-                    cur[1] + (sy * inv_deg - cur[1]) * amount,
-                    cur[2] + (sz * inv_deg - cur[2]) * amount,
-                ];
+                delta_b[i] = cur + (sum * inv_deg - cur) * amount;
             }
             core::mem::swap(&mut self.delta_a, &mut self.delta_b);
         }
-        for i in 0..n {
-            if self.pos_w[i][3] == 0.0 {
-                continue;
-            }
-            let t_raw = targets[i];
-            let r = self.mesh.rest_pos[i];
-            let (tx, ty, tz) = if t_raw.is_finite() {
-                (t_raw.x, t_raw.y, t_raw.z)
-            } else {
-                (r[0], r[1], r[2])
-            };
-            let da = self.delta_a[i];
-            self.pos_w[i][0] = tx + da[0];
-            self.pos_w[i][1] = ty + da[1];
-            self.pos_w[i][2] = tz + da[2];
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            self.pos[i] = self.cur_t[i] + self.delta_a[i];
         }
     }
 
     fn recompute_normals(&mut self) {
-        self.norm.fill([0.0; 3]);
+        self.norm.fill(Vec3A::ZERO);
         let v_sign = self.mesh.volume_sign;
         for &[i0, i1, i2] in &self.mesh.triangles {
-            let p0 = self.pos_w[i0 as usize];
-            let p1 = self.pos_w[i1 as usize];
-            let p2 = self.pos_w[i2 as usize];
-            let bx = p1[0] - p0[0];
-            let by = p1[1] - p0[1];
-            let bz = p1[2] - p0[2];
-            let ex = p2[0] - p0[0];
-            let ey = p2[1] - p0[1];
-            let ez = p2[2] - p0[2];
-            let nx = (by * ez - bz * ey) * v_sign;
-            let ny = (bz * ex - bx * ez) * v_sign;
-            let nz = (bx * ey - by * ex) * v_sign;
-            for idx in [i0 as usize, i1 as usize, i2 as usize] {
-                self.norm[idx][0] += nx;
-                self.norm[idx][1] += ny;
-                self.norm[idx][2] += nz;
-            }
+            let p0 = self.pos[i0 as usize];
+            let p1 = self.pos[i1 as usize];
+            let p2 = self.pos[i2 as usize];
+            let n = (p1 - p0).cross(p2 - p0) * v_sign;
+            self.norm[i0 as usize] += n;
+            self.norm[i1 as usize] += n;
+            self.norm[i2 as usize] += n;
         }
-        for (nm, rn) in self.norm.iter_mut().zip(&self.mesh.rest_norm) {
-            let len_sq = nm[0] * nm[0] + nm[1] * nm[1] + nm[2] * nm[2];
+        for (nm, &rn) in self.norm.iter_mut().zip(&self.mesh.rest_norm_a) {
+            let len_sq = nm.length_squared();
             if len_sq > 1.0e-14 {
-                let inv = 1.0 / len_sq.sqrt();
-                *nm = [nm[0] * inv, nm[1] * inv, nm[2] * inv];
+                *nm *= 1.0 / len_sq.sqrt();
             } else {
-                *nm = [rn[0], rn[1], rn[2]];
+                *nm = rn;
             }
         }
     }
@@ -2287,13 +2459,14 @@ impl WiggyXpbdSolver {
         let apply_surf = include_surface_waves && (has_ripple || has_dent || has_wave_u);
 
         if !apply_surf {
-            for (dst, src) in out_positions.iter_mut().zip(&self.pos_w) {
-                *dst = vec3(src[0], src[1], src[2]);
+            for (dst, &src) in out_positions.iter_mut().zip(&self.pos) {
+                *dst = Vec3::from(src);
             }
             return;
         }
+
         // Hoist per-slot ripple wave value & inverse squared radii outside the vertex loop.
-        let mut ripple_pre = [(Vec3::ZERO, 0.0_f32, 0.0_f32, 0.0_f32); RIPPLE_SLOT_COUNT];
+        let mut ripple_pre = [(Vec3A::ZERO, 0.0_f32, 0.0_f32, 0.0_f32); RIPPLE_SLOT_COUNT];
         let mut n_ripples = 0_usize;
         if has_ripple {
             for slot in &self.ripples {
@@ -2301,14 +2474,14 @@ impl WiggyXpbdSolver {
                     let wv = slot.wave_value();
                     if wv.abs() > 1.0e-6 {
                         let r2 = slot.radius * slot.radius;
-                        ripple_pre[n_ripples] = (slot.center, wv, 1.0 / r2, r2 * 9.0);
+                        ripple_pre[n_ripples] = (Vec3A::from(slot.center), wv, 1.0 / r2, r2 * 9.0);
                         n_ripples += 1;
                     }
                 }
             }
         }
         let inv_relax = 1.0 / self.config.relax_time_s.max(0.05);
-        let mut dent_pre = [(Vec3::ZERO, Vec3::Y, 0.0_f32, 0.0_f32, 0.0_f32); DENT_SLOT_COUNT];
+        let mut dent_pre = [(Vec3A::ZERO, Vec3A::Y, 0.0_f32, 0.0_f32, 0.0_f32); DENT_SLOT_COUNT];
         let mut n_dents = 0_usize;
         if has_dent {
             for slot in &self.dents {
@@ -2316,15 +2489,21 @@ impl WiggyXpbdSolver {
                     let amp = slot.depth * (-slot.age_s * inv_relax).exp();
                     if amp > 1.0e-6 {
                         let r2 = slot.radius * slot.radius;
-                        dent_pre[n_dents] = (slot.center, slot.normal, amp, 1.0 / r2, r2 * 9.0);
+                        dent_pre[n_dents] = (
+                            Vec3A::from(slot.center),
+                            Vec3A::from(slot.normal),
+                            amp,
+                            1.0 / r2,
+                            r2 * 9.0,
+                        );
                         n_dents += 1;
                     }
                 }
             }
         }
         if n_ripples == 0 && n_dents == 0 && !has_wave_u {
-            for (dst, src) in out_positions.iter_mut().zip(&self.pos_w) {
-                *dst = vec3(src[0], src[1], src[2]);
+            for (dst, &src) in out_positions.iter_mut().zip(&self.pos) {
+                *dst = Vec3::from(src);
             }
             return;
         }
@@ -2333,52 +2512,38 @@ impl WiggyXpbdSolver {
         if has_wave_u {
             self.recompute_normals();
         }
-        let rest_norm = &self.mesh.rest_norm;
+        let rest_norm = &self.mesh.rest_norm_a;
 
-        for i in 0..self.mesh.vertex_count {
-            let pw = self.pos_w[i];
-            let mut ox = pw[0];
-            let mut oy = pw[1];
-            let mut oz = pw[2];
-            if pw[3] > 0.0 {
-                let mut normal_disp = if has_wave_u { self.wave_u[i] } else { 0.0 };
-                for &(center, wv, inv_r2, max_d2) in &ripple_pre[..n_ripples] {
-                    let dx = ox - center.x;
-                    let dy = oy - center.y;
-                    let dz = oz - center.z;
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < max_d2 {
-                        normal_disp += wv * (-d2 * inv_r2).exp();
-                    }
-                }
-                if normal_disp != 0.0 {
-                    if has_wave_u {
-                        let nm = self.norm[i];
-                        ox += nm[0] * normal_disp;
-                        oy += nm[1] * normal_disp;
-                        oz += nm[2] * normal_disp;
-                    } else {
-                        let nm = rest_norm[i];
-                        ox += nm[0] * normal_disp;
-                        oy += nm[1] * normal_disp;
-                        oz += nm[2] * normal_disp;
-                    }
-                }
-
-                for &(center, normal, amp, inv_r2, max_d2) in &dent_pre[..n_dents] {
-                    let dx = ox - center.x;
-                    let dy = oy - center.y;
-                    let dz = oz - center.z;
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < max_d2 {
-                        let d_val = amp * (-d2 * inv_r2).exp();
-                        ox += normal.x * d_val;
-                        oy += normal.y * d_val;
-                        oz += normal.z * d_val;
-                    }
+        // Copy pinned vertices verbatim; evaluate surface waves/ripples/dents on dynamic verts only.
+        for &vi in &self.mesh.pinned_verts {
+            let i = vi as usize;
+            out_positions[i] = Vec3::from(self.pos[i]);
+        }
+        for &vi in &self.mesh.dynamic_verts {
+            let i = vi as usize;
+            let mut o = self.pos[i];
+            let mut normal_disp = if has_wave_u { self.wave_u[i] } else { 0.0 };
+            for &(center, wv, inv_r2, max_d2) in &ripple_pre[..n_ripples] {
+                let d2 = (o - center).length_squared();
+                if d2 < max_d2 {
+                    normal_disp += wv * (-d2 * inv_r2).exp();
                 }
             }
-            out_positions[i] = vec3(ox, oy, oz);
+            if normal_disp != 0.0 {
+                let nm = if has_wave_u {
+                    self.norm[i]
+                } else {
+                    rest_norm[i]
+                };
+                o += nm * normal_disp;
+            }
+            for &(center, normal, amp, inv_r2, max_d2) in &dent_pre[..n_dents] {
+                let d2 = (o - center).length_squared();
+                if d2 < max_d2 {
+                    o += normal * (amp * (-d2 * inv_r2).exp());
+                }
+            }
+            out_positions[i] = Vec3::from(o);
         }
     }
 
@@ -2388,22 +2553,30 @@ impl WiggyXpbdSolver {
             self.aabb_max = Vec3::ZERO;
             return;
         }
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut min_z = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut max_z = f32::NEG_INFINITY;
-        for pw in &self.pos_w {
-            min_x = min_x.min(pw[0]);
-            min_y = min_y.min(pw[1]);
-            min_z = min_z.min(pw[2]);
-            max_x = max_x.max(pw[0]);
-            max_y = max_y.max(pw[1]);
-            max_z = max_z.max(pw[2]);
+        let mut bb_min = if self.pinned_cache_valid {
+            self.pinned_aabb_min
+        } else {
+            Vec3A::splat(f32::INFINITY)
+        };
+        let mut bb_max = if self.pinned_cache_valid {
+            self.pinned_aabb_max
+        } else {
+            Vec3A::splat(f32::NEG_INFINITY)
+        };
+        if self.pinned_cache_valid {
+            for &vi in &self.mesh.dynamic_verts {
+                let p = self.pos[vi as usize];
+                bb_min = bb_min.min(p);
+                bb_max = bb_max.max(p);
+            }
+        } else {
+            for &p in &self.pos {
+                bb_min = bb_min.min(p);
+                bb_max = bb_max.max(p);
+            }
         }
-        self.aabb_min = vec3(min_x, min_y, min_z);
-        self.aabb_max = vec3(max_x, max_y, max_z);
+        self.aabb_min = Vec3::from(bb_min);
+        self.aabb_max = Vec3::from(bb_max);
     }
 
     #[inline]
@@ -2560,14 +2733,15 @@ fn resolve_reciprocal_vertices_sap(
     body_b: &mut WiggyXpbdSolver,
     contact_dist: f32,
 ) -> u32 {
-    body_a.sort_sap();
-    body_b.sort_sap();
+    body_a.sort_sap_axis(0, false);
+    body_b.sort_sap_axis(0, false);
     let na = body_a.mesh.vertex_count;
     let nb = body_b.mesh.vertex_count;
     let min_dist = contact_dist.max(1.0e-4);
     let min_dist_sq = min_dist * min_dist;
     let friction = 0.5 * (body_a.config.friction + body_b.config.friction);
     let fric_damp = (-friction * 0.25).exp().clamp(0.0, 1.0);
+    let f_m1 = fric_damp - 1.0;
     let mut hits = 0_u32;
     let mut b_start = 0_usize;
 
@@ -2579,64 +2753,44 @@ fn resolve_reciprocal_vertices_sap(
         while b_start < nb && body_b.sap_x[b_start] < x_lo {
             b_start += 1;
         }
-        let pa = body_a.pos_w[ia];
-        let wa = pa[3];
+        let pa = body_a.pos[ia];
+        let wa = body_a.inv_mass[ia];
         for b_k in b_start..nb {
             if body_b.sap_x[b_k] > x_hi {
                 break;
             }
             let ib = body_b.sap_order[b_k] as usize;
-            let pb = body_b.pos_w[ib];
-            let wb = pb[3];
+            let wb = body_b.inv_mass[ib];
             let w_sum = wa + wb;
             if w_sum == 0.0 {
                 continue;
             }
-            let ry = pb[1] - pa[1];
-            if ry.abs() >= min_dist {
+            let pb = body_b.pos[ib];
+            let r = pb - pa;
+            if r.y.abs() >= min_dist || r.z.abs() >= min_dist {
                 continue;
             }
-            let rz = pb[2] - pa[2];
-            if rz.abs() >= min_dist {
-                continue;
-            }
-            let rx = pb[0] - pa[0];
-            let d_sq = rx * rx + ry * ry + rz * rz;
+            let d_sq = r.length_squared();
             if d_sq >= min_dist_sq || d_sq <= 1.0e-14 {
                 continue;
             }
             let dist = d_sq.sqrt();
             let pen = min_dist - dist;
-            let inv_d = 1.0 / dist;
-            let nx = rx * inv_d;
-            let ny = ry * inv_d;
-            let nz = rz * inv_d;
-            let sa = wa / w_sum;
-            let sb = wb / w_sum;
-            body_a.pos_w[ia][0] -= nx * pen * sa;
-            body_a.pos_w[ia][1] -= ny * pen * sa;
-            body_a.pos_w[ia][2] -= nz * pen * sa;
-            body_b.pos_w[ib][0] += nx * pen * sb;
-            body_b.pos_w[ib][1] += ny * pen * sb;
-            body_b.pos_w[ib][2] += nz * pen * sb;
+            let n = r * (1.0 / dist);
+            let inv_ws = 1.0 / w_sum;
+            let sa = wa * inv_ws;
+            let sb = wb * inv_ws;
+            body_a.pos[ia] -= n * (pen * sa);
+            body_b.pos[ib] += n * (pen * sb);
 
             let va = body_a.vel[ia];
             let vb = body_b.vel[ib];
-            let vrx = vb[0] - va[0];
-            let vry = vb[1] - va[1];
-            let vrz = vb[2] - va[2];
-            let v_n = vrx * nx + vry * ny + vrz * nz;
+            let vr = vb - va;
+            let v_n = vr.dot(n);
             let dvn = v_n.max(0.0) - v_n;
-            let f_m1 = fric_damp - 1.0;
-            let dvx = nx * dvn + (vrx - nx * v_n) * f_m1;
-            let dvy = ny * dvn + (vry - ny * v_n) * f_m1;
-            let dvz = nz * dvn + (vrz - nz * v_n) * f_m1;
-            body_a.vel[ia][0] -= dvx * sa;
-            body_a.vel[ia][1] -= dvy * sa;
-            body_a.vel[ia][2] -= dvz * sa;
-            body_b.vel[ib][0] += dvx * sb;
-            body_b.vel[ib][1] += dvy * sb;
-            body_b.vel[ib][2] += dvz * sb;
+            let dv = n * dvn + (vr - n * v_n) * f_m1;
+            body_a.vel[ia] = va - dv * sa;
+            body_b.vel[ib] = vb + dv * sb;
 
             body_a.sleeping = false;
             body_b.sleeping = false;
@@ -2679,58 +2833,36 @@ fn push_verts_against_proxy(
     if r <= 0.0 {
         return 0;
     }
-    let ab = b - a;
+    let a_a = Vec3A::from(a);
+    let ab = Vec3A::from(b) - a_a;
     let ab_sq = ab.length_squared();
+    let inv_ab_sq = if ab_sq > 1.0e-12 { 1.0 / ab_sq } else { 0.0 };
     let r_sq = r * r;
-    let mut acc_rx = 0.0_f32;
-    let mut acc_ry = 0.0_f32;
-    let mut acc_rz = 0.0_f32;
+    let mut acc_r = Vec3A::ZERO;
     let mut hits = 0_u32;
 
-    for pw in &mut mover.pos_w {
-        if pw[3] == 0.0 {
-            continue;
-        }
-        let p = vec3(pw[0], pw[1], pw[2]);
-        let t = if ab_sq > 1.0e-12 {
-            (p - a).dot(ab) / ab_sq
-        } else {
-            0.0
-        }
-        .clamp(0.0, 1.0);
-        let q = a + ab * t;
-        let dx = p.x - q.x;
-        let dy = p.y - q.y;
-        let dz = p.z - q.z;
-        let d_sq = dx * dx + dy * dy + dz * dz;
+    for &vi in &mover.mesh.dynamic_verts {
+        let i = vi as usize;
+        let p = mover.pos[i];
+        let t = ((p - a_a).dot(ab) * inv_ab_sq).clamp(0.0, 1.0);
+        let q = a_a + ab * t;
+        let d_vec = p - q;
+        let d_sq = d_vec.length_squared();
         if d_sq < r_sq && d_sq > 1.0e-14 {
             let d = d_sq.sqrt();
             let pen = r - d;
-            let nx = dx / d;
-            let ny = dy / d;
-            let nz = dz / d;
-            pw[0] += nx * pen * mover_share;
-            pw[1] += ny * pen * mover_share;
-            pw[2] += nz * pen * mover_share;
-            acc_rx -= nx * pen * other_share;
-            acc_ry -= ny * pen * other_share;
-            acc_rz -= nz * pen * other_share;
+            let n = d_vec * (1.0 / d);
+            mover.pos[i] = p + n * (pen * mover_share);
+            acc_r -= n * (pen * other_share);
             mover.sleeping = false;
             hits += 1;
         }
     }
 
     if hits > 0 {
-        let inv_hits = 1.0 / hits as f32;
-        let sx = acc_rx * inv_hits;
-        let sy = acc_ry * inv_hits;
-        let sz = acc_rz * inv_hits;
-        for pw in &mut other.pos_w {
-            if pw[3] > 0.0 {
-                pw[0] += sx;
-                pw[1] += sy;
-                pw[2] += sz;
-            }
+        let s = acc_r * (1.0 / hits as f32);
+        for &vi in &other.mesh.dynamic_verts {
+            other.pos[vi as usize] += s;
         }
         other.sleeping = false;
     }

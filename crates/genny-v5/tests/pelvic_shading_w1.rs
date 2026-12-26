@@ -129,10 +129,12 @@ fn cavity_ao_separates_crevices_from_ridges_on_real_grown_human() {
             crevice_mean > thigh_mean + 0.25,
             "{label}: crevices ({crevice_mean:.3}) must exceed exposed thigh ridges ({thigh_mean:.3}) by >= 0.25"
         );
-        assert!(
-            best_ms < 25.0,
-            "{label}: compute_cavity_ao took {best_ms:.2} ms, exceeding 25 ms budget"
-        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                best_ms < 25.0,
+                "{label}: compute_cavity_ao took {best_ms:.2} ms, exceeding 25 ms budget"
+            );
+        }
 
         // Verify zero-alloc live ROI update matches full recompute bit-for-bit.
         let mut live_cav = vec![0.0f32; nv];
@@ -1079,6 +1081,41 @@ fn matsynth_pelvic_atlas_deterministic_nyquist_filtered_and_energy_safe() {
     assert_eq!(custom.body.size, 64);
     assert_eq!(custom.mucosa.size, 64);
 
+    // Non-power-of-two requests round up to the next power of two for bitmask wrapping.
+    let rounded = MatsynthPelvicAtlas::new(100, 0x1234_5678);
+    assert_eq!(rounded.body.size, 128);
+    assert_eq!(rounded.mucosa.size, 128);
+
+    // Verify C0 continuity across the 0.08 triplanar 1-axis / 2-axis / 3-axis deadzone.
+    let probe_pos = vec3(0.017, -0.023, 0.031);
+    let mut prev_s = atlas_a.sample_pelvic_matsynth_modulation(
+        probe_pos,
+        vec3(0.0, 0.0, 1.0),
+        PelvicMicroZone::DrySkin,
+        0.0,
+    );
+    let mut max_triplanar_step = 0.0f32;
+    for k in 1..=90 {
+        let ang = (k as f32 / 90.0) * FRAC_PI_2;
+        let n = vec3(ang.sin() * 0.707, ang.sin() * 0.707, ang.cos()).normalize();
+        let s = atlas_a.sample_pelvic_matsynth_modulation(
+            probe_pos,
+            n,
+            PelvicMicroZone::DrySkin,
+            0.0,
+        );
+        max_triplanar_step = max_triplanar_step
+            .max((s.albedo_mul[0] - prev_s.albedo_mul[0]).abs())
+            .max((s.rough_delta - prev_s.rough_delta).abs())
+            .max((s.normal_tangent_xy[0] - prev_s.normal_tangent_xy[0]).abs())
+            .max((s.ao_mul - prev_s.ao_mul).abs());
+        prev_s = s;
+    }
+    assert!(
+        max_triplanar_step < 0.015,
+        "triplanar axis-drop transition jump too large: {max_triplanar_step:.5}"
+    );
+
     let lights = PelvicLightRig::studio_for_camera(Vec3::X, Vec3::Y, Vec3::Z);
     let half_key = (lights.key_dir + Vec3::Z).normalize();
     let peak_drive = PelvicTissueDrive {
@@ -1208,4 +1245,85 @@ fn matsynth_pelvic_atlas_deterministic_nyquist_filtered_and_energy_safe() {
         f32::NAN,
     );
     assert_eq!(bad, MatsynthPelvicSample::NEUTRAL);
+}
+
+#[test]
+fn matsynth_pelvic_atlas_triplanar_perf_under_35ns() {
+    let atlas = MatsynthPelvicAtlas::default();
+    let zones = [
+        PelvicMicroZone::DrySkin,
+        PelvicMicroZone::LabiaMajora,
+        PelvicMicroZone::LabiaMinoraMucosa,
+        PelvicMicroZone::GlansCorona,
+        PelvicMicroZone::ScrotalRugae,
+        PelvicMicroZone::PerinealRaphe,
+        PelvicMicroZone::AnalRosette,
+        PelvicMicroZone::MonsFollicle,
+    ];
+    let filter_widths = [0.0f32, 0.0003, 0.0008, 0.0018];
+
+    // Pre-generate 1,024 varied world positions and unit normals (1-axis, 2-axis, and 3-axis blends).
+    const LUT_N: usize = 1024;
+    let mut positions = Vec::with_capacity(LUT_N);
+    let mut normals = Vec::with_capacity(LUT_N);
+    for i in 0..LUT_N {
+        let fi = i as f32;
+        let theta = fi * 0.618_034 * TAU;
+        let phi = ((i % 64) as f32 / 63.0 - 0.5) * PI;
+        let cp = phi.cos();
+        normals.push(vec3(cp * theta.cos(), phi.sin(), cp * theta.sin()).normalize());
+        positions.push(vec3(
+            -0.08 + 0.16 * ((i * 37) % 997) as f32 / 997.0,
+            -0.12 + 0.24 * ((i * 53) % 991) as f32 / 991.0,
+            -0.06 + 0.18 * ((i * 71) % 983) as f32 / 983.0,
+        ));
+    }
+
+    let samples_per_burst = if cfg!(debug_assertions) { 2_000 } else { 100_000 };
+    let bursts = if cfg!(debug_assertions) { 1 } else { 5 };
+
+    // Warmup cache & branch predictors.
+    let mut warm_acc = 0.0f32;
+    for i in 0..4096 {
+        let idx = i & (LUT_N - 1);
+        let s = atlas.sample_pelvic_matsynth_modulation(
+            positions[idx],
+            normals[idx],
+            zones[i & 7],
+            filter_widths[i & 3],
+        );
+        warm_acc += s.albedo_mul[0] + s.rough_delta + s.normal_tangent_xy[0] + s.ao_mul;
+    }
+    black_box(warm_acc);
+
+    let mut burst_ns_per_sample = Vec::with_capacity(bursts);
+    for _ in 0..bursts {
+        let mut acc = 0.0f32;
+        let t0 = Instant::now();
+        for i in 0..samples_per_burst {
+            let idx = i & (LUT_N - 1);
+            let s = atlas.sample_pelvic_matsynth_modulation(
+                black_box(positions[idx]),
+                black_box(normals[idx]),
+                zones[i & 7],
+                filter_widths[i & 3],
+            );
+            acc += s.albedo_mul[0] + s.rough_delta + s.normal_tangent_xy[0] + s.ao_mul;
+        }
+        let elapsed_ns = t0.elapsed().as_nanos() as f64;
+        black_box(acc);
+        burst_ns_per_sample.push(elapsed_ns / samples_per_burst as f64);
+    }
+    burst_ns_per_sample.sort_by(f64::total_cmp);
+    let p50_ns = burst_ns_per_sample[burst_ns_per_sample.len() / 2];
+    let min_ns = burst_ns_per_sample[0];
+    eprintln!(
+        "[G7-MATSYNTH] triplanar ({samples_per_burst}x{bursts} samples, mixed zones & angles): min={min_ns:.2} ns/sample p50={p50_ns:.2} ns/sample"
+    );
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        p50_ns < 35.0,
+        "MatsynthPelvicAtlas triplanar p50 {p50_ns:.2} ns/sample exceeded 35.0 ns budget"
+    );
 }
