@@ -2308,18 +2308,23 @@ impl PelvicMicroRig {
                     .clamp(-0.0025, 0.0135)
                     * sc;
                 let maj_lat = if delta_only {
-                    (0.0068 * hip_abd + 0.0026 * ap + 0.0046 * retract_labia - 0.0012 * pf_dyn)
-                        .clamp(-0.0020, 0.0115)
+                    (0.0024 * hip_abd + 0.0010 * ap + 0.0018 * retract_labia - 0.0008 * pf_dyn)
+                        .clamp(-0.0016, 0.0038)
                         * sc
                 } else {
                     maj_lat_full
                 };
-                let maj_roll = (0.14 * e_dyn
-                    + 0.22 * hip_abd
-                    + 0.08 * ap
-                    + 0.14 * retract_labia
-                    - 0.08 * pf_dyn)
-                    .clamp(-0.18, 0.44);
+                let maj_roll = if delta_only {
+                    (0.08 * hip_abd + 0.03 * ap + 0.06 * retract_labia - 0.05 * pf_dyn)
+                        .clamp(-0.12, 0.14)
+                } else {
+                    (0.14 * e_dyn
+                        + 0.22 * hip_abd
+                        + 0.08 * ap
+                        + 0.14 * retract_labia
+                        - 0.08 * pf_dyn)
+                        .clamp(-0.18, 0.44)
+                };
                 let maj_out = (0.0018 * e_dyn + 0.0010 * fold * (1.0 - if delta_only { 0.65 } else { 0.0 })) * sc;
                 let maj_pf_up = vec3(0.0, 0.0038 * pf_dyn * sc, 0.0);
 
@@ -2347,18 +2352,23 @@ impl PelvicMicroRig {
                     .clamp(-0.0028, 0.0130)
                     * sc;
                 let min_lat = if delta_only {
-                    (0.0058 * hip_abd + 0.0032 * ap + 0.0044 * retract_labia - 0.0014 * pf_dyn)
-                        .clamp(-0.0022, 0.0110)
+                    (0.0018 * hip_abd + 0.0010 * ap + 0.0014 * retract_labia - 0.0008 * pf_dyn)
+                        .clamp(-0.0014, 0.0030)
                         * sc
                 } else {
                     min_lat_full
                 };
-                let min_roll = (0.18 * e_dyn
-                    + 0.24 * hip_abd
-                    + 0.12 * ap
-                    + 0.16 * retract_labia
-                    - 0.10 * pf_dyn)
-                    .clamp(-0.20, 0.48);
+                let min_roll = if delta_only {
+                    (0.07 * hip_abd + 0.03 * ap + 0.05 * retract_labia - 0.04 * pf_dyn)
+                        .clamp(-0.10, 0.13)
+                } else {
+                    (0.18 * e_dyn
+                        + 0.24 * hip_abd
+                        + 0.12 * ap
+                        + 0.16 * retract_labia
+                        - 0.10 * pf_dyn)
+                        .clamp(-0.20, 0.48)
+                };
                 let min_out = (0.0024 * e_dyn + 0.0010 * fold * (1.0 - if delta_only { 0.65 } else { 0.0 })) * sc;
                 let min_pf_up = vec3(0.0, 0.0042 * pf_dyn * sc, 0.0);
                 tel.labial_spread_mm = maj_lat_full.max(min_lat_full).max(0.0) * 1000.0;
@@ -2382,7 +2392,7 @@ impl PelvicMicroRig {
                 {
                     let j = PelvicFemaleJoint::ClitoralHood as usize;
                     let hood_eff = e.max(hood_ctrl);
-                    let hood_apply = if delta_only { hood_ctrl * 0.65 } else { hood_eff };
+                    let hood_apply = if delta_only { hood_ctrl * 0.42 } else { hood_eff };
                     let retract_m_full = (0.0028 * hood_eff + 0.0008 * hip_abd) * sc;
                     let retract_m = (0.0028 * hood_apply + 0.0008 * hip_abd) * sc;
                     let disp = z_ax * retract_m + out_ax * (0.0010 * hood_apply * sc)
@@ -2402,13 +2412,18 @@ impl PelvicMicroRig {
                 {
                     let j_v = PelvicFemaleJoint::VestibuleRing as usize;
                     let open_dyn = if delta_only { open_canal * 0.45 } else { open_canal };
-                    let v_rad = (1.0
-                        + 0.24 * e_dyn
-                        + 0.24 * ap
-                        + 0.28 * open_dyn
-                        + 0.16 * hip_abd
-                        - 0.22 * pf_dyn)
-                        .clamp(0.72, 1.48);
+                    let v_rad = if delta_only {
+                        (1.0 + 0.12 * ap + 0.14 * open_dyn + 0.08 * hip_abd - 0.14 * pf_dyn)
+                            .clamp(0.78, 1.22)
+                    } else {
+                        (1.0
+                            + 0.24 * e_dyn
+                            + 0.24 * ap
+                            + 0.28 * open_dyn
+                            + 0.16 * hip_abd
+                            - 0.22 * pf_dyn)
+                            .clamp(0.72, 1.48)
+                    };
                     let v_disp = (Vec3::Y * 0.0056 - out_ax * 0.0016) * (pf_dyn * sc);
                     live_local_heads[j_v] = base_joint_local[j_v] + v_disp;
                     let s_v = axis_radial_scale_mat(vest_ax, 1.0, v_rad);
@@ -2416,12 +2431,16 @@ impl PelvicMicroRig {
                     vec_b[j_v] = live_local_heads[j_v] - s_v * base_joint_local[j_v];
 
                     let j_d = PelvicFemaleJoint::IntroitusDeep as usize;
-                    let d_rad = (1.0
-                        + 0.20 * e_dyn
-                        + 0.20 * ap
-                        + 0.24 * open_dyn
-                        - 0.22 * pf_dyn)
-                        .clamp(0.70, 1.42);
+                    let d_rad = if delta_only {
+                        (1.0 + 0.10 * ap + 0.12 * open_dyn - 0.14 * pf_dyn).clamp(0.78, 1.18)
+                    } else {
+                        (1.0
+                            + 0.20 * e_dyn
+                            + 0.20 * ap
+                            + 0.24 * open_dyn
+                            - 0.22 * pf_dyn)
+                            .clamp(0.70, 1.42)
+                    };
                     let d_disp = (Vec3::Y * 0.0062 - out_ax * 0.0020) * (pf_dyn * sc);
                     live_local_heads[j_d] = base_joint_local[j_d] + d_disp;
                     let s_d = axis_radial_scale_mat(vest_ax, 1.0, d_rad);

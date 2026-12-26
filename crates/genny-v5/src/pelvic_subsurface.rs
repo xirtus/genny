@@ -1447,10 +1447,10 @@ impl SubsurfaceOrganSolver {
                 let bulb_full = self.params.vestibular_bulb_fullness;
                 let bulb_amp_l = (0.0036 * r_gain_l * bulb_full).min(0.0024) * sc;
                 let bulb_amp_r = (0.0036 * r_gain_r * bulb_full).min(0.0024) * sc;
-                // - Skene's anterior periurethral cushion elevation: `+1.95 mm` at peak (`∈ [1.5, 2.5 mm]`).
+                // - Skene's anterior periurethral cushion elevation: `+1.7–2.3 mm` at peak (`∈ [1.5, 2.5 mm]`).
                 let skene_amp =
-                    (0.00205 * d.skene_cushion_turgor * self.params.skene_cushion_prominence)
-                        .clamp(0.0, 0.00245)
+                    (0.00238 * d.skene_cushion_turgor * self.params.skene_cushion_prominence)
+                        .clamp(0.0, 0.00248)
                         * sc;
                 // - Clitoral glans & body fullness + hood retraction.
                 let clit_out_amp = (0.00145 * d.clitoral_glans_engorgement) * sc;

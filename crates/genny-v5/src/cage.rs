@@ -311,6 +311,19 @@ impl Default for BuildOptions {
     }
 }
 
+impl BuildOptions {
+    /// Clean mannequin-only build options (no local pelvic refinement, zero explicit anatomy
+    /// when paired with `include_pelvis = false` or `PelvicAnatomyKind::Neutral`).
+    #[must_use]
+    pub fn mannequin_only() -> Self {
+        Self {
+            subd_levels: 1,
+            pelvis_refine_levels: 0,
+            anatomy_params: PelvicAnatomyParams::default(),
+        }
+    }
+}
+
 #[inline]
 fn edge_key(a: u32, b: u32) -> (u32, u32) {
     if a < b { (a, b) } else { (b, a) }

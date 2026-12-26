@@ -36,11 +36,13 @@ use genny_v5::pelvic_instinct::{
 use genny_v5::pelvic_instinct_bridge::{PelvisBridgeFrame, PelvisInstinctBridge};
 use genny_v5::pelvic_live::{LivingPelvisRig, PelvicLiveDriver};
 use genny_v5::pelvic_shading::{
-    CavityAoGraph, MatsynthPelvicAtlas, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
-    PelvicZonalMaterial, aces_filmic_tonemap_rgb, blend_collar_host_normals,
-    classify_pelvic_micro_zone, compute_cavity_ao, grade_pelvic_chromophores,
-    modulate_cavity_live_into, perturb_dorsal_vein_normal, shade_pelvic_barycentric_matsynth,
+    CavityAoGraph, GlandularWetnessField, MatsynthPelvicAtlas, PelvicLightRig,
+    PelvicMicroNormalParams, PelvicMicroZone, PelvicZonalMaterial, aces_filmic_tonemap_rgb,
+    blend_collar_host_normals, classify_pelvic_micro_zone, compute_cavity_ao,
+    grade_pelvic_chromophores, modulate_cavity_live_into, perturb_dorsal_vein_normal,
+    shade_pelvic_barycentric_matsynth,
 };
+use genny_v5::pelvic_subsurface::PhysiCompartmentDrive;
 use genny_v5::pelvis_qa::{
     PelvicFidelityReport, evaluate_pelvis_fidelity, evaluate_pelvis_qa_for_posed_cached,
     evaluate_pelvis_qa_with_muscles_cached, pelvic_roi_vertices,
@@ -126,7 +128,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         flag_val(args, "--out")?.unwrap_or_else(|| "/tmp/genny-v5-out".into()),
     );
     let expr_name = flag_val(args, "--expression")?.unwrap_or_else(|| "neutral".into());
-    let include_pelvis = !args.iter().any(|a| a == "--neutral-pelvis");
+    let include_pelvis = match flag_val(args, "--pelvis")?.as_deref() {
+        Some("off" | "false" | "0" | "neutral" | "mannequin") => false,
+        Some("on" | "true" | "1") => true,
+        Some(other) => return Err(format!("invalid --pelvis value `{other}` (expected on|off)")),
+        None => !args.iter().any(|a| a == "--neutral-pelvis"),
+    };
     let params = PelvicAnatomyParams {
         length_scale: flag_f32(args, "--length", 1.0)?,
         girth_scale: flag_f32(args, "--girth", 1.0)?,
@@ -139,10 +146,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
     let cage = BaseCage::builtin_ref();
     let basis = GennyV5Basis::builtin_ref();
-    let opts = BuildOptions {
-        subd_levels: 1,
-        pelvis_refine_levels: 1,
-        anatomy_params: params,
+        let opts = if include_pelvis {
+        BuildOptions {
+            subd_levels: 1,
+            pelvis_refine_levels: 1,
+            anatomy_params: params,
+        }
+    } else {
+        BuildOptions::mannequin_only()
     };
     let drive = PelvicTissueDrive::default();
     let human = basis.build_archetype(cage, arch, include_pelvis, &drive, &opts);
@@ -350,7 +361,12 @@ fn cmd_export_glb(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(
         flag_val(args, "--out")?.unwrap_or_else(|| format!("/tmp/genny-v5-out/{}.glb", arch.label()).into()),
     );
-    let include_pelvis = !args.iter().any(|a| a == "--neutral-pelvis");
+    let include_pelvis = match flag_val(args, "--pelvis")?.as_deref() {
+        Some("off" | "false" | "0" | "neutral" | "mannequin") => false,
+        Some("on" | "true" | "1") => true,
+        Some(other) => return Err(format!("invalid --pelvis value `{other}` (expected on|off)")),
+        None => !args.iter().any(|a| a == "--neutral-pelvis"),
+    };
     let force_micro_rig = args.iter().any(|a| a == "--pelvic-micro-rig");
     let no_micro_rig = args.iter().any(|a| a == "--no-pelvic-micro-rig");
     if force_micro_rig && no_micro_rig {
@@ -1023,6 +1039,43 @@ impl QaShadingInputs {
         let mut zonal_mats = Vec::with_capacity(nv);
         let mut shaft_vein_mask = vec![0.0f32; nv];
         let mut collar_weights = vec![0.0f32; nv];
+        let female_wet_field = if kind == PelvicAnatomyKind::Female {
+            let comp = PhysiCompartmentDrive::from_pelvic_drive(
+                drive,
+                drive.pelvic_floor_tone,
+                0.0,
+            );
+            let mut z_pub_sum = 0.0f32;
+            let mut z_pub_cnt = 0usize;
+            for rp in &human.rest_positions {
+                if rp.x.abs() < 0.025 * sc && (rp.y - crotch_y).abs() < 0.030 * sc {
+                    z_pub_sum += rp.z;
+                    z_pub_cnt += 1;
+                }
+            }
+            let z_ref = if z_pub_cnt > 0 {
+                z_pub_sum / z_pub_cnt as f32
+            } else {
+                0.0
+            };
+            Some(
+                GlandularWetnessField::for_female_pelvis(
+                    vec3(0.0, crotch_y, z_ref),
+                    vec3(0.0, -0.82, 0.57).normalize(),
+                    vec3(0.0, 0.57, 0.82).normalize(),
+                    sc,
+                )
+                .with_drives(
+                    comp.bartholin_moisture_l,
+                    comp.bartholin_moisture_r,
+                    comp.skene_secretion,
+                    drive.moisture.max(0.20),
+                    comp.labia_minora_vasocongestion,
+                ),
+            )
+        } else {
+            None
+        };
         let mut scro_sum = Vec3::ZERO;
         let mut scro_cnt = 0usize;
         let mut anal_sum = Vec3::ZERO;
@@ -1136,6 +1189,41 @@ impl QaShadingInputs {
                 (0.55 * mask.moisture + 0.45 * zm.moisture).clamp(0.0, 1.0)
             };
             zm.flush = (0.55 * mask.flush + 0.45 * zm.flush).clamp(0.0, 1.0);
+
+            // WB4 Hart's line histological optical step & localized Bartholin's (4/8 o'clock)
+            // + Skene's (5/7 o'clock) glandular wetness modulation on Female vulva/vestibule.
+            if let Some(ref wf) = female_wet_field {
+                if rp.x.abs() < 0.048 * sc
+                    && (rp.y - crotch_y).abs() < 0.075 * sc
+                    && rp.z > -0.095 * sc
+                    && rp.z < 0.115 * sc
+                {
+                    let h = wf.evaluate_harts_line_optical(fitzpatrick_type, rp, drive);
+                    if h.mucosa_blend > 0.02 {
+                        let w_h = h.mucosa_blend.clamp(0.0, 1.0);
+                        zm.roughness = (zm.roughness * (1.0 - 0.55 * w_h)
+                            + h.material.roughness * (0.55 * w_h))
+                            .clamp(0.11, 0.90);
+                        zm.moisture = zm
+                            .moisture
+                            .max((h.total_wetness * 0.92).clamp(0.0, 0.96));
+                        zm.flush = zm
+                            .flush
+                            .max((h.material.flush * 0.85).clamp(0.0, 1.0));
+                        zm.albedo_rgb = [
+                            (zm.albedo_rgb[0] * (1.0 - 0.30 * w_h)
+                                + h.material.albedo_rgb[0] * (0.30 * w_h))
+                                .clamp(0.01, 0.98),
+                            (zm.albedo_rgb[1] * (1.0 - 0.30 * w_h)
+                                + h.material.albedo_rgb[1] * (0.30 * w_h))
+                                .clamp(0.01, 0.98),
+                            (zm.albedo_rgb[2] * (1.0 - 0.30 * w_h)
+                                + h.material.albedo_rgb[2] * (0.30 * w_h))
+                                .clamp(0.01, 0.98),
+                        ];
+                    }
+                }
+            }
 
             zones.push(z);
             zonal_mats.push(zm);
