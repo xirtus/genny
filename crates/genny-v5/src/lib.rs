@@ -23,6 +23,7 @@ pub mod hip_muscles;
 pub mod hydrostatic_tissue;
 pub mod living;
 pub mod oral;
+pub mod pelvic_instinct_bridge;
 pub mod pelvic_live;
 pub mod pelvic_micro_rig;
 pub mod pelvic_sculpt;
@@ -71,6 +72,11 @@ pub use hydrostatic_tissue::{
 };
 pub use living::{LivingFaceDrive, LivingHuman};
 pub use oral::{OralCavity, OralMesh};
+pub use pelvic_instinct_bridge::{
+    KINEMATICS_MAX_DT_S, KINEMATICS_MIN_DT_S, PelvisBridgeFrame, PelvisBridgeStepOutput,
+    PelvisInstinctBridge, PelvisKinematicsTracker, anatomy_channels_to_action_outputs,
+    anatomy_channels_to_bus_targets, decode_anatomy_bus_output,
+};
 pub use pelvic_live::{LivingPelvisRig, PelvicBusTargets, PelvicLiveDriver};
 pub use pelvic_micro_rig::{
     FEMALE_MICRO_JOINT_NAMES, MALE_MICRO_JOINT_NAMES, MICRO_JOINT_COUNT, PelvicFemaleJoint,
