@@ -1892,6 +1892,40 @@ pub fn shade_pelvic_barycentric_filtered(
     burley: &BurleyDiffusionProfile,
     filter_width_m: f32,
 ) -> PelvicShadeBreakdown {
+    shade_pelvic_barycentric_matsynth(
+        mats,
+        corner_normals,
+        corner_cavities,
+        corner_zones,
+        frag_rest_pos,
+        view_dir,
+        bary,
+        micro_params,
+        lights,
+        burley,
+        filter_width_m,
+        None,
+    )
+}
+
+/// Full barycentric pelvic PBR + Burley SSS evaluator with optional Nyquist-filtered
+/// triplanar [`MatsynthPelvicAtlas`] procedural skin/mucosa micro-detail sampling.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn shade_pelvic_barycentric_matsynth(
+    mats: &[PelvicZonalMaterial; 3],
+    corner_normals: &[Vec3; 3],
+    corner_cavities: &[f32; 3],
+    corner_zones: &[PelvicMicroZone; 3],
+    frag_rest_pos: Vec3,
+    view_dir: Vec3,
+    bary: [f32; 3],
+    micro_params: &PelvicMicroNormalParams,
+    lights: &PelvicLightRig,
+    burley: &BurleyDiffusionProfile,
+    filter_width_m: f32,
+    matsynth: Option<&MatsynthPelvicAtlas>,
+) -> PelvicShadeBreakdown {
     let w = normalize_barycentric(bary);
     let mat = blend_pelvic_zonal_material(mats, w);
     let n_macro = sanitize_unit(
@@ -1931,7 +1965,7 @@ pub fn shade_pelvic_barycentric_filtered(
         sanitize_unit(n_acc, n_macro)
     };
 
-    let frag_in = PelvicFragmentInput {
+    let mut frag_in = PelvicFragmentInput {
         normal: n_shaded,
         view_dir,
         albedo_rgb: mat.albedo_rgb,
@@ -1941,6 +1975,23 @@ pub fn shade_pelvic_barycentric_filtered(
         thickness_norm: mat.thickness_norm,
         flush: mat.flush,
     };
+
+    if let Some(atlas) = matsynth {
+        let dom_zone = if w[0] >= w[1] && w[0] >= w[2] {
+            corner_zones[0]
+        } else if w[1] >= w[2] {
+            corner_zones[1]
+        } else {
+            corner_zones[2]
+        };
+        let ms = atlas.sample_pelvic_matsynth_modulation(
+            frag_rest_pos,
+            n_macro,
+            dom_zone,
+            filter_width_m,
+        );
+        frag_in = ms.apply_to_fragment(&frag_in);
+    }
 
     // Use the caller's profile blended subtly with the zonal [1.0, 0.20, 0.10] SSS radius.
     let zone_burley = BurleyDiffusionProfile {

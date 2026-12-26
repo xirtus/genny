@@ -9,10 +9,12 @@
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use bevy_math::{Quat, Vec3, vec3};
 use foreplay_motion::face_instinct::default_starter_curriculum;
+use foreplay_motion::rig_instinct::{InstinctBus, RigClass};
 use foreplay_motion::{
     FACE_CHANNEL_NAMES, FaceContext, FaceInstinct, FaceMicroLife, FaceMuscleState, InstinctPack,
     MicroExpressionKind, PackMetadata, SpeechVisemeDriver,
@@ -27,12 +29,17 @@ use genny_v5::anatomy_contracts::{
 };
 use genny_v5::glb_export::compute_pelvic_morph_targets_for_human;
 use genny_v5::hip_muscles::{HIP_MUSCLE_COUNT, HipMuscleCoupling, HipMuscleId, HipPelvisMuscleRig};
+use genny_v5::pelvic_instinct::{
+    PelvisInstinctDataset, PelvisTrainConfig, build_neutral_sibling_bus, build_shareable_fpack02,
+    load_pelvis_instinct_from_fpack02, save_fpack02_file, train_pelvis_instinct,
+};
+use genny_v5::pelvic_instinct_bridge::{PelvisBridgeFrame, PelvisInstinctBridge};
 use genny_v5::pelvic_live::{LivingPelvisRig, PelvicLiveDriver};
 use genny_v5::pelvic_shading::{
-    CavityAoGraph, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone, PelvicZonalMaterial,
-    aces_filmic_tonemap_rgb, blend_collar_host_normals, classify_pelvic_micro_zone,
-    compute_cavity_ao, grade_pelvic_chromophores, modulate_cavity_live_into,
-    perturb_dorsal_vein_normal, shade_pelvic_barycentric_filtered,
+    CavityAoGraph, MatsynthPelvicAtlas, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
+    PelvicZonalMaterial, aces_filmic_tonemap_rgb, blend_collar_host_normals,
+    classify_pelvic_micro_zone, compute_cavity_ao, grade_pelvic_chromophores,
+    modulate_cavity_live_into, perturb_dorsal_vein_normal, shade_pelvic_barycentric_matsynth,
 };
 use genny_v5::pelvis_qa::{
     PelvicFidelityReport, evaluate_pelvis_fidelity, evaluate_pelvis_qa_for_posed_cached,
@@ -42,12 +49,18 @@ use genny_v5::wiggy_xpbd::{SoftCollider, WiggyStepInput, WiggyXpbdSolver};
 use genny_v5::{
     Archetype, BaseCage, BiophysicalChromophores, BuildOptions, BurleyDiffusionProfile,
     DEFAULT_IRIS_RGB, ExtraSubmesh, FaceAndScalpGroom, FacialMuscleRig, FastSubdStencil,
-    GennyV5Basis, GlbExportOptions, GrownHuman, HairColorPreset, HairStylePreset, HumanBone,
-    HumanPose, MatsynthSkinSpec, MatsynthSkinTextures, OralCavity, PelvicAnatomyKind,
-    PelvicAnatomyParams, PosedFace, SkinChartRegion, SkinSwatch, StrainSample,
-    SurfaceStrainSolver, apply_kelvinlets_into, cheek_compression_bulge, compute_smooth_normals,
-    export_rigged_glb, measure_height, standard_pelvis_stress_poses, validate_glb_bytes,
+    GennyInstinctRouter, GennyV5Basis, GlbExportOptions, GrownHuman, HairColorPreset,
+    HairStylePreset, HumanBone, HumanPose, LivingHuman, MatsynthSkinSpec, MatsynthSkinTextures,
+    OralCavity, PelvicAnatomyKind, PelvicAnatomyParams, PosedFace, SkinChartRegion, SkinSwatch,
+    StrainSample, SurfaceStrainSolver, apply_kelvinlets_into, cheek_compression_bulge,
+    compute_smooth_normals, export_rigged_glb, measure_height, standard_pelvis_stress_poses,
+    validate_glb_bytes,
 };
+
+fn shared_matsynth_pelvic_atlas() -> &'static MatsynthPelvicAtlas {
+    static ATLAS: OnceLock<MatsynthPelvicAtlas> = OnceLock::new();
+    ATLAS.get_or_init(MatsynthPelvicAtlas::default)
+}
 
 fn parse_hair_color(s: &str) -> Result<HairColorPreset, String> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -1478,8 +1491,8 @@ fn render_qa_tile(
                             strength: if grazing_back { 0.0 } else { 1.0 },
                             anatomy_center,
                         };
-                        // Nyquist band-limited barycentric PBR + Burley SSS (`G-W2-3`).
-                        let br = shade_pelvic_barycentric_filtered(
+                        // Nyquist band-limited barycentric PBR + Burley SSS + MatSynth triplanar skin/mucosa micro-detail.
+                        let br = shade_pelvic_barycentric_matsynth(
                             &corner_mats,
                             &corner_norms,
                             &corner_cavs,
@@ -1491,6 +1504,11 @@ fn render_qa_tile(
                             &lights,
                             burley,
                             filter_width_m,
+                            if grazing_back {
+                                None
+                            } else {
+                                Some(shared_matsynth_pelvic_atlas())
+                            },
                         );
                         let spec_scale = if grazing_back {
                             0.02
@@ -2014,11 +2032,43 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
     let mut multiangle_canvas = RgbCanvas::new(4 * tile + 5 * pad, 2 * tile + 3 * pad, [18, 20, 26]);
     let mut sweep_canvas = RgbCanvas::new(4 * tile + 5 * pad, 2 * tile + 3 * pad, [18, 20, 26]);
     let mut controls_canvas = RgbCanvas::new(4 * tile + 5 * pad, 2 * tile + 3 * pad, [18, 20, 26]);
+    let mut instinct_canvas = RgbCanvas::new(4 * tile + 5 * pad, 2 * tile + 3 * pad, [18, 20, 26]);
     let mut muscles_canvas = RgbCanvas::new(
         poses.len() * tile + (poses.len() + 1) * pad,
         4 * tile + 5 * pad,
         [18, 20, 26],
     );
+
+    // Train & round-trip a real `/rig/biped/anatomy` `FPACK02` Instinct brain once for
+    // live `PelvisInstinctBridge` playback captures on `qa_pelvis_instinct_sheet.png`.
+    let instinct_dataset = PelvisInstinctDataset::generate_biomechanical(0x5045_4C56_4953_0001);
+    let trained_pelvis = train_pelvis_instinct(&instinct_dataset, &PelvisTrainConfig::default());
+    let trained_pack = build_shareable_fpack02(
+        &trained_pelvis,
+        "genny-v5-pelvis-instinct",
+        "Genny v5 Cleanroom",
+        vec![
+            build_neutral_sibling_bus(
+                RigClass::Quadruped,
+                "Pelvis",
+                &["PawFL", "PawFR", "PawBL", "PawBR"],
+                &["Spine", "Tail"],
+                "neutral_quadruped",
+            ),
+            build_neutral_sibling_bus(
+                RigClass::Arachnid,
+                "Thorax",
+                &["Leg1L", "Leg1R", "Leg4L", "Leg4R"],
+                &["Abdomen", "PedipalpL"],
+                "neutral_arachnid",
+            ),
+        ],
+    );
+    let trained_pack_bytes = trained_pack.to_bytes();
+    let (_loaded_pack, loaded_instinct) = load_pelvis_instinct_from_fpack02(&trained_pack_bytes)
+        .map_err(|e| format!("FPACK02 /rig/biped/anatomy round-trip failed: {e:?}"))?;
+    let shared_instinct_bus = InstinctBus::new(vec![loaded_instinct]);
+    let mut instinct_bridge_p50_us = 0.0f64;
 
     let inspect_pose = make_pelvis_inspect_pose();
     let lateral_pose = make_pelvis_lateral_pose();
@@ -2659,6 +2709,174 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
             );
         }
 
+        // 7th Proof Sheet (`qa_pelvis_instinct_sheet.png`): REAL trained & FPACK02-round-tripped
+        // `/rig/biped/anatomy` RigInstinct driving `PelvisInstinctBridge::step_checked` ->
+        // `LivingPelvisRig` (`PelvicMicroRig` + `PelvicLiveDriver`) across 4 coupled states!
+        let mut i_router = GennyInstinctRouter::new(LivingHuman::new(
+            foreplay_skin::Physique::default(),
+            foreplay_skin::Surroundings::mild(),
+        ))
+        .with_bus(shared_instinct_bus.clone());
+        i_router.set_anatomy_enabled(true);
+        let i_hash = Some(trained_pelvis.metrics.schema_hash);
+        let instinct_scenes: [(&str, &str, f32, f32, f32, f32); 4] = [
+            ("Instinct Walk", "Walk", 0.15, 0.15, 78.0, 0.0),
+            ("Instinct Squat+PF", "DeepSquat", 0.35, 0.85, 96.0, 0.2),
+            ("Instinct Abd+Peak", "WideAbduction", 0.88, 0.25, 112.0, 0.35),
+            ("Instinct Recoil", "Run", 0.72, 0.65, 128.0, 0.6),
+        ];
+        let mut bridge_step_us: Vec<f64> = Vec::with_capacity(instinct_scenes.len() * 4);
+        for (col, (ilabel, pose_name, eng_t, pf_t, bpm, contact)) in
+            instinct_scenes.iter().enumerate()
+        {
+            let mut i_human = rest_h.clone();
+            let (_, mut i_rig) = LivingPelvisRig::for_archetype(cage, basis, *arch, &opts);
+            let mut i_bridge = PelvisInstinctBridge::for_human(&i_human);
+            let i_pose = poses
+                .iter()
+                .find(|(n, _)| *n == *pose_name)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_else(|| inspect_pose.clone());
+            let i_drv = PelvicTissueDrive {
+                engorgement: *eng_t,
+                perfusion: *eng_t,
+                moisture: (*eng_t * 0.85).clamp(0.0, 1.0),
+                color_shift: *eng_t,
+                pelvic_floor_tone: *pf_t,
+                ..PelvicTissueDrive::default()
+            }
+            .sanitized();
+            let mut last_out = None;
+            for step_i in 0..4usize {
+                let frame = PelvisBridgeFrame {
+                    dt_s: 1.0 / 60.0,
+                    gait_phase: (step_i as f32) * 0.75 + (col as f32) * 0.5,
+                    breath_phase: (step_i as f32) * 0.4,
+                    heart_bpm: *bpm,
+                    drive: i_drv,
+                    thermal_delta: 0.1,
+                    contact_cue: *contact,
+                    foreskin_retract: (*eng_t * 0.75).clamp(0.0, 1.0),
+                    hip_coupling: None,
+                };
+                let t0 = Instant::now();
+                let out = i_bridge
+                    .step_checked(
+                        &i_router,
+                        &RigClass::BipedAnatomy,
+                        i_hash,
+                        &i_pose,
+                        &frame,
+                        &mut i_rig,
+                        &mut i_human,
+                        None,
+                    )
+                    .map_err(|e| format!("PelvisInstinctBridge step_checked failed: {e:?}"))?;
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if step_i >= 1 {
+                    bridge_step_us.push(us);
+                }
+                last_out = Some(out);
+            }
+            let out = last_out.expect("4 bridge steps executed");
+            let mut ip_pos = i_bridge.posed_positions().to_vec();
+            let ip_nrm_pre = compute_smooth_normals(&ip_pos, &i_human.indices);
+            let _ = hip_muscles.apply_hip_muscles_into(
+                &i_pose,
+                &i_human.rest_heads,
+                &i_human.parents,
+                out.channels.levator_ani,
+                &mut ip_pos,
+                &ip_nrm_pre,
+            );
+            let ip_nrm = compute_smooth_normals(&ip_pos, &i_human.indices);
+            let i_shd = QaShadingInputs::build_cached(
+                &i_human,
+                &ip_pos,
+                &ip_nrm,
+                kind,
+                &i_drv,
+                2,
+                if i_human.rest_positions.len() == peak_nv {
+                    Some(&peak_ao_graph)
+                } else {
+                    None
+                },
+                if i_human.rest_positions.len() == peak_nv {
+                    Some(&roi)
+                } else {
+                    None
+                },
+                if i_human.rest_positions.len() == peak_nv {
+                    Some(&peak_base_ao)
+                } else {
+                    None
+                },
+                Some(out.action_outputs.pressures.dorsal_vein_relief),
+            );
+            let i_cen = qa_find_pelvis_center(&ip_pos, &i_human.rest_positions)
+                + if row == 1 && col >= 2 {
+                    vec3(0.0, 0.045, 0.030)
+                } else {
+                    Vec3::ZERO
+                };
+            let i_span = if row == 0 {
+                if col == 1 { 0.34 } else { 0.27 }
+            } else if col >= 2 {
+                0.44
+            } else {
+                0.38
+            };
+            let ox = pad + col * (tile + pad);
+            let oy = pad + row * (tile + pad);
+            render_qa_tile(
+                &mut instinct_canvas,
+                ox,
+                oy,
+                tile,
+                &ip_pos,
+                &i_human.rest_positions,
+                &ip_nrm,
+                &i_shd,
+                &i_human.indices,
+                QaTileOverlay::None,
+                &burley,
+                i_cen,
+                i_span,
+                if col == 1 { 0.0 } else { 18.0 },
+                if col == 1 { -55.0 } else { *default_pitch },
+                2,
+                None,
+            );
+            draw_hud_pill(
+                &mut instinct_canvas,
+                ox + 6,
+                oy + 6,
+                &format!("{short_tag}: {ilabel}"),
+                1,
+                [242, 245, 250],
+                [130, 150, 180],
+            );
+            draw_hud_pill(
+                &mut instinct_canvas,
+                ox + 6,
+                oy + tile - 19,
+                &format!(
+                    "P={:.1}kPa pf={:.2} sp={:.2}",
+                    out.action_outputs.pressures.p_cavernosa_kpa,
+                    out.channels.levator_ani,
+                    out.channels.labial_spread,
+                ),
+                1,
+                [195, 225, 255],
+                [100, 145, 210],
+            );
+        }
+        bridge_step_us.sort_by(f64::total_cmp);
+        if !bridge_step_us.is_empty() {
+            instinct_bridge_p50_us = instinct_bridge_p50_us.max(bridge_step_us[bridge_step_us.len() / 2]);
+        }
+
         let mut pose_json_rows: Vec<String> = Vec::with_capacity(poses.len() + 1);
         let solver = SurfaceStrainSolver::build(&human.rest_positions, &human.indices, &roi);
         let mut strain_samples = vec![StrainSample::default(); solver.roi_vertex_count()];
@@ -3213,14 +3431,32 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
         &controls_canvas.pixels,
     )?;
 
+    let instinct_path = out_dir.join("qa_pelvis_instinct_sheet.png");
+    write_rgb_png(
+        &instinct_path,
+        instinct_canvas.width,
+        instinct_canvas.height,
+        &instinct_canvas.pixels,
+    )?;
+
     let all_strict_pass = !strict_failed && !fidelity_strict_failed;
     let report_json_path = out_dir.join("qa_pelvis_report.json");
     let report_json = format!(
-        "{{\n  \"strict\": {strict},\n  \"fidelity\": {show_fidelity},\n  \"watertight_pass\": {},\n  \"strict_pass\": {},\n  \"fidelity_pass\": {},\n  \"wiggy_xpbd_active_p50_us\": {:.3},\n  \"physiology_peak\": {{\n    \"heart_bpm\": {:.3},\n    \"cvp\": {:.3},\n    \"ventilation\": {:.3},\n    \"other_flow_l_min\": {:.3},\n    \"engorgement\": {:.4},\n    \"moisture\": {:.4},\n    \"color_shift\": {:.4},\n    \"pelvic_floor_tone\": {:.4}\n  }},\n  \"archetypes\": [\n{}\n  ],\n  \"artifacts\": [\n    \"qa_pelvis_multiangle.png\",\n    \"qa_pelvis_physiology_sweep.png\",\n    \"qa_pelvis_rigged_female.png\",\n    \"qa_pelvis_rigged_male.png\",\n    \"qa_pelvis_muscles_sheet.png\",\n    \"qa_pelvis_aaa_controls_sheet.png\",\n    \"qa_pelvis_report.json\"\n  ]\n}}\n",
+        "{{\n  \"strict\": {strict},\n  \"fidelity\": {show_fidelity},\n  \"watertight_pass\": {},\n  \"strict_pass\": {},\n  \"fidelity_pass\": {},\n  \"wiggy_xpbd_active_p50_us\": {:.3},\n  \"instinct_pelvis\": {{\n    \"schema_hash\": \"{:016x}\",\n    \"fpack02_bytes\": {},\n    \"train_samples\": {},\n    \"holdout_samples\": {},\n    \"train_rmse\": {:.5},\n    \"holdout_rmse\": {:.5},\n    \"baseline_rmse\": {:.5},\n    \"improvement_ratio\": {:.3},\n    \"infer_p50_us\": {:.3},\n    \"bridge_step_p50_us\": {:.3}\n  }},\n  \"physiology_peak\": {{\n    \"heart_bpm\": {:.3},\n    \"cvp\": {:.3},\n    \"ventilation\": {:.3},\n    \"other_flow_l_min\": {:.3},\n    \"engorgement\": {:.4},\n    \"moisture\": {:.4},\n    \"color_shift\": {:.4},\n    \"pelvic_floor_tone\": {:.4}\n  }},\n  \"archetypes\": [\n{}\n  ],\n  \"artifacts\": [\n    \"qa_pelvis_multiangle.png\",\n    \"qa_pelvis_physiology_sweep.png\",\n    \"qa_pelvis_rigged_female.png\",\n    \"qa_pelvis_rigged_male.png\",\n    \"qa_pelvis_muscles_sheet.png\",\n    \"qa_pelvis_aaa_controls_sheet.png\",\n    \"qa_pelvis_instinct_sheet.png\",\n    \"qa_pelvis_report.json\"\n  ]\n}}\n",
         !watertight_failed,
         all_strict_pass,
         !fidelity_strict_failed,
         max_wiggy_active_p50_us,
+        trained_pelvis.metrics.schema_hash,
+        trained_pack_bytes.len(),
+        trained_pelvis.metrics.train_samples,
+        trained_pelvis.metrics.holdout_samples,
+        trained_pelvis.metrics.train_rmse,
+        trained_pelvis.metrics.holdout_rmse,
+        trained_pelvis.metrics.baseline_rmse,
+        trained_pelvis.metrics.improvement_ratio,
+        trained_pelvis.metrics.infer_p50_us,
+        instinct_bridge_p50_us,
         phys.blood.heart_bpm,
         phys.blood.cvp,
         phys.breath.ventilation,
@@ -3238,6 +3474,7 @@ fn cmd_qa_pelvis(args: &[String]) -> Result<(), String> {
     println!("Wrote {}", sweep_path.display());
     println!("Wrote {}", muscles_path.display());
     println!("Wrote {}", controls_path.display());
+    println!("Wrote {}", instinct_path.display());
     println!("Wrote {}", report_json_path.display());
 
     if watertight_failed {
@@ -3840,12 +4077,123 @@ fn cmd_bench() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_train_pelvis_instinct(args: &[String]) -> Result<(), String> {
+    let mut out_path = PathBuf::from("/tmp/genny_pelvis_instinct.fipack");
+    let mut seed: u64 = 0x5045_4C56_4953_0001;
+    let mut epochs: usize = PelvisTrainConfig::default().epochs;
+    let mut pack_name = String::from("genny-v5-pelvis-instinct");
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--seed" if i + 1 < args.len() => {
+                seed = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+                i += 2;
+            }
+            "--epochs" if i + 1 < args.len() => {
+                epochs = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --epochs: {e}"))?;
+                i += 2;
+            }
+            "--name" if i + 1 < args.len() => {
+                pack_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown train-pelvis-instinct arg: {other}")),
+        }
+    }
+
+    let t0 = Instant::now();
+    let dataset = PelvisInstinctDataset::generate_biomechanical(seed);
+    let cfg = PelvisTrainConfig {
+        epochs,
+        seed,
+        ..PelvisTrainConfig::default()
+    };
+    let trained = train_pelvis_instinct(&dataset, &cfg);
+    let pack = build_shareable_fpack02(
+        &trained,
+        &pack_name,
+        "Genny v5 Cleanroom",
+        vec![
+            build_neutral_sibling_bus(
+                RigClass::Quadruped,
+                "Pelvis",
+                &["PawFL", "PawFR", "PawBL", "PawBR"],
+                &["Spine", "Tail"],
+                "neutral_quadruped",
+            ),
+            build_neutral_sibling_bus(
+                RigClass::Arachnid,
+                "Thorax",
+                &["Leg1L", "Leg1R", "Leg4L", "Leg4R"],
+                &["Abdomen", "PedipalpL"],
+                "neutral_arachnid",
+            ),
+        ],
+    );
+    save_fpack02_file(&pack, &out_path).map_err(|e| format!("save FPACK02 failed: {e}"))?;
+    let bytes_len = std::fs::metadata(&out_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let m = trained.metrics;
+
+    if json_mode {
+        println!(
+            "{{\"out\":\"{}\",\"bytes\":{},\"buses\":{},\"schema_hash\":\"{:016x}\",\"train_samples\":{},\"holdout_samples\":{},\"train_rmse\":{:.5},\"holdout_rmse\":{:.5},\"baseline_rmse\":{:.5},\"improvement_ratio\":{:.3},\"infer_p50_us\":{:.3},\"train_elapsed_ms\":{:.2}}}",
+            out_path.display(),
+            bytes_len,
+            pack.buses().len(),
+            m.schema_hash,
+            m.train_samples,
+            m.holdout_samples,
+            m.train_rmse,
+            m.holdout_rmse,
+            m.baseline_rmse,
+            m.improvement_ratio,
+            m.infer_p50_us,
+            elapsed_ms,
+        );
+    } else {
+        println!(
+            "Trained & saved FPACK02 Pelvis Instinct -> {} ({} bytes, {} isolated buses) in {:.1} ms\n  schema_hash={:016x} | train={} holdout={} | train_rmse={:.5} holdout_rmse={:.5} vs baseline={:.5} ({:.2}x gain) | infer_p50={:.3} us",
+            out_path.display(),
+            bytes_len,
+            pack.buses().len(),
+            elapsed_ms,
+            m.schema_hash,
+            m.train_samples,
+            m.holdout_samples,
+            m.train_rmse,
+            m.holdout_rmse,
+            m.baseline_rmse,
+            m.improvement_ratio,
+            m.infer_p50_us,
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("build") => cmd_build(&args[1..]),
         Some("export-glb") => cmd_export_glb(&args[1..]),
         Some("train-face-pack") => cmd_train_face_pack(&args[1..]),
+        Some("train-pelvis-instinct") => cmd_train_pelvis_instinct(&args[1..]),
         Some("speak") => cmd_speak(&args[1..]),
         Some("qa-pelvis") => cmd_qa_pelvis(&args[1..]),
         Some("bench") => cmd_bench(),
@@ -3856,6 +4204,7 @@ fn main() -> Result<(), String> {
                    genny-v5 build --archetype <name> [--girth F] [--length F] [--foreskin F] [--expression <name>] [--out <dir>]\n  \
                    genny-v5 export-glb --archetype <name> [--hair <style>] [--hair-color <color>] [--neutral-pelvis] [--pelvic-micro-rig | --no-pelvic-micro-rig] --out <path.glb>\n  \
                    genny-v5 train-face-pack --out <path.fipack> [--fps F] [--dataset <file-or-dir> | --arkit-csv <file-or-dir>]\n  \
+                   genny-v5 train-pelvis-instinct --out <path.fipack> [--seed N] [--epochs N] [--name <str>] [--json]\n  \
                    genny-v5 speak --text \"<phrase>\" [--duration F] [--fps F] --out <path.csv>\n  \
                    genny-v5 qa-pelvis --out <dir> [--fidelity] [--strict]\n  \
                    genny-v5 bench"
