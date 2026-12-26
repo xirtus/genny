@@ -23,13 +23,14 @@
 #![forbid(unsafe_code)]
 
 use core::f32::consts::TAU;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hint::black_box;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bevy_math::{Quat, Vec3, vec3};
-use foreplay_motion::instinct::bend;
+use foreplay_motion::bvh;
+use foreplay_motion::instinct::{axes, bend};
 use foreplay_motion::pack::{
     InstinctPack, PackBusInfo, PackError, PackLicense, PackMetadata, fnv1a_64,
 };
@@ -865,6 +866,56 @@ impl RigBonePartition {
             + self.avian.len()
             + self.custom.iter().map(|(_, v)| v.len()).sum::<usize>()
     }
+
+    /// Creates an empty partition defaulting to [`RigClass::BipedCore`].
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            primary_class: RigClass::BipedCore,
+            biped_core: Vec::new(),
+            biped_face: Vec::new(),
+            biped_anatomy: Vec::new(),
+            biped_aux: Vec::new(),
+            quadruped: Vec::new(),
+            arachnid: Vec::new(),
+            avian: Vec::new(),
+            custom: Vec::new(),
+        }
+    }
+
+    /// Merges another clip's strictly isolated [`RigBonePartition`] into `self`,
+    /// preserving per-class isolation and deterministic deduplicated ordering.
+    pub fn merge_from(&mut self, other: &Self) {
+        let extend_unique = |dst: &mut Vec<String>, src: &[String]| {
+            for name in src {
+                if !dst.iter().any(|existing| existing == name) {
+                    dst.push(name.clone());
+                }
+            }
+        };
+        let was_empty = self.total_bones() == 0;
+        extend_unique(&mut self.biped_core, &other.biped_core);
+        extend_unique(&mut self.biped_face, &other.biped_face);
+        extend_unique(&mut self.biped_anatomy, &other.biped_anatomy);
+        extend_unique(&mut self.biped_aux, &other.biped_aux);
+        extend_unique(&mut self.quadruped, &other.quadruped);
+        extend_unique(&mut self.arachnid, &other.arachnid);
+        extend_unique(&mut self.avian, &other.avian);
+        for (slug, bones) in &other.custom {
+            if let Some((_, dst)) = self.custom.iter_mut().find(|(s, _)| s == slug) {
+                extend_unique(dst, bones);
+            } else if !bones.is_empty() {
+                let mut dedup = Vec::with_capacity(bones.len());
+                extend_unique(&mut dedup, bones);
+                self.custom.push((slug.clone(), dedup));
+            }
+        }
+        if !self.biped_core.is_empty() || !self.biped_anatomy.is_empty() {
+            self.primary_class = RigClass::BipedCore;
+        } else if was_empty {
+            self.primary_class = other.primary_class.clone();
+        }
+    }
 }
 
 /// Automatically classifies and partitions arbitrary skeleton bone names into
@@ -1289,9 +1340,13 @@ pub fn ingest_clip_frames(clips: &[AnimationClipInput]) -> IngestedClipBundle {
             if !has_anatomy_source && frame.channels.is_none() {
                 continue;
             }
+            let prev_frame = fi.checked_sub(1).and_then(|i| clip.frames.get(i));
+            let next_frame = clip.frames.get(fi + 1);
             let features = frame.features.unwrap_or_else(|| {
                 derive_features_from_core_bones(
                     frame,
+                    prev_frame,
+                    next_frame,
                     pelvis_idx,
                     hip_l_idx,
                     hip_r_idx,
@@ -1330,8 +1385,11 @@ fn find_bone_idx(bone_names: &[String], patterns: &[&str]) -> Option<usize> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_features_from_core_bones(
     frame: &ClipFrameInput,
+    prev_frame: Option<&ClipFrameInput>,
+    next_frame: Option<&ClipFrameInput>,
     pelvis_idx: Option<usize>,
     hip_l_idx: Option<usize>,
     hip_r_idx: Option<usize>,
@@ -1339,20 +1397,50 @@ fn derive_features_from_core_bones(
     frame_idx: usize,
     total_frames: usize,
 ) -> PelvisInstinctFeatures {
-    let rot_axis = |idx: Option<usize>| -> Vec3 {
-        let Some(i) = idx else { return Vec3::ZERO };
-        let Some(&q) = frame.local_rot.get(i) else {
-            return Vec3::ZERO;
+    let rot_quat = |f: &ClipFrameInput, idx: Option<usize>| -> Quat {
+        let Some(i) = idx else { return Quat::IDENTITY };
+        let Some(&q) = f.local_rot.get(i) else {
+            return Quat::IDENTITY;
         };
         if q.is_finite() && q.length_squared() > 1e-12 {
-            q.normalize().to_scaled_axis()
+            q.normalize()
         } else {
-            Vec3::ZERO
+            Quat::IDENTITY
         }
     };
-    let pel = rot_axis(pelvis_idx);
-    let hl = rot_axis(hip_l_idx);
-    let hr = rot_axis(hip_r_idx);
+    let pos_vec = |f: &ClipFrameInput, idx: Option<usize>| -> Option<Vec3> {
+        let i = idx?;
+        f.local_pos
+            .get(i)
+            .and_then(|p| *p)
+            .filter(|v| v.is_finite())
+    };
+    let pel_q = rot_quat(frame, pelvis_idx);
+    let pel = pel_q.to_scaled_axis();
+    let hl = rot_quat(frame, hip_l_idx).to_scaled_axis();
+    let hr = rot_quat(frame, hip_r_idx).to_scaled_axis();
+
+    // Finite-difference inertial angular velocity and root acceleration (observable kinematics).
+    let pelvis_ang_vel = if let Some(prev) = prev_frame {
+        let q_prev = rot_quat(prev, pelvis_idx);
+        let dq = (q_prev.inverse() * pel_q).normalize();
+        let w = dq.to_scaled_axis() * 12.0;
+        [w.x, w.y, w.z]
+    } else {
+        [0.0; 3]
+    };
+    let pelvis_accel = match (
+        prev_frame.and_then(|f| pos_vec(f, pelvis_idx)),
+        pos_vec(frame, pelvis_idx),
+        next_frame.and_then(|f| pos_vec(f, pelvis_idx)),
+    ) {
+        (Some(p0), Some(p1), Some(p2)) => {
+            let a = (p2 - 2.0 * p1 + p0) * 60.0;
+            [a.x, a.y, a.z]
+        }
+        _ => [0.0; 3],
+    };
+
     let phase = if total_frames > 0 {
         (frame_idx as f32 / total_frames as f32) * TAU
     } else {
@@ -1368,6 +1456,8 @@ fn derive_features_from_core_bones(
         pelvis_pitch: pel.x,
         pelvis_roll: pel.z,
         pelvis_yaw: pel.y,
+        pelvis_accel,
+        pelvis_ang_vel,
         gait_phase_sin: phase.sin(),
         gait_phase_cos: phase.cos(),
         breath_phase: (phase * 0.5).sin(),
@@ -2130,15 +2220,67 @@ pub fn build_neutral_sibling_bus(
     }
 }
 
+/// Deterministic packaging options for [`build_shareable_fpack02_with_options`].
+///
+/// Guarantees bit-exact `FPACK02` serialization and identical FNV-1a checksums
+/// across repeated builds from identical weights (zero wall-clock telemetry
+/// enters the serialized header or payload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PelvisPackOptions {
+    /// Accurate number of animation clips (or biomechanical regimes) represented
+    /// in the pack. When `None`, defaults deterministically to `12` (the 12
+    /// biomechanical regimes in [`PelvisInstinctDataset::generate_biomechanical`]).
+    pub clip_count: Option<usize>,
+    /// Deterministic RFC-3339 UTC timestamp stored in `PackMetadata::created_utc`.
+    pub created_utc: String,
+    /// Optional extra deterministic provenance strings appended to `metadata.sources`.
+    pub extra_sources: Vec<String>,
+}
+
+impl Default for PelvisPackOptions {
+    fn default() -> Self {
+        Self {
+            clip_count: None,
+            created_utc: "2026-12-26T00:00:00Z".to_string(),
+            extra_sources: Vec::new(),
+        }
+    }
+}
+
 /// Packages a trained `/rig/biped/anatomy` [`TrainedPelvisInstinct`] (and any
 /// optional sibling buses such as `/rig/quadruped` or `/rig/arachnid`) into a
-/// shareable checksummed `FPACK02` [`InstinctPack`].
+/// deterministic, shareable checksummed `FPACK02` [`InstinctPack`].
+///
+/// Wall-clock latency measurements (`trained.metrics.infer_p50_us`) are
+/// intentionally excluded from the container metadata so identical weights
+/// always serialize to bit-exact `pack.to_bytes()` and identical `fnv1a_64`
+/// checksums.
 #[must_use]
 pub fn build_shareable_fpack02(
     trained: &TrainedPelvisInstinct,
     pack_name: &str,
     author: &str,
     sibling_buses: Vec<RigInstinct>,
+) -> InstinctPack {
+    build_shareable_fpack02_with_options(
+        trained,
+        pack_name,
+        author,
+        sibling_buses,
+        &PelvisPackOptions::default(),
+    )
+}
+
+/// Packages a trained `/rig/biped/anatomy` [`TrainedPelvisInstinct`] and
+/// sibling buses into a deterministic `FPACK02` [`InstinctPack`] with explicit
+/// [`PelvisPackOptions`] (`clip_count`, `created_utc`, extra provenance).
+#[must_use]
+pub fn build_shareable_fpack02_with_options(
+    trained: &TrainedPelvisInstinct,
+    pack_name: &str,
+    author: &str,
+    sibling_buses: Vec<RigInstinct>,
+    options: &PelvisPackOptions,
 ) -> InstinctPack {
     let mut all_buses = Vec::with_capacity(1 + sibling_buses.len());
     all_buses.push(trained.instinct.clone());
@@ -2148,6 +2290,8 @@ pub fn build_shareable_fpack02(
         }
     }
 
+    // `holdout_rmse` is normalized scalar channel RMSE in `[0, 1]` (stored in
+    // `PackMetadata::holdout_err_deg` / `aux_holdout_err_deg` for FPACK02 schema compatibility).
     let holdout_err_4dp = (trained.metrics.holdout_rmse * 10_000.0).round() / 10_000.0;
     let bus_infos: Vec<PackBusInfo> = all_buses
         .iter()
@@ -2169,27 +2313,44 @@ pub fn build_shareable_fpack02(
 
     let total_samples = trained.metrics.train_samples + trained.metrics.holdout_samples;
     let hidden_width = trained.instinct.sizes.get(1).copied().unwrap_or(0);
+    let clip_count = options.clip_count.unwrap_or(12);
     let description = format!(
-        "Cleanroom /rig/biped/anatomy Pelvis Instinct (GPL-3.0-only); train={}, holdout={}, holdout_rmse={:.4}, baseline_rmse={:.4}, gain={:.2}x, p50={:.2}us",
+        "Cleanroom /rig/biped/anatomy Pelvis Instinct (GPL-3.0-only); train={}, holdout={}, holdout_rmse={:.4} [0,1], baseline_rmse={:.4} [0,1], gain={:.2}x",
         trained.metrics.train_samples,
         trained.metrics.holdout_samples,
         trained.metrics.holdout_rmse,
         trained.metrics.baseline_rmse,
         trained.metrics.improvement_ratio,
-        trained.metrics.infer_p50_us,
     );
+
+    let mut sources = vec![
+        "license:GPL-3.0-only".to_string(),
+        format!("schema_hash:{:016x}", trained.metrics.schema_hash),
+        format!(
+            "samples:train={},holdout={}",
+            trained.metrics.train_samples, trained.metrics.holdout_samples
+        ),
+        "metrics_unit:rmse_normalized_[0,1]".to_string(),
+        format!(
+            "metrics:holdout_rmse={:.5},baseline_rmse={:.5},improvement={:.2}x",
+            trained.metrics.holdout_rmse,
+            trained.metrics.baseline_rmse,
+            trained.metrics.improvement_ratio
+        ),
+    ];
+    sources.extend(options.extra_sources.iter().cloned());
 
     let metadata = PackMetadata {
         name: pack_name.to_string(),
         author: author.to_string(),
         version: "1.0.0".to_string(),
         description,
-        created_utc: "2026-12-26T00:00:00Z".to_string(),
+        created_utc: options.created_utc.clone(),
         // `PackLicense::Open` is the canonical open-shareable FPACK02 header value;
         // exact SPDX `GPL-3.0-only` provenance is recorded in description & sources.
         license: PackLicense::Open.as_str().to_string(),
         shareable: true,
-        clip_count: all_buses.len() * 12,
+        clip_count,
         frame_count: total_samples,
         holdout_err_deg: holdout_err_4dp,
         hidden_width,
@@ -2201,20 +2362,7 @@ pub fn build_shareable_fpack02(
             .map(|s| (*s).to_string())
             .collect(),
         buses: bus_infos,
-        sources: vec![
-            "license:GPL-3.0-only".to_string(),
-            format!("schema_hash:{:016x}", trained.metrics.schema_hash),
-            format!(
-                "samples:train={},holdout={}",
-                trained.metrics.train_samples, trained.metrics.holdout_samples
-            ),
-            format!(
-                "metrics:holdout_rmse={:.5},baseline_rmse={:.5},improvement={:.2}x",
-                trained.metrics.holdout_rmse,
-                trained.metrics.baseline_rmse,
-                trained.metrics.improvement_ratio
-            ),
-        ],
+        sources,
         ..PackMetadata::default()
     };
 
@@ -2264,6 +2412,1716 @@ pub fn load_fpack02_file(
 ) -> Result<(InstinctPack, RigInstinct), PackError> {
     let bytes = std::fs::read(path).map_err(|e| PackError::Io(e.to_string()))?;
     load_pelvis_instinct_from_fpack02(&bytes)
+}
+
+// ============================================================================
+// Batch Animation Folder Loader (.bvh + .json) & Multi-Rig Folder Trainer (G3)
+// ============================================================================
+
+/// Hard size cap for a single `.bvh` or `.json` animation file (64 MiB).
+const MAX_CLIP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard cap on frames per clip to prevent OOM on adversarial/corrupt files.
+const MAX_CLIP_FRAMES: usize = 250_000;
+/// Hard recursion depth limit for cleanroom JSON parsing.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Summary of recursively scanning and ingesting a batch animation folder or
+/// single clip file (`.bvh` / `.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderIngestSummary {
+    pub files_scanned: usize,
+    pub bvh_clips: usize,
+    pub json_clips: usize,
+    pub total_frames: usize,
+    pub partition: RigBonePartition,
+    pub skipped_files: Vec<String>,
+}
+
+impl FolderIngestSummary {
+    /// Empty summary for biomechanical-only runs (`clips_path = None`).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            files_scanned: 0,
+            bvh_clips: 0,
+            json_clips: 0,
+            total_frames: 0,
+            partition: RigBonePartition::empty(),
+            skipped_files: Vec::new(),
+        }
+    }
+}
+
+/// Output of [`train_pelvis_instinct_from_folder`]: the trained
+/// `/rig/biped/anatomy` brain, deterministic multi-bus `FPACK02` container,
+/// folder ingest summary, and exact list of non-biped sibling bus namespaces
+/// trained with real weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainedFolderPack {
+    pub trained_pelvis: TrainedPelvisInstinct,
+    pub pack: InstinctPack,
+    pub summary: FolderIngestSummary,
+    pub sibling_buses_trained: Vec<String>,
+}
+
+/// Recursively loads `.bvh` (via `foreplay_motion::bvh::parse`) and `.json`
+/// animation clips from a directory or single file in deterministic sorted path
+/// order, partitioning all discovered bones strictly by [`RigClass`] with zero
+/// cross-contamination.
+///
+/// Never panics on corrupt, truncated, or empty files: during directory scans,
+/// malformed or unsupported files are recorded in `summary.skipped_files`; for
+/// a nonexistent path or malformed single file, returns a clean `Err(String)`.
+pub fn load_animation_clips_from_path(
+    path: &Path,
+) -> Result<(Vec<AnimationClipInput>, FolderIngestSummary), String> {
+    if !path.exists() {
+        return Err(format!(
+            "animation clip path does not exist: {}",
+            path.display()
+        ));
+    }
+
+    let is_single_file = path.is_file();
+    let mut skipped_files = Vec::new();
+    let files = if is_single_file {
+        vec![path.to_path_buf()]
+    } else if path.is_dir() {
+        let mut collected = Vec::new();
+        collect_sorted_files(path, &mut collected, &mut skipped_files);
+        collected
+    } else {
+        return Err(format!(
+            "animation clip path is neither a file nor directory: {}",
+            path.display()
+        ));
+    };
+
+    let mut summary = FolderIngestSummary {
+        files_scanned: 0,
+        bvh_clips: 0,
+        json_clips: 0,
+        total_frames: 0,
+        partition: RigBonePartition::empty(),
+        skipped_files,
+    };
+    let mut clips = Vec::new();
+    let mut next_train_subject: u32 = 0;
+    let mut next_holdout_subject: u32 = DEFAULT_HOLDOUT_SUBJECT_START;
+
+    for file_path in &files {
+        summary.files_scanned += 1;
+        let rel_label = relative_clip_label(path, file_path);
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if ext != "bvh" && ext != "json" {
+            let msg = format!("{rel_label}: unsupported extension '.{ext}'");
+            if is_single_file {
+                return Err(msg);
+            }
+            summary.skipped_files.push(msg);
+            continue;
+        }
+
+        match std::fs::metadata(file_path) {
+            Ok(meta) if meta.len() > MAX_CLIP_FILE_BYTES => {
+                let msg = format!(
+                    "{rel_label}: file size {} exceeds limit {} bytes",
+                    meta.len(),
+                    MAX_CLIP_FILE_BYTES
+                );
+                if is_single_file {
+                    return Err(msg);
+                }
+                summary.skipped_files.push(msg);
+                continue;
+            }
+            Ok(meta) if meta.len() == 0 => {
+                let msg = format!("{rel_label}: empty file");
+                if is_single_file {
+                    return Err(msg);
+                }
+                summary.skipped_files.push(msg);
+                continue;
+            }
+            Err(e) => {
+                let msg = format!("{rel_label}: metadata error: {e}");
+                if is_single_file {
+                    return Err(msg);
+                }
+                summary.skipped_files.push(msg);
+                continue;
+            }
+            Ok(_) => {}
+        }
+
+        let text = match std::fs::read_to_string(file_path) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("{rel_label}: UTF-8 read error: {e}");
+                if is_single_file {
+                    return Err(msg);
+                }
+                summary.skipped_files.push(msg);
+                continue;
+            }
+        };
+
+        let clip_name = clip_name_from_label(&rel_label);
+        let default_subject_id = if is_holdout_clip_name(&clip_name) {
+            let id = next_holdout_subject;
+            next_holdout_subject = next_holdout_subject.saturating_add(1);
+            id
+        } else {
+            let id = next_train_subject % DEFAULT_HOLDOUT_SUBJECT_START;
+            next_train_subject = next_train_subject.saturating_add(1);
+            id
+        };
+
+        let parsed = if ext == "bvh" {
+            load_bvh_clip(&text, &clip_name, default_subject_id)
+        } else {
+            load_json_clip(&text, &clip_name, default_subject_id)
+        };
+
+        match parsed {
+            Ok(clip) => {
+                if ext == "bvh" {
+                    summary.bvh_clips += 1;
+                } else {
+                    summary.json_clips += 1;
+                }
+                summary.total_frames += clip.frames.len();
+                let part = classify_extra_rig_bones(&clip.bone_names);
+                summary.partition.merge_from(&part);
+                clips.push(clip);
+            }
+            Err(reason) => {
+                let msg = format!("{rel_label}: {reason}");
+                if is_single_file {
+                    return Err(msg);
+                }
+                summary.skipped_files.push(msg);
+            }
+        }
+    }
+
+    Ok((clips, summary))
+}
+
+/// One-stop multi-rig pack trainer: ingests an optional folder (or single file)
+/// of `.bvh` / `.json` animation clips, partitions every skeleton strictly by
+/// [`RigClass`] with zero crossfire, trains `/rig/biped/anatomy` with unseen
+/// holdout validation, trains real non-zero sibling [`RigInstinct`] MLP weights
+/// for every non-biped rig class actually present (`Quadruped`, `Arachnid`,
+/// `Avian`, `Custom`), and builds a bit-exact deterministic `FPACK02` container.
+///
+/// When `clips_path` is `None`, trains clean biomechanical `/rig/biped/anatomy`
+/// with zero fake dummy sibling buses.
+pub fn train_pelvis_instinct_from_folder(
+    clips_path: Option<&Path>,
+    cfg: &PelvisTrainConfig,
+    pack_name: &str,
+    author: &str,
+) -> Result<TrainedFolderPack, String> {
+    let Some(path) = clips_path else {
+        let dataset = PelvisInstinctDataset::generate_biomechanical(cfg.seed);
+        let trained_pelvis = train_pelvis_instinct(&dataset, cfg);
+        let opts = PelvisPackOptions {
+            clip_count: Some(12),
+            extra_sources: vec!["source_mode:biomechanical_only".to_string()],
+            ..PelvisPackOptions::default()
+        };
+        let pack = build_shareable_fpack02_with_options(
+            &trained_pelvis,
+            pack_name,
+            author,
+            Vec::new(),
+            &opts,
+        );
+        return Ok(TrainedFolderPack {
+            trained_pelvis,
+            pack,
+            summary: FolderIngestSummary::empty(),
+            sibling_buses_trained: Vec::new(),
+        });
+    };
+
+    let (clips, summary) = load_animation_clips_from_path(path)?;
+    let bundle = ingest_clip_frames(&clips);
+
+    // 1. Collect per-clip real biped anatomy samples so holdout splits stay
+    // strictly clip-isolated (zero frame leakage between train and holdout!).
+    let mut biped_clip_groups: Vec<(String, Vec<PelvisInstinctSample>)> = Vec::new();
+    let mut sibling_clip_groups: BTreeMap<String, (RigClass, Vec<&AnimationClipInput>)> =
+        BTreeMap::new();
+
+    for (clip, (_, part)) in clips.iter().zip(bundle.partitions.iter()) {
+        if part.primary_class == RigClass::BipedCore {
+            let single = ingest_clip_frames(std::slice::from_ref(clip));
+            if !single.pelvis_samples.is_empty() {
+                biped_clip_groups.push((clip.clip_name.clone(), single.pelvis_samples));
+            }
+        } else {
+            let ns = part.primary_class.namespace();
+            sibling_clip_groups
+                .entry(ns)
+                .or_insert_with(|| (part.primary_class.clone(), Vec::new()))
+                .1
+                .push(clip);
+        }
+    }
+
+    // 2. Build clean train / unseen-holdout dataset for `/rig/biped/anatomy`.
+    let dataset = build_folder_pelvis_dataset(&biped_clip_groups, cfg.seed);
+    let trained_pelvis = train_pelvis_instinct(&dataset, cfg);
+
+    // 3. Train REAL non-zero sibling RigInstinct MLPs for every non-biped class
+    // actually present in the folder (sorted deterministically by OSC namespace).
+    let mut sibling_buses = Vec::with_capacity(sibling_clip_groups.len());
+    let mut sibling_buses_trained = Vec::with_capacity(sibling_clip_groups.len());
+    for (ns, (class, class_clips)) in sibling_clip_groups {
+        if let Some(bus) = train_sibling_rig_instinct(class, &class_clips, cfg) {
+            sibling_buses_trained.push(ns);
+            sibling_buses.push(bus);
+        }
+    }
+
+    let loaded_clips = summary.bvh_clips + summary.json_clips;
+    let opts = PelvisPackOptions {
+        clip_count: Some(if loaded_clips > 0 { loaded_clips } else { 12 }),
+        extra_sources: vec![format!(
+            "folder_ingest:bvh={},json={},frames={},siblings={}",
+            summary.bvh_clips,
+            summary.json_clips,
+            summary.total_frames,
+            sibling_buses_trained.len()
+        )],
+        ..PelvisPackOptions::default()
+    };
+
+    let pack = build_shareable_fpack02_with_options(
+        &trained_pelvis,
+        pack_name,
+        author,
+        sibling_buses,
+        &opts,
+    );
+
+    Ok(TrainedFolderPack {
+        trained_pelvis,
+        pack,
+        summary,
+        sibling_buses_trained,
+    })
+}
+
+fn build_folder_pelvis_dataset(
+    biped_clip_groups: &[(String, Vec<PelvisInstinctSample>)],
+    seed: u64,
+) -> PelvisInstinctDataset {
+    if biped_clip_groups.is_empty() {
+        return PelvisInstinctDataset::generate_biomechanical(seed);
+    }
+
+    // Check if clips already carry an explicit holdout split (`subject_id >= 6` and `< 6`).
+    let has_train = biped_clip_groups.iter().any(|(_, samples)| {
+        samples
+            .iter()
+            .any(|s| s.subject_id < DEFAULT_HOLDOUT_SUBJECT_START)
+    });
+    let has_holdout = biped_clip_groups.iter().any(|(_, samples)| {
+        samples
+            .iter()
+            .any(|s| s.subject_id >= DEFAULT_HOLDOUT_SUBJECT_START)
+    });
+
+    let mut real_train = Vec::new();
+    let mut real_holdout = Vec::new();
+
+    if has_train && has_holdout {
+        for (_, samples) in biped_clip_groups {
+            for &s in samples {
+                if s.subject_id >= DEFAULT_HOLDOUT_SUBJECT_START {
+                    real_holdout.push(s);
+                } else {
+                    real_train.push(s);
+                }
+            }
+        }
+    } else if biped_clip_groups.len() >= 2 {
+        // Hold out the last max(1, N/4) unseen clips cleanly by clip identity.
+        let holdout_clip_count = (biped_clip_groups.len() / 4).max(1);
+        let split_at = biped_clip_groups.len() - holdout_clip_count;
+        for (ci, (_, samples)) in biped_clip_groups.iter().enumerate() {
+            let subj = if ci >= split_at {
+                DEFAULT_HOLDOUT_SUBJECT_START + (ci - split_at) as u32
+            } else {
+                (ci as u32) % DEFAULT_HOLDOUT_SUBJECT_START
+            };
+            for &s in samples {
+                let mut item = s;
+                item.subject_id = subj;
+                if ci >= split_at {
+                    real_holdout.push(item);
+                } else {
+                    real_train.push(item);
+                }
+            }
+        }
+    } else {
+        // Single biped clip: hold out contiguous tail 25% if enough frames exist.
+        let (_, samples) = &biped_clip_groups[0];
+        if samples.len() >= 8 {
+            let hold_n = (samples.len() / 4).max(2);
+            let split_at = samples.len() - hold_n;
+            for (i, &s) in samples.iter().enumerate() {
+                let mut item = s;
+                if i >= split_at {
+                    item.subject_id = DEFAULT_HOLDOUT_SUBJECT_START;
+                    real_holdout.push(item);
+                } else {
+                    item.subject_id = 0;
+                    real_train.push(item);
+                }
+            }
+        } else {
+            for &s in samples {
+                let mut item = s;
+                item.subject_id = 0;
+                real_train.push(item);
+            }
+        }
+    }
+
+    // If real clip count is small, blend lightweight deterministic biomechanical
+    // regularization into the training split (and supply holdout if real holdout
+    // was empty) without drowning out real user clip dynamics.
+    let mut combined = Vec::with_capacity(real_train.len() + real_holdout.len() + 64);
+    combined.extend_from_slice(&real_train);
+    combined.extend_from_slice(&real_holdout);
+
+    if real_holdout.is_empty() {
+        let bio = PelvisInstinctDataset::generate_biomechanical(seed);
+        combined.extend(bio.samples);
+    } else if real_train.len() < 48 {
+        let bio = PelvisInstinctDataset::generate_biomechanical(seed);
+        let bio_train = bio.train_samples();
+        let reg_budget = (48 - real_train.len()).min(24);
+        if !bio_train.is_empty() && reg_budget > 0 {
+            let stride = (bio_train.len() / reg_budget).max(1);
+            for (k, s) in bio_train.into_iter().step_by(stride).take(reg_budget).enumerate() {
+                let mut item = s;
+                item.subject_id = (k as u32) % DEFAULT_HOLDOUT_SUBJECT_START;
+                combined.push(item);
+            }
+        }
+    }
+
+    PelvisInstinctDataset::new(combined, DEFAULT_HOLDOUT_SUBJECT_START, seed)
+}
+
+/// Trains a real 2-layer SiLU (`bend`) [`RigInstinct`] (`FPINST02`) for a
+/// non-biped creature class (`Quadruped`, `Arachnid`, `Avian`, `Custom`)
+/// directly from its isolated clips using Xavier init + AdamW over 6D bone
+/// rotations (`foreplay_motion::instinct::axes`).
+fn train_sibling_rig_instinct(
+    class: RigClass,
+    clips: &[&AnimationClipInput],
+    cfg: &PelvisTrainConfig,
+) -> Option<RigInstinct> {
+    // 1. Collect deduplicated bone roster across all clips of this RigClass.
+    let mut all_bones: Vec<String> = Vec::new();
+    for clip in clips {
+        for name in &clip.bone_names {
+            if !name.trim().is_empty() && !all_bones.iter().any(|b| b == name) {
+                all_bones.push(name.clone());
+            }
+        }
+    }
+    if all_bones.is_empty() {
+        return None;
+    }
+
+    let root = all_bones[0].clone();
+
+    // Select effector/tip bones deterministically.
+    let mut tips: Vec<String> = all_bones
+        .iter()
+        .skip(1)
+        .filter(|name| {
+            let lc = name.to_ascii_lowercase();
+            contains_any(
+                &lc,
+                &[
+                    "hoof", "paw", "foot", "tip", "tarsus", "end", "claw", "hand", "head",
+                    "tail", "wing", "barrel", "effector",
+                ],
+            )
+        })
+        .take(8)
+        .cloned()
+        .collect();
+    if tips.is_empty() {
+        tips = all_bones.iter().skip(1).take(4).cloned().collect();
+    }
+    if tips.is_empty() {
+        tips.push("Tip0".to_string());
+    }
+
+    // Output channels: non-root bones (up to 64 for compact, fast sibling packs).
+    let channel_names: Vec<String> = if all_bones.len() > 1 {
+        all_bones.iter().skip(1).take(64).cloned().collect()
+    } else {
+        vec![root.clone()]
+    };
+    let channels: Vec<RigChannel> = channel_names
+        .iter()
+        .map(|name| {
+            RigChannel::new(
+                &class,
+                name.clone(),
+                root.clone(),
+                false,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            )
+        })
+        .collect();
+
+    let schema = RigSchema::new(class, root.clone(), 1.0, tips.clone(), channels);
+    if !schema.is_valid() {
+        return None;
+    }
+
+    let in_dim = schema.input_dim();
+    let out_dim = schema.output_dim();
+
+    // 2. Build `(x, y)` pairs from real clip frames.
+    let mut xs: Vec<Vec<f32>> = Vec::new();
+    let mut ys: Vec<Vec<f32>> = Vec::new();
+    for clip in clips {
+        let bone_idx = |target: &str| -> Option<usize> {
+            clip.bone_names.iter().position(|n| n == target)
+        };
+        let root_idx = bone_idx(&root);
+        let tip_indices: Vec<Option<usize>> = tips.iter().map(|t| bone_idx(t)).collect();
+        let ch_indices: Vec<Option<usize>> =
+            channel_names.iter().map(|c| bone_idx(c)).collect();
+
+        for (fi, frame) in clip.frames.iter().enumerate() {
+            let root_rot = root_idx
+                .and_then(|i| frame.local_rot.get(i).copied())
+                .filter(|q| q.is_finite() && q.length_squared() > 1e-12)
+                .map_or(Quat::IDENTITY, Quat::normalize);
+            let root_pos = root_idx
+                .and_then(|i| frame.local_pos.get(i).and_then(|p| *p))
+                .filter(|v| v.is_finite())
+                .unwrap_or(Vec3::ZERO);
+            let inv_root = root_rot.inverse();
+
+            let mut x = vec![0.0f32; in_dim];
+            for (k, &t_idx) in tip_indices.iter().enumerate() {
+                let rel = if let Some(p) = t_idx
+                    .and_then(|i| frame.local_pos.get(i).and_then(|p| *p))
+                    .filter(|v| v.is_finite())
+                {
+                    inv_root * (p - root_pos)
+                } else if let Some(q) = t_idx
+                    .and_then(|i| frame.local_rot.get(i).copied())
+                    .filter(|q| q.is_finite() && q.length_squared() > 1e-12)
+                {
+                    let qn = q.normalize();
+                    qn * Vec3::Y + qn.to_scaled_axis() * 0.5
+                } else {
+                    let ph = (fi as f32 / clip.frames.len().max(1) as f32) * TAU + k as f32;
+                    vec3(ph.sin() * 0.25, 1.0, ph.cos() * 0.25)
+                };
+                x[k * 3..k * 3 + 3].copy_from_slice(&rel.to_array());
+            }
+            let up = (inv_root * Vec3::Y).to_array();
+            let base = tips.len() * 3;
+            x[base..base + 3].copy_from_slice(&up);
+
+            let mut y = vec![0.0f32; out_dim];
+            for (c, &c_idx) in ch_indices.iter().enumerate() {
+                let q = c_idx
+                    .and_then(|i| frame.local_rot.get(i).copied())
+                    .filter(|q| q.is_finite() && q.length_squared() > 1e-12)
+                    .map_or(Quat::IDENTITY, Quat::normalize);
+                y[c * 6..c * 6 + 6].copy_from_slice(&axes(q));
+            }
+            xs.push(x);
+            ys.push(y);
+        }
+    }
+
+    if xs.is_empty() {
+        return None;
+    }
+
+    // 3. Input standardization & target mean.
+    let n = xs.len();
+    let inv_n = 1.0 / n as f32;
+    let mut mean = vec![0.0f32; in_dim];
+    let mut scale = vec![1.0f32; in_dim];
+    let mut y_mean = vec![0.0f32; out_dim];
+    for i in 0..n {
+        for j in 0..in_dim {
+            mean[j] += xs[i][j] * inv_n;
+        }
+        for k in 0..out_dim {
+            y_mean[k] += ys[i][k] * inv_n;
+        }
+    }
+    let mut var = vec![0.0f32; in_dim];
+    for x in &xs {
+        for j in 0..in_dim {
+            let d = x[j] - mean[j];
+            var[j] += d * d * inv_n;
+        }
+    }
+    for j in 0..in_dim {
+        let std = var[j].sqrt();
+        scale[j] = if std > 1e-3 { 1.0 / std } else { 1.0 };
+    }
+    let norm_x: Vec<Vec<f32>> = xs
+        .iter()
+        .map(|x| {
+            (0..in_dim)
+                .map(|j| (x[j] - mean[j]) * scale[j])
+                .collect()
+        })
+        .collect();
+
+    // 4. Deterministic 2-layer MLP (`in_dim -> hidden -> out_dim`) trained with AdamW.
+    let hidden = in_dim.clamp(16, 48);
+    let ns_hash = fnv1a_64(schema.namespace.as_bytes());
+    let mut rng = SplitMix64::new(cfg.seed ^ ns_hash ^ 0x51B1_1B65_0000_0001);
+
+    let lim0 = (6.0 / (in_dim + hidden) as f32).sqrt();
+    let lim1 = (6.0 / (hidden + out_dim) as f32).sqrt();
+    let mut w0: Vec<f32> = (0..hidden * in_dim)
+        .map(|_| rng.range(-lim0, lim0))
+        .collect();
+    let mut b0 = vec![0.0f32; hidden];
+    let mut w1: Vec<f32> = (0..out_dim * hidden)
+        .map(|_| rng.range(-lim1, lim1))
+        .collect();
+    let mut b1 = y_mean;
+
+    let mut mw0 = vec![0.0f32; w0.len()];
+    let mut vw0 = vec![0.0f32; w0.len()];
+    let mut mb0 = vec![0.0f32; b0.len()];
+    let mut vb0 = vec![0.0f32; b0.len()];
+    let mut mw1 = vec![0.0f32; w1.len()];
+    let mut vw1 = vec![0.0f32; w1.len()];
+    let mut mb1 = vec![0.0f32; b1.len()];
+    let mut vb1 = vec![0.0f32; b1.len()];
+
+    let mut gw0 = vec![0.0f32; w0.len()];
+    let mut gb0 = vec![0.0f32; b0.len()];
+    let mut gw1 = vec![0.0f32; w1.len()];
+    let mut gb1 = vec![0.0f32; b1.len()];
+
+    let mut a1 = vec![0.0f32; hidden];
+    let mut d1 = vec![0.0f32; hidden];
+    let mut dh1 = vec![0.0f32; hidden];
+
+    let epochs = (cfg.epochs / 2).clamp(40, 120);
+    let batch_size = cfg.batch_size.clamp(8, 32);
+    let base_lr = if cfg.learning_rate.is_finite() && cfg.learning_rate > 0.0 {
+        cfg.learning_rate
+    } else {
+        0.008
+    };
+    let weight_decay = if cfg.weight_decay.is_finite() && cfg.weight_decay >= 0.0 {
+        cfg.weight_decay
+    } else {
+        1.0e-4
+    };
+
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut step_count = 0u32;
+    const BETA1: f32 = 0.9;
+    const BETA2: f32 = 0.999;
+    const EPS: f32 = 1.0e-8;
+
+    for epoch in 0..epochs {
+        for i in (1..order.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let progress = epoch as f32 / epochs as f32;
+        let cosine = 0.5 * (1.0 + (core::f32::consts::PI * progress).cos());
+        let lr = base_lr * (0.10 + 0.90 * cosine);
+
+        for batch in order.chunks(batch_size) {
+            gw0.fill(0.0);
+            gb0.fill(0.0);
+            gw1.fill(0.0);
+            gb1.fill(0.0);
+            let inv_b = 1.0 / (batch.len() * out_dim) as f32;
+
+            for &idx in batch {
+                let x = &norm_x[idx];
+                let target = &ys[idx];
+
+                for o in 0..hidden {
+                    let row = &w0[o * in_dim..(o + 1) * in_dim];
+                    let mut s = b0[o];
+                    for i in 0..in_dim {
+                        s += row[i] * x[i];
+                    }
+                    let (act, slope) = bend(s);
+                    a1[o] = act;
+                    d1[o] = slope;
+                }
+
+                dh1.fill(0.0);
+                for o in 0..out_dim {
+                    let off = o * hidden;
+                    let w_row = &w1[off..off + hidden];
+                    let mut s = b1[o];
+                    for i in 0..hidden {
+                        s += w_row[i] * a1[i];
+                    }
+                    let g = 2.0 * (s - target[o]) * inv_b;
+                    gb1[o] += g;
+                    let g_row = &mut gw1[off..off + hidden];
+                    for i in 0..hidden {
+                        g_row[i] += g * a1[i];
+                        dh1[i] += g * w_row[i];
+                    }
+                }
+                for i in 0..hidden {
+                    dh1[i] *= d1[i];
+                }
+                for o in 0..hidden {
+                    let g = dh1[o];
+                    gb0[o] += g;
+                    let off = o * in_dim;
+                    let g_row = &mut gw0[off..off + in_dim];
+                    for i in 0..in_dim {
+                        g_row[i] += g * x[i];
+                    }
+                }
+            }
+
+            step_count = step_count.saturating_add(1);
+            let bc1 = 1.0 - BETA1.powi(step_count as i32);
+            let bc2 = 1.0 - BETA2.powi(step_count as i32);
+            adamw_update(
+                &mut w0, &gw0, &mut mw0, &mut vw0, lr, weight_decay, BETA1, BETA2, EPS, bc1, bc2,
+            );
+            adamw_update(
+                &mut b0, &gb0, &mut mb0, &mut vb0, lr, 0.0, BETA1, BETA2, EPS, bc1, bc2,
+            );
+            adamw_update(
+                &mut w1, &gw1, &mut mw1, &mut vw1, lr, weight_decay, BETA1, BETA2, EPS, bc1, bc2,
+            );
+            adamw_update(
+                &mut b1, &gb1, &mut mb1, &mut vb1, lr, 0.0, BETA1, BETA2, EPS, bc1, bc2,
+            );
+        }
+    }
+
+    let mut instinct = RigInstinct {
+        schema,
+        mean,
+        scale,
+        sizes: vec![in_dim, hidden, out_dim],
+        layers: vec![(w0, b0), (w1, b1)],
+        sources: String::new(),
+    };
+
+    let mut sq_sum = 0.0f64;
+    for (x, y) in xs.iter().zip(ys.iter()) {
+        let pred = instinct.answer(x);
+        for (p, t) in pred.iter().zip(y.iter()) {
+            let d = f64::from(*p - *t);
+            sq_sum += d * d;
+        }
+    }
+    let rmse = (sq_sum / (n * out_dim) as f64).sqrt() as f32;
+
+    instinct.sources = format!(
+        "genny-v5/pelvic_instinct sibling GPL-3.0-only\nnamespace={} clips={} frames={} rmse_6d={:.5} schema={:016x}",
+        instinct.namespace(),
+        clips.len(),
+        n,
+        rmse,
+        instinct.schema_hash()
+    );
+    Some(instinct)
+}
+
+fn collect_sorted_files(dir: &Path, out: &mut Vec<PathBuf>, skipped: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            skipped.push(format!("{}: read_dir error: {e}", dir.display()));
+            return;
+        }
+    };
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => children.push(e.path()),
+            Err(e) => skipped.push(format!("{}: dir entry error: {e}", dir.display())),
+        }
+    }
+    children.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+
+    for child in children {
+        let meta = match std::fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(e) => {
+                skipped.push(format!("{}: stat error: {e}", child.display()));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            skipped.push(format!("{}: skipped symlink", child.display()));
+            continue;
+        }
+        if meta.is_dir() {
+            collect_sorted_files(&child, out, skipped);
+        } else if meta.is_file() {
+            out.push(child);
+        }
+    }
+}
+
+fn relative_clip_label(base: &Path, file: &Path) -> String {
+    let rel = if base.is_dir() {
+        file.strip_prefix(base).unwrap_or(file)
+    } else {
+        file.file_name().map(Path::new).unwrap_or(file)
+    };
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn clip_name_from_label(rel_label: &str) -> String {
+    let stripped = match rel_label.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => rel_label,
+    };
+    stripped.to_string()
+}
+
+fn is_holdout_clip_name(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    contains_any(&lc, &["holdout", "heldout", "_val", "/val", "validation", "_test", "/test"])
+}
+
+fn infer_sex_sign(clip_name: &str, bone_names: &[String]) -> f32 {
+    let lc = clip_name.to_ascii_lowercase();
+    if contains_any(&lc, &["female", "woman", "vulva", "labia", "rosebud"]) {
+        return -1.0;
+    }
+    if contains_any(&lc, &["male", "man_", "_man", "penis", "scrot", "cremaster"]) {
+        return 1.0;
+    }
+    let mut female_hits = 0usize;
+    let mut male_hits = 0usize;
+    for b in bone_names {
+        let bl = b.to_ascii_lowercase();
+        if contains_any(&bl, &["vulva", "labia", "clit", "vagina", "canal_open", "vestibule"]) {
+            female_hits += 1;
+        }
+        if contains_any(&bl, &["penis", "shaft", "glans", "scrot", "testis", "cremaster", "dartos"])
+        {
+            male_hits += 1;
+        }
+    }
+    if female_hits > male_hits {
+        -1.0
+    } else if male_hits > female_hits {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Panic-proof pre-validation before invoking `foreplay_motion::bvh::parse`.
+fn prevalidate_bvh_text(text: &str) -> Result<(), String> {
+    let mut tok = text.split_whitespace();
+    let mut saw_root = false;
+    let mut saw_motion = false;
+
+    while let Some(t) = tok.next() {
+        match t {
+            "ROOT" => {
+                saw_root = true;
+                if tok.next().is_none() {
+                    return Err("bvh: missing ROOT joint name".into());
+                }
+            }
+            "CHANNELS" => {
+                let count_s = tok
+                    .next()
+                    .ok_or_else(|| "bvh: missing CHANNELS count".to_string())?;
+                let count = count_s
+                    .parse::<f32>()
+                    .map_err(|_| format!("bvh: invalid CHANNELS count '{count_s}'"))?;
+                if !count.is_finite() || !(0.0..=12.0).contains(&count) {
+                    return Err(format!("bvh: CHANNELS count out of bounds: {count}"));
+                }
+            }
+            "MOTION" => {
+                saw_motion = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_root {
+        return Err("bvh: missing ROOT joint before MOTION".into());
+    }
+    if !saw_motion {
+        return Err("bvh: missing MOTION section".into());
+    }
+    if tok.next() != Some("Frames:") {
+        return Err("bvh: expected 'Frames:'".into());
+    }
+    let frames_s = tok
+        .next()
+        .ok_or_else(|| "bvh: missing frame count".to_string())?;
+    let frames_f = frames_s
+        .parse::<f32>()
+        .map_err(|_| format!("bvh: invalid frame count '{frames_s}'"))?;
+    if !frames_f.is_finite() || frames_f < 1.0 || frames_f > MAX_CLIP_FRAMES as f32 {
+        return Err(format!("bvh: frame count out of bounds: {frames_f}"));
+    }
+    if (tok.next(), tok.next()) != (Some("Frame"), Some("Time:")) {
+        return Err("bvh: expected 'Frame Time:'".into());
+    }
+    let dt_s = tok
+        .next()
+        .ok_or_else(|| "bvh: missing frame time".to_string())?;
+    let dt = dt_s
+        .parse::<f32>()
+        .map_err(|_| format!("bvh: invalid frame time '{dt_s}'"))?;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err(format!("bvh: non-positive frame time {dt}"));
+    }
+    Ok(())
+}
+
+fn load_bvh_clip(
+    text: &str,
+    clip_name: &str,
+    default_subject_id: u32,
+) -> Result<AnimationClipInput, String> {
+    prevalidate_bvh_text(text)?;
+    let (mut skel, mut clip) = bvh::parse(text, 1.0).map_err(|e| e.to_string())?;
+    if skel.names.is_empty() || clip.rot.is_empty() {
+        return Err("bvh: clip has zero joints or zero frames".into());
+    }
+
+    // Normalize cm/mm-authored BVHs into metres while keeping metre-authored BVHs intact.
+    let max_offset = skel
+        .offsets
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|v| v.length())
+        .fold(0.0f32, f32::max);
+    if max_offset > 500.0 {
+        let reparsed = bvh::parse(text, 0.001).map_err(|e| e.to_string())?;
+        skel = reparsed.0;
+        clip = reparsed.1;
+    } else if max_offset > 5.0 {
+        let reparsed = bvh::parse(text, 0.01).map_err(|e| e.to_string())?;
+        skel = reparsed.0;
+        clip = reparsed.1;
+    }
+
+    let n_bones = skel.names.len();
+    let sex_sign = infer_sex_sign(clip_name, &skel.names);
+    let mut frames = Vec::with_capacity(clip.rot.len());
+    for (fi, rots) in clip.rot.into_iter().enumerate() {
+        let clean_rot: Vec<Quat> = rots
+            .into_iter()
+            .map(|q| {
+                if q.is_finite() && q.length_squared() > 1e-12 {
+                    q.normalize()
+                } else {
+                    Quat::IDENTITY
+                }
+            })
+            .collect();
+        let mut local_pos = vec![None; n_bones];
+        if let Some(&rp) = clip.root.get(fi) {
+            if rp.is_finite() {
+                local_pos[0] = Some(rp);
+            }
+        }
+        frames.push(ClipFrameInput {
+            local_rot: clean_rot,
+            local_pos,
+            features: None,
+            channels: None,
+        });
+    }
+
+    Ok(AnimationClipInput {
+        clip_name: clip_name.to_string(),
+        subject_id: default_subject_id,
+        sex_sign,
+        bone_names: skel.names,
+        frames,
+    })
+}
+
+// ----------------------------------------------------------------------------
+// Cleanroom Zero-Dependency JSON Clip Parser
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn as_obj(&self) -> Option<&[(String, JsonVal)]> {
+        match self {
+            Self::Obj(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            Self::Arr(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_f32(&self) -> Option<f32> {
+        match self {
+            Self::Num(n) if n.is_finite() => Some(*n as f32),
+            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            _ => None,
+        }
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        match self {
+            Self::Num(n) if n.is_finite() && *n >= 0.0 && *n <= (MAX_CLIP_FRAMES as f64) => {
+                Some(n.round() as usize)
+            }
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        self.as_obj()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+}
+
+struct ClipJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ClipJsonParser<'a> {
+    fn parse(text: &'a str) -> Result<JsonVal, String> {
+        let mut p = Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+        };
+        p.skip_ws();
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("json: trailing data at byte {}", p.pos));
+        }
+        Ok(val)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("json: nesting depth exceeded".into());
+        }
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err("json: unexpected end of input".into());
+        };
+        match b {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b't' => self.consume_lit(b"true", JsonVal::Bool(true)),
+            b'f' => self.consume_lit(b"false", JsonVal::Bool(false)),
+            b'n' => self.consume_lit(b"null", JsonVal::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonVal::Num),
+            other => Err(format!(
+                "json: unexpected byte 0x{other:02x} at offset {}",
+                self.pos
+            )),
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("json: invalid literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("json: expected ':' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("json: expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+        Ok(JsonVal::Obj(entries))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("json: expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+        Ok(JsonVal::Arr(items))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("json: expected '\"' at offset {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err("json: unterminated escape".into());
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| "json: short \\u escape".to_string())?;
+                            let hex_s = std::str::from_utf8(hex)
+                                .map_err(|_| "json: bad \\u escape".to_string())?;
+                            let code = u32::from_str_radix(hex_s, 16)
+                                .map_err(|_| "json: invalid \\u hex".to_string())?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            } else {
+                                out.push('\u{FFFD}');
+                            }
+                        }
+                        _ => return Err("json: unsupported escape".into()),
+                    }
+                }
+                0x00..=0x1F => return Err("json: unescaped control character".into()),
+                _ => {
+                    // Preserve multi-byte UTF-8 sequences cleanly.
+                    let start = self.pos - 1;
+                    if b < 0x80 {
+                        out.push(b as char);
+                    } else {
+                        let width = if b & 0xE0 == 0xC0 {
+                            2
+                        } else if b & 0xF0 == 0xE0 {
+                            3
+                        } else if b & 0xF8 == 0xF0 {
+                            4
+                        } else {
+                            return Err("json: invalid UTF-8 lead byte".into());
+                        };
+                        let end = start + width;
+                        let slice = self
+                            .bytes
+                            .get(start..end)
+                            .ok_or_else(|| "json: truncated UTF-8".to_string())?;
+                        let s = std::str::from_utf8(slice)
+                            .map_err(|_| "json: invalid UTF-8".to_string())?;
+                        out.push_str(s);
+                        self.pos = end;
+                    }
+                }
+            }
+        }
+        Err("json: unterminated string".into())
+    }
+
+    fn parse_number(&mut self) -> Result<f64, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut digits = 0usize;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+                digits += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return Err(format!("json: invalid number at offset {start}"));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let mut frac = 0usize;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                    frac += 1;
+                } else {
+                    break;
+                }
+            }
+            if frac == 0 {
+                return Err(format!("json: trailing decimal point at offset {start}"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut exp = 0usize;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                    exp += 1;
+                } else {
+                    break;
+                }
+            }
+            if exp == 0 {
+                return Err(format!("json: incomplete exponent at offset {start}"));
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "json: invalid number bytes".to_string())?;
+        let val = s
+            .parse::<f64>()
+            .map_err(|_| format!("json: unparseable number '{s}'"))?;
+        if !val.is_finite() {
+            return Err(format!("json: non-finite number '{s}'"));
+        }
+        Ok(val)
+    }
+}
+
+fn load_json_clip(
+    text: &str,
+    default_name: &str,
+    default_subject_id: u32,
+) -> Result<AnimationClipInput, String> {
+    let root = ClipJsonParser::parse(text)?;
+
+    // Format B (bare top-level array of channel-keyframe tracks): `[ { "bone": ..., "keyframes": [...] }, ... ]`
+    if let Some(arr) = root.as_arr() {
+        return parse_json_channel_tracks(arr, default_name, default_subject_id, None);
+    }
+
+    if root.as_obj().is_none() {
+        return Err("json: top-level value must be an object or channel-keyframe array".into());
+    }
+
+    let clip_name = root
+        .get("name")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_name)
+        .to_string();
+
+    let subject_id = root
+        .get("subject_id")
+        .and_then(JsonVal::as_usize)
+        .map(|v| v as u32)
+        .unwrap_or(default_subject_id);
+
+    let explicit_sex = root.get("sex_sign").and_then(JsonVal::as_f32).or_else(|| {
+        root.get("sex").and_then(JsonVal::as_str).map(|s| {
+            let lc = s.to_ascii_lowercase();
+            if lc.starts_with('f') {
+                -1.0
+            } else if lc.starts_with('m') {
+                1.0
+            } else {
+                0.0
+            }
+        })
+    });
+
+    // Optional fps validation (must be positive if provided).
+    if let Some(fps_val) = root.get("fps") {
+        let Some(fps) = fps_val.as_f32() else {
+            return Err("json: 'fps' must be a finite number".into());
+        };
+        if fps <= 0.0 {
+            return Err("json: 'fps' must be > 0".into());
+        }
+    }
+
+    // Format B (object with `"channels"` or `"tracks"` array).
+    if let Some(tracks) = root
+        .get("channels")
+        .or_else(|| root.get("tracks"))
+        .and_then(JsonVal::as_arr)
+    {
+        if root.get("frames").is_none() {
+            return parse_json_channel_tracks(tracks, &clip_name, subject_id, explicit_sex);
+        }
+    }
+
+    // Format A (frame-oriented `{ "name", "fps", "bones", "frames" }`).
+    let bones_arr = root
+        .get("bones")
+        .or_else(|| root.get("bone_names"))
+        .and_then(JsonVal::as_arr)
+        .ok_or_else(|| "json: missing 'bones' array (or 'channels'/'tracks' array)".to_string())?;
+    let mut bone_names = Vec::with_capacity(bones_arr.len());
+    for b in bones_arr {
+        let Some(name) = b.as_str() else {
+            return Err("json: every entry in 'bones' must be a string".into());
+        };
+        if name.trim().is_empty() {
+            return Err("json: bone name must not be empty".into());
+        }
+        bone_names.push(name.to_string());
+    }
+    if bone_names.is_empty() {
+        return Err("json: 'bones' array must not be empty".into());
+    }
+
+    let frames_arr = root
+        .get("frames")
+        .and_then(JsonVal::as_arr)
+        .ok_or_else(|| "json: missing 'frames' array".to_string())?;
+    if frames_arr.is_empty() {
+        return Err("json: 'frames' array must not be empty".into());
+    }
+    if frames_arr.len() > MAX_CLIP_FRAMES {
+        return Err(format!(
+            "json: frame count {} exceeds limit {}",
+            frames_arr.len(),
+            MAX_CLIP_FRAMES
+        ));
+    }
+
+    let n_bones = bone_names.len();
+    let mut frames = Vec::with_capacity(frames_arr.len());
+    for fval in frames_arr {
+        frames.push(parse_json_frame(fval, n_bones)?);
+    }
+
+    let sex_sign = explicit_sex.unwrap_or_else(|| infer_sex_sign(&clip_name, &bone_names));
+
+    Ok(AnimationClipInput {
+        clip_name,
+        subject_id,
+        sex_sign,
+        bone_names,
+        frames,
+    })
+}
+
+fn parse_json_frame(fval: &JsonVal, n_bones: usize) -> Result<ClipFrameInput, String> {
+    let mut local_rot = vec![Quat::IDENTITY; n_bones];
+    let mut local_pos = vec![None; n_bones];
+    let mut features = None;
+    let mut channels = None;
+
+    if let Some(arr) = fval.as_arr() {
+        for (i, item) in arr.iter().take(n_bones).enumerate() {
+            local_rot[i] = parse_json_quat(item)?;
+        }
+        return Ok(ClipFrameInput {
+            local_rot,
+            local_pos,
+            features,
+            channels,
+        });
+    }
+
+    if fval.as_obj().is_none() {
+        return Err("json: frame must be an object or array".into());
+    }
+
+    if let Some(rot_arr) = fval
+        .get("rot")
+        .or_else(|| fval.get("local_rot"))
+        .or_else(|| fval.get("rotations"))
+        .and_then(JsonVal::as_arr)
+    {
+        for (i, item) in rot_arr.iter().take(n_bones).enumerate() {
+            local_rot[i] = parse_json_quat(item)?;
+        }
+    }
+
+    if let Some(pos_arr) = fval
+        .get("pos")
+        .or_else(|| fval.get("local_pos"))
+        .or_else(|| fval.get("positions"))
+        .and_then(JsonVal::as_arr)
+    {
+        for (i, item) in pos_arr.iter().take(n_bones).enumerate() {
+            local_pos[i] = parse_json_opt_vec3(item)?;
+        }
+    }
+
+    if let Some(feat_val) = fval.get("features") {
+        features = Some(parse_json_features(feat_val)?);
+    }
+    if let Some(ch_val) = fval.get("channels") {
+        channels = Some(parse_json_channels(ch_val)?);
+    }
+
+    Ok(ClipFrameInput {
+        local_rot,
+        local_pos,
+        features,
+        channels,
+    })
+}
+
+fn parse_json_channel_tracks(
+    tracks: &[JsonVal],
+    clip_name: &str,
+    subject_id: u32,
+    explicit_sex: Option<f32>,
+) -> Result<AnimationClipInput, String> {
+    if tracks.is_empty() {
+        return Err("json: channel-keyframe array must not be empty".into());
+    }
+
+    struct ParsedTrack {
+        bone: String,
+        keyframes: Vec<(usize, Quat, Option<Vec3>)>,
+    }
+
+    let mut parsed_tracks = Vec::with_capacity(tracks.len());
+    let mut max_frame = 0usize;
+
+    for track in tracks {
+        let bone = track
+            .get("bone")
+            .or_else(|| track.get("name"))
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "json: channel track missing 'bone' or 'name'".to_string())?
+            .to_string();
+
+        let mut kfs: Vec<(usize, Quat, Option<Vec3>)> = Vec::new();
+        if let Some(kf_arr) = track.get("keyframes").and_then(JsonVal::as_arr) {
+            for (idx, kf) in kf_arr.iter().enumerate() {
+                let frame_idx = kf
+                    .get("frame")
+                    .or_else(|| kf.get("t"))
+                    .and_then(JsonVal::as_usize)
+                    .unwrap_or(idx);
+                let q = if let Some(rv) = kf.get("rot").or_else(|| kf.get("local_rot")) {
+                    parse_json_quat(rv)?
+                } else if let Some(sv) = kf.get("value").and_then(JsonVal::as_f32) {
+                    Quat::from_rotation_x(sv.clamp(0.0, 1.0) * 1.1)
+                } else {
+                    Quat::IDENTITY
+                };
+                let p = match kf.get("pos").or_else(|| kf.get("local_pos")) {
+                    Some(pv) => parse_json_opt_vec3(pv)?,
+                    None => None,
+                };
+                max_frame = max_frame.max(frame_idx);
+                kfs.push((frame_idx, q, p));
+            }
+        } else if let Some(vals) = track.get("values").and_then(JsonVal::as_arr) {
+            for (idx, v) in vals.iter().enumerate() {
+                let q = parse_json_quat(v)?;
+                max_frame = max_frame.max(idx);
+                kfs.push((idx, q, None));
+            }
+        } else {
+            return Err(format!(
+                "json: track '{bone}' missing 'keyframes' or 'values'"
+            ));
+        }
+
+        if kfs.is_empty() {
+            return Err(format!("json: track '{bone}' has zero keyframes"));
+        }
+        kfs.sort_by_key(|(f, _, _)| *f);
+        parsed_tracks.push(ParsedTrack {
+            bone,
+            keyframes: kfs,
+        });
+    }
+
+    let n_frames = max_frame + 1;
+    if n_frames > MAX_CLIP_FRAMES {
+        return Err(format!(
+            "json: interpolated frame count {n_frames} exceeds limit {MAX_CLIP_FRAMES}"
+        ));
+    }
+
+    let n_bones = parsed_tracks.len();
+    let bone_names: Vec<String> = parsed_tracks.iter().map(|t| t.bone.clone()).collect();
+    let mut frames = Vec::with_capacity(n_frames);
+    for fi in 0..n_frames {
+        let mut local_rot = vec![Quat::IDENTITY; n_bones];
+        let mut local_pos = vec![None; n_bones];
+        for (bi, tr) in parsed_tracks.iter().enumerate() {
+            let (q, p) = sample_track_keyframe(&tr.keyframes, fi);
+            local_rot[bi] = q;
+            local_pos[bi] = p;
+        }
+        frames.push(ClipFrameInput {
+            local_rot,
+            local_pos,
+            features: None,
+            channels: None,
+        });
+    }
+
+    let sex_sign = explicit_sex.unwrap_or_else(|| infer_sex_sign(clip_name, &bone_names));
+
+    Ok(AnimationClipInput {
+        clip_name: clip_name.to_string(),
+        subject_id,
+        sex_sign,
+        bone_names,
+        frames,
+    })
+}
+
+fn sample_track_keyframe(
+    kfs: &[(usize, Quat, Option<Vec3>)],
+    frame: usize,
+) -> (Quat, Option<Vec3>) {
+    if kfs.len() == 1 || frame <= kfs[0].0 {
+        return (kfs[0].1, kfs[0].2);
+    }
+    let last = kfs.len() - 1;
+    if frame >= kfs[last].0 {
+        return (kfs[last].1, kfs[last].2);
+    }
+    for win in kfs.windows(2) {
+        let (f0, q0, p0) = win[0];
+        let (f1, q1, p1) = win[1];
+        if frame >= f0 && frame <= f1 {
+            let span = (f1 - f0).max(1) as f32;
+            let t = ((frame - f0) as f32 / span).clamp(0.0, 1.0);
+            let q = q0.slerp(q1, t).normalize();
+            let p = match (p0, p1) {
+                (Some(a), Some(b)) => Some(a.lerp(b, t)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            return (q, p);
+        }
+    }
+    (kfs[last].1, kfs[last].2)
+}
+
+fn parse_json_quat(val: &JsonVal) -> Result<Quat, String> {
+    if matches!(val, JsonVal::Null) {
+        return Ok(Quat::IDENTITY);
+    }
+    if let Some(s) = val.as_f32() {
+        return Ok(Quat::from_rotation_x(s.clamp(0.0, 1.0) * 1.1));
+    }
+    let arr = val
+        .as_arr()
+        .ok_or_else(|| "json: rotation must be [x,y,z,w], [rx_deg,ry_deg,rz_deg], or scalar".to_string())?;
+    match arr.len() {
+        4 => {
+            let x = arr[0].as_f32().ok_or("json: bad quat x")?;
+            let y = arr[1].as_f32().ok_or("json: bad quat y")?;
+            let z = arr[2].as_f32().ok_or("json: bad quat z")?;
+            let w = arr[3].as_f32().ok_or("json: bad quat w")?;
+            let q = Quat::from_xyzw(x, y, z, w);
+            Ok(if q.is_finite() && q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            })
+        }
+        3 => {
+            let rx = arr[0].as_f32().ok_or("json: bad euler rx")?;
+            let ry = arr[1].as_f32().ok_or("json: bad euler ry")?;
+            let rz = arr[2].as_f32().ok_or("json: bad euler rz")?;
+            let q = Quat::from_rotation_x(rx.to_radians())
+                * Quat::from_rotation_y(ry.to_radians())
+                * Quat::from_rotation_z(rz.to_radians());
+            Ok(q.normalize())
+        }
+        _ => Err(format!(
+            "json: rotation array must have 3 or 4 floats, got {}",
+            arr.len()
+        )),
+    }
+}
+
+fn parse_json_opt_vec3(val: &JsonVal) -> Result<Option<Vec3>, String> {
+    if matches!(val, JsonVal::Null) {
+        return Ok(None);
+    }
+    let arr = val
+        .as_arr()
+        .ok_or_else(|| "json: position must be [x,y,z] or null".to_string())?;
+    if arr.len() != 3 {
+        return Err(format!(
+            "json: position array must have 3 floats, got {}",
+            arr.len()
+        ));
+    }
+    let x = arr[0].as_f32().ok_or("json: bad pos x")?;
+    let y = arr[1].as_f32().ok_or("json: bad pos y")?;
+    let z = arr[2].as_f32().ok_or("json: bad pos z")?;
+    Ok(Some(Vec3::new(x, y, z)))
+}
+
+fn parse_json_features(val: &JsonVal) -> Result<PelvisInstinctFeatures, String> {
+    if let Some(arr) = val.as_arr() {
+        let mut raw = [0.0f32; PELVIS_INSTINCT_INPUT_DIM];
+        for (i, item) in arr.iter().take(PELVIS_INSTINCT_INPUT_DIM).enumerate() {
+            raw[i] = item.as_f32().ok_or("json: non-numeric feature element")?;
+        }
+        return Ok(PelvisInstinctFeatures::from_slice(&raw));
+    }
+    if val.as_obj().is_none() {
+        return Err("json: 'features' must be a 24-float array or object".into());
+    }
+    let mut f = PelvisInstinctFeatures::default();
+    let get = |k: &str| val.get(k).and_then(JsonVal::as_f32);
+    if let Some(v) = get("hip_l_flex") { f.hip_l_flex = v; }
+    if let Some(v) = get("hip_l_abd") { f.hip_l_abd = v; }
+    if let Some(v) = get("hip_l_rot") { f.hip_l_rot = v; }
+    if let Some(v) = get("hip_r_flex") { f.hip_r_flex = v; }
+    if let Some(v) = get("hip_r_abd") { f.hip_r_abd = v; }
+    if let Some(v) = get("hip_r_rot") { f.hip_r_rot = v; }
+    if let Some(v) = get("pelvis_pitch") { f.pelvis_pitch = v; }
+    if let Some(v) = get("pelvis_roll") { f.pelvis_roll = v; }
+    if let Some(v) = get("pelvis_yaw") { f.pelvis_yaw = v; }
+    if let Some(v) = get("gait_phase_sin") { f.gait_phase_sin = v; }
+    if let Some(v) = get("gait_phase_cos") { f.gait_phase_cos = v; }
+    if let Some(v) = get("breath_phase") { f.breath_phase = v; }
+    if let Some(v) = get("heart_rate_norm") { f.heart_rate_norm = v; }
+    if let Some(v) = get("arousal_drive") { f.arousal_drive = v; }
+    if let Some(v) = get("pf_command") { f.pf_command = v; }
+    if let Some(v) = get("thermal_delta") { f.thermal_delta = v; }
+    if let Some(v) = get("contact_cue") { f.contact_cue = v; }
+    if let Some(v) = get("sex_sign") { f.sex_sign = v; }
+    Ok(f.sanitized())
+}
+
+fn parse_json_channels(val: &JsonVal) -> Result<AnatomyBusChannels, String> {
+    if let Some(arr) = val.as_arr() {
+        let mut raw = [0.0f32; PELVIS_INSTINCT_OUTPUT_DIM];
+        for (i, item) in arr.iter().take(PELVIS_INSTINCT_OUTPUT_DIM).enumerate() {
+            raw[i] = item.as_f32().ok_or("json: non-numeric channel element")?;
+        }
+        return Ok(AnatomyBusChannels::from_array(raw));
+    }
+    let Some(entries) = val.as_obj() else {
+        return Err("json: 'channels' must be a 14-float array or channel-map object".into());
+    };
+    let mut ch = AnatomyBusChannels::default();
+    for (k, v) in entries {
+        if let Some(id) = AnatomyChannelId::from_name(k) {
+            let fv = v.as_f32().ok_or("json: non-numeric channel value")?;
+            ch.set(id, fv);
+        }
+    }
+    Ok(ch.sanitized())
 }
 
 // ============================================================================
