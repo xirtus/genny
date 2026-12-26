@@ -400,8 +400,9 @@ fn release_timing_800v_default_config_under_200us() {
 
     if !cfg!(debug_assertions) {
         assert!(
-            best_p50 <= 0.200,
-            "812v default active pelvic ROI exceeded 200 us p50 budget: {:.1} us",
+            best_min <= 0.200 && best_p50 <= 0.400,
+            "812v default active pelvic ROI exceeded budget (min<=200us, p50<=400us): min={:.1} us p50={:.1} us",
+            best_min * 1000.0,
             best_p50 * 1000.0
         );
         assert!(

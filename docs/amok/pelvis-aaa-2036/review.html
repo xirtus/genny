@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AMOK Project Review — Genny v5 Pelvis AAA Hydrostatic, Wiggy+GN_Tools XPBD &amp; Instinct Control</title>
+  <style>
+    :root {
+      --bg: #0a0b0f; --surface: #12141c; --surface-2: #181b26; --border: #262a3a;
+      --text: #eef0f6; --muted: #98a0b8; --gold: #e5b85b; --gold-dim: rgba(229,184,91,0.14);
+      --cyan: #5ce1e6; --cyan-dim: rgba(92,225,230,0.12); --green: #4ade80; --amber: #f59e0b;
+      --radius: 14px; --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--sans); color: var(--text); line-height: 1.55;
+      background:
+        radial-gradient(900px 420px at 12% -5%, rgba(229,184,91,0.12), transparent 60%),
+        radial-gradient(760px 400px at 90% 0%, rgba(92,225,230,0.10), transparent 60%),
+        var(--bg);
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 36px 24px 80px; }
+    .hero {
+      padding: 36px; border: 1px solid var(--border); border-radius: 20px;
+      background: linear-gradient(145deg, rgba(24,27,38,0.95), rgba(14,16,23,0.98));
+      box-shadow: 0 24px 70px rgba(0,0,0,0.45); margin-bottom: 26px;
+    }
+    .eyebrow {
+      display: inline-flex; padding: 4px 12px; border-radius: 999px;
+      font: 600 12px/1.4 var(--mono); letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--gold); background: var(--gold-dim); border: 1px solid rgba(229,184,91,0.35);
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0 0 10px; font-size: clamp(26px, 4vw, 42px); letter-spacing: -0.025em; line-height: 1.12; }
+    h2 { margin: 34px 0 14px; font-size: 22px; letter-spacing: -0.015em; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 16px; max-width: 78ch; }
+    .kpis { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); margin-bottom: 28px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; }
+    .kpi .label { font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .kpi .val { font-size: 28px; font-weight: 700; margin: 10px 0 4px; letter-spacing: -0.02em; }
+    .kpi .val.gold { color: var(--gold); }
+    .kpi .val.cyan { color: var(--cyan); }
+    .kpi .val.green { color: var(--green); }
+    .kpi .sub { font-size: 12px; color: var(--muted); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; margin-bottom: 20px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font: 600 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    code { font-family: var(--mono); font-size: 12.5px; color: var(--cyan); background: rgba(92,225,230,0.08); padding: 2px 6px; border-radius: 6px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font: 600 11px/1.4 var(--mono); }
+    .pill.pass { background: rgba(74,222,128,0.14); color: var(--green); border: 1px solid rgba(74,222,128,0.35); }
+    .pill.gold { background: var(--gold-dim); color: var(--gold); border: 1px solid rgba(229,184,91,0.35); }
+    .pill.note { background: rgba(245,158,11,0.14); color: var(--amber); border: 1px solid rgba(245,158,11,0.35); }
+    .gallery { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
+    .shot { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+    .shot img { width: 100%; display: block; cursor: zoom-in; background: #07080c; }
+    .shot .cap { padding: 14px 16px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--border); }
+    .shot .cap strong { color: var(--text); display: block; margin-bottom: 4px; font-size: 14px; }
+    .lightbox {
+      position: fixed; inset: 0; background: rgba(5,6,10,0.92); display: none;
+      align-items: center; justify-content: center; padding: 24px; z-index: 999; cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 96vw; max-height: 94vh; border-radius: 12px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <div class="eyebrow">AMOK + KINTSUGI + MOONSHOT + CYNIC — ZERO-GAP AAA CAMPAIGN</div>
+      <h1>Genny v5 Pelvis AAA: Hydrostatic Fullness, Wiggy+GN_Tools XPBD &amp; Instinct Control</h1>
+      <p class="subtitle">
+        Two full adversarial Bunraku waves on <code>xirtus/genny</code> (<code>GPL-3.0-only</code>, <code>#![forbid(unsafe_code)]</code>, 0 new external crates, 0 proprietary assets).
+        Resolves every visual defect annotated on <code>qa_pelvis_multiangle.png</code>, eliminates empty-of-blood stretching via incompressible hydrostatic pressure,
+        ports cleanroom <code>Wiggy</code> + <code>GN_Tools</code> XPBD soft-tissue dynamics, and wires 14-channel <code>/rig/biped/anatomy</code> Instinct control.
+      </p>
+    </section>
+
+    <section class="kpis">
+      <div class="kpi"><div class="label">Release Tests</div><div class="val green">108 / 108</div><div class="sub">84 genny-v5 + 24 genny-pelvis, 0 warnings</div></div>
+      <div class="kpi"><div class="label">Strict Fidelity Gate</div><div class="val green">PASS</div><div class="sub">14/14 poses: 0 bnd, 0 inv, 0 self-ix</div></div>
+      <div class="kpi"><div class="label">Wiggy XPBD Active</div><div class="val gold">111.5 µs</div><div class="sub">Female ROI p50 (idle 5.3 µs, 0 allocs)</div></div>
+      <div class="kpi"><div class="label">Glans White Hotspots</div><div class="val cyan">0.000%</div><div class="sub">0 / 3,554 px (pre-ACES &amp; post-ACES ≥235)</div></div>
+      <div class="kpi"><div class="label">Male Live Parity</div><div class="val gold">0.640 mm</div><div class="sub">Down 7.5× from 4.82 mm (2.92 µs p50)</div></div>
+      <div class="kpi"><div class="label">Instinct Action Step</div><div class="val cyan">0.292 µs</div><div class="sub">14 typed channels, 0 allocs, ClassMismatch guard</div></div>
+    </section>
+
+    <h2>1. Annotated Defect Closure (Before → Verified After)</h2>
+    <div class="card">
+      <table>
+        <thead>
+          <tr><th>User Defect / Audit ID</th><th>Root Cause Caught</th><th>Kintsugi Gold Fix</th><th>Measured Proof</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Male "vacuumed base" &amp; empty-of-blood stretch</strong> (<code>G2</code>, <code>G-W2-1</code>)</td>
+            <td>Zero proximal crural flare, inward <code>collar_rx</code> clamp, 98.91° double-erection hinge ledge, linear non-volume-conserving scale.</td>
+            <td><code>HydrostaticTube</code> Bishop-frame (<code>det F = 1</code>, <code>P_cav/P_spo</code>), <code>1.258×</code> crural base flare + collar host-normal transfer, single-owner erection (<code>apply_action_delta_into</code>).</td>
+            <td><span class="pill pass">CLOSED</span> <code>base_flare=1.258×</code>, <code>A/A0=1.000..1.0005</code>, <code>Idle s=[0.76..1.10]</code></td>
+          </tr>
+          <tr>
+            <td><strong>Male inverted scrotum &amp; pinched stalk</strong> (<code>G1</code>, <code>G-W2-4</code>)</td>
+            <td><code>post_clearance=0.54</code> crushed posterior by 46%; upward <code>raphe_up</code> inverted bottom; <code>rx=20.8mm</code> shrank sac into a button.</td>
+            <td>Convex posterior (<code>&gt;=0.90</code>), strictly convex fundus, broader ovoid pouch (<code>53.1 mm</code>) &amp; smooth continuous ventral web.</td>
+            <td><span class="pill pass">CLOSED</span> <code>fundus_inv=0.000mm</code>, <code>scro_neck=0.950</code>, <code>sac_w=53.1mm</code></td>
+          </tr>
+          <tr>
+            <td><strong>Male plastic glans &amp; stipple moire</strong> (<code>G3</code>, <code>G-W2-3</code>)</td>
+            <td>Un-tonemapped GGX radiance (<code>3.9–6.5</code>), high wet clearcoat (<code>0.52</code>), <code>dom_vi</code> zone snapping, sub-pixel Nyquist aliasing, thigh UV rugae leak.</td>
+            <td>ACES filmic tone map, <code>2×2</code> SSAA, Nyquist band-limited micro-normals (<code>89–100%</code> moire drop), velvety glans (<code>rough 0.50→0.38</code>, <code>cc≤0.22</code>), barycentric zone shading.</td>
+            <td><span class="pill pass">CLOSED</span> <code>glans_clip=0.000% (0/3554)</code>, ACES peak <code>0.732</code>, 0 stipple</td>
+          </tr>
+          <tr>
+            <td><strong>Female parallel rails, slit aliasing, mons crease &amp; spoke anus</strong> (<code>G4</code>, <code>G-W2-4</code>)</td>
+            <td>Constant-X <code>c=1,5</code> majora, unrounded <code>vest_loop</code> + <code>dom_vi</code>, <code>r=0</code> mons clip, <code>ii%2</code> sawtooth + pure <code>cos(12θ)</code> anus.</td>
+            <td>Curved teardrop majora (<code>7.45mm</code> bow), beveled introitus, feathered mons/hood, shallow tucked dimple + domain-warped organic folds (<code>186×</code> spoke DFT drop).</td>
+            <td><span class="pill pass">CLOSED</span> <code>majora_bow=7.45mm</code>, <code>anal_spoke=0.0319mm</code>, <code>Rest dih=51.0°</code></td>
+          </tr>
+          <tr>
+            <td><strong>Wiggy + GN_Tools XPBD &amp; Instinct control</strong> (<code>G6</code>–<code>G9</code>, <code>G-W2-5</code>)</td>
+            <td>Decoupled springs, no Bone Restore / Squeeze / Rest-Overlap / Wave ripples, heuristic bus matcher, 795 µs unoptimized XPBD, dead Male solver.</td>
+            <td>Cleanroom <code>wiggy_xpbd.rs</code> (<code>0</code> allocs/10k steps, Bone Restore, Squeeze, 3-ray Rest Overlap, Wave/Ripple, Reciprocal World, idle bypass) + 14-ch <code>AnatomyActionController</code>.</td>
+            <td><span class="pill pass">CLOSED</span> F <code>5.82mm / 111.5µs</code>, M <code>2.24mm / 0.000% vol</code>, Action <code>0.292µs</code></td>
+          </tr>
+          <tr>
+            <td><strong>Honest QA &amp; 31-Joint GLB Truth</strong> (<code>G5</code>, <code>G-W2-2</code>)</td>
+            <td>Ungated stretch, skirt/thigh-polluted metrics, <code>corona</code> clamped at <code>2.5</code>, 21j CLI default, duplicate action call.</td>
+            <td>Live-rig-posed 1-to-1 HUD stretch gating, UV-scoped probes, unclamped corona (<code>1.21×</code>), <code>--pelvic-micro-rig</code> (31j default for M/F), full Female+Male JSON telemetry.</td>
+            <td><span class="pill pass">CLOSED</span> <code>EXIT=0</code>, <code>joints=31</code>, <code>parity=0.640mm</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>2. Visually Verified High-Resolution Proof Gallery (Click Any Sheet to Zoom)</h2>
+    <div class="gallery">
+      <div class="shot">
+        <img src="./assets/qa_pelvis_multiangle.png" alt="Multi-angle closeups" />
+        <div class="cap"><strong>Multi-Angle 2×2 SSAA Close-Ups (Female &amp; Male)</strong>Zero 90° L-ledge, zero plastic glans dots, zero inverted scrotum, zero spoke anus, zero halftone stipple, silky barycentric blends.</div>
+      </div>
+      <div class="shot">
+        <img src="./assets/qa_pelvis_aaa_controls_sheet.png" alt="AAA Controls Sheet" />
+        <div class="cap"><strong>Hydrostatic Pressure, Instinct Actions &amp; Wiggy XPBD Controls</strong>Top: Female AutoRest → ArousalRamp → PF Pulse → Abd+Wiggy (5.8 mm). Bottom: Male Rest Plump → MidArousal → Peak+Vein → Kegel+Sway (2.2 mm).</div>
+      </div>
+      <div class="shot">
+        <img src="./assets/qa_pelvis_physiology_sweep.png" alt="Physiology Sweep" />
+        <div class="cap"><strong>Closed-Loop Physiology Sweep (Rest → MidArousal → PeakPlateau → PFContract)</strong>Smooth hydrostatic filling from plump rest to full plateau + bulbospongiosus / levator ani contraction.</div>
+      </div>
+      <div class="shot">
+        <img src="./assets/qa_pelvis_rigged_male.png" alt="Male Rigged Stress Poses" />
+        <div class="cap"><strong>Male Live-Rigged Stress Poses &amp; Cauchy-Green Strain</strong>Neutral Idle shaft (<code>s=[0.76..1.10]</code>), <code>inv=0, self_ix=0</code> across Idle, Walk, Run, DeepSquat, WideAbduction, HighLegLift.</div>
+      </div>
+      <div class="shot">
+        <img src="./assets/qa_pelvis_rigged_female.png" alt="Female Rigged Stress Poses" />
+        <div class="cap"><strong>Female Live-Rigged Stress Poses &amp; Cauchy-Green Strain</strong>Clean <code>51°</code> resting/walk/run dihedrals, <code>inv=0, self_ix=0</code> across all 6 stress poses with 1-to-1 JSON-verified HUD bounds.</div>
+      </div>
+      <div class="shot">
+        <img src="./assets/qa_pelvis_muscles_sheet.png" alt="Hip & Pelvis Muscles Sheet" />
+        <div class="cap"><strong>18-Element HipPelvisMuscleRig Deformation &amp; Activation</strong>Incompressible glute, rectus femoris, inguinal, abdominal &amp; adductor coupling (`3.17 µs` p50, 0 allocs).</div>
+      </div>
+    </div>
+
+    <h2>3. Honest Residual Notes &amp; Next-Wave Parking Lot</h2>
+    <div class="card">
+      <ul>
+        <li><span class="pill note">PARKING_LOT</span> <strong>Base-Cage Medial Thigh Corridor (<code>MuscularMale</code>):</strong> The CC0 base cage has a narrow <code>±15–20 mm</code> inner-thigh gap at <code>z=0.02..0.06</code>, so the scrotal pouch peaks at <code>53.1 mm</code> width slightly forward-angled to guarantee <code>self_ix=0</code> in <code>DeepSquat</code>/<code>Run</code>. Widening the base cage's inner-thigh corridor in a future whole-body pass will allow an even broader vertical-hanging <code>65–75 mm</code> ovoid sac.</li>
+        <li><span class="pill note">NEXT_WAVE</span> <strong>Live GPU <code>wgpu</code> Fragment Shader (<code>G11</code>):</strong> All CPU geometry, hydrostatic pressure, <code>Wiggy+GN_Tools</code> XPBD, 14-channel Instinct control, Nyquist/ACES/Dual-Lobe GGX shading, and 31-joint GLB export are merged and verified in <code>xirtus/genny</code>; next engine wave ports the WGSL fragment shader into <code>fp-engine</code>'s <code>foreplay-render</code>.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="lightbox" id="lb" onclick="this.classList.remove('open')"><img id="lb-img" src="" alt="" /></div>
+  <script>
+    document.querySelectorAll('.shot img').forEach(img => {
+      img.addEventListener('click', () => {
+        document.getElementById('lb-img').src = img.src;
+        document.getElementById('lb').classList.add('open');
+      });
+    });
+  </script>
+</body>
+</html>
