@@ -87,6 +87,29 @@ Known gaps, in the order we plan to close them:
 5. **Sex-specific inner anatomy**: bodies and faces differ by sex (from the scans), but the inner
    skeleton and muscle generator is still sex-neutral.
 
+## The whole stack
+
+Each of these does one thing well. They were made to work together, and they meet in Foreplay.
+
+| | What it makes | |
+| --- | --- | --- |
+| **[Foreplay](https://github.com/xirtus/Foreplay)** | The game engine where all of these meet | **Start here** for a whole game |
+| **[Genny](https://github.com/xirtus/genny)** | People, from bones to skin | You are here |
+| **[Fauna](https://github.com/xirtus/fauna)** | Animals, from bones to fur and feathers | The animals around them |
+| **[Flora](https://github.com/xirtus/flora)** | Trees, plants and forests | Where both can hide |
+| **[Instinct](https://github.com/xirtus/instinct)** | How bodies move: walking, swimming, flying, faces | Moves people and animals |
+| **[Eris](https://github.com/xirtus/eris)** | What people and animals want, and what they decide to do | Makes a lion hunt |
+| **[Matsynth](https://github.com/xirtus/Matsynth)** | Materials grown from math, no photo textures | Bark, soil, rock |
+| **[Tessera](https://github.com/xirtus/Tessera)** | A million small things, each at the detail you can see | Moss, leaves, stones |
+| **[Iguazu](https://github.com/xirtus/iguazu)** | Particles that touch the world and stay where they land | Dust, spray, sparks |
+| **[Neptune](https://github.com/xirtus/neptune)** | Water: oceans, rivers and waterfalls | Something to swim in |
+| **[RockForge](https://github.com/xirtus/rockforge)** | Rocks that split, weather and crack | Something to climb |
+| **[Miss Daisy](https://github.com/xirtus/missdaisy)** | Cars, suspension and driving | Something to drive |
+
+[Fauna](https://github.com/xirtus/fauna) is Genny's sibling: Genny makes the people, Fauna the animals. Both build a body from the inside out, so that one day a person can turn into a wolf in front of you. That does not work yet.
+
+If you want people in your game, you are in the right place. If you want them to walk through a forest, climb, swim and be hunted by a lion, start with [Foreplay](https://github.com/xirtus/Foreplay).
+
 ## Licences
 
 - Genny's `genny-tissue`, `genny-pelvis`, and `foreplay-physiology` crates are **GPL-3.0-only** ([LICENSE](LICENSE)).
