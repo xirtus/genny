@@ -1,0 +1,1254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Genny v5 × Physi × Instinct — Full 3D Anatomy & Physiology Showcase</title>
+<style>
+  :root {
+    --bg: #070a10;
+    --panel: rgba(13, 18, 28, 0.84);
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #e6edf7;
+    --muted: #8fa1ba;
+    --accent: #38bdf8;
+    --rose: #fb7185;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, #162033 0%, #090d16 58%, #05070c 100%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 12px;
+  }
+  #viewport { position: fixed; inset: 0; width: 100%; height: 100%; }
+  .hud-top {
+    position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 10px; padding: 7px 14px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
+    backdrop-filter: blur(14px); z-index: 20; box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+  }
+  .brand { font-weight: 700; letter-spacing: 0.04em; color: #f8fafc; font-size: 12.5px; }
+  .pill {
+    font-size: 10.5px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+    font-weight: 600;
+  }
+  .pill.ok { background: rgba(52, 211, 153, 0.14); color: var(--emerald); border-color: rgba(52, 211, 153, 0.35); }
+  .pill.rose { background: rgba(251, 113, 133, 0.14); color: var(--rose); border-color: rgba(251, 113, 133, 0.35); }
+
+  .dock {
+    position: fixed; top: 58px; bottom: 64px; width: 296px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    backdrop-filter: blur(16px); z-index: 15;
+    display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5);
+  }
+  .dock.left { left: 14px; }
+  .dock.right { right: 14px; width: 306px; }
+  .dock-scroll { overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px; }
+  .dock-scroll::-webkit-scrollbar { width: 5px; }
+  .dock-scroll::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.25); border-radius: 4px; }
+
+  .sec {
+    background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148,163,184,0.12);
+    border-radius: 10px; padding: 9px 10px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .sec-title {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+  }
+  .sec-title span:last-child { text-transform: none; letter-spacing: 0.02em; }
+  .btn-row { display: flex; gap: 5px; flex-wrap: wrap; }
+  button {
+    appearance: none; border: 1px solid rgba(148,163,184,0.22);
+    background: rgba(30, 41, 59, 0.72); color: var(--text);
+    padding: 5px 8px; border-radius: 7px; font-size: 11px; font-weight: 600;
+    cursor: pointer; transition: all 0.14s ease; flex: 1; min-width: 56px;
+  }
+  button:hover { border-color: var(--accent); background: rgba(56,189,248,0.16); }
+  button.active {
+    background: linear-gradient(135deg, rgba(56,189,248,0.34), rgba(99,102,241,0.30));
+    border-color: var(--accent); color: #fff;
+  }
+  button.danger { border-color: rgba(251,113,133,0.45); background: rgba(251,113,133,0.14); color: #fecdd3; }
+  button.danger:hover { background: rgba(251,113,133,0.26); }
+
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .row label { color: #cbd5e1; font-size: 11px; white-space: nowrap; }
+  .val { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; font-size: 11px; min-width: 44px; text-align: right; }
+  input[type="range"] {
+    flex: 1; accent-color: var(--accent); height: 4px; cursor: pointer;
+    background: rgba(148,163,184,0.25); border-radius: 4px;
+  }
+  .toggle-line {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 3px 0;
+  }
+  .toggle-left { display: flex; align-items: center; gap: 6px; }
+  .swatch { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
+
+  .vitals-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+  }
+  .vcard {
+    background: rgba(7, 11, 20, 0.65); border: 1px solid rgba(148,163,184,0.12);
+    border-radius: 8px; padding: 6px 8px;
+  }
+  .vcard .k { font-size: 9.5px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
+  .vcard .v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 1px; }
+  .vcard .u { font-size: 10px; color: var(--muted); font-weight: 500; margin-left: 2px; }
+  #ecgCanvas {
+    width: 100%; height: 46px; border-radius: 8px; background: rgba(4, 8, 15, 0.85);
+    border: 1px solid rgba(52, 211, 153, 0.22);
+  }
+  .bar-row { display: flex; align-items: center; gap: 6px; font-size: 10.5px; }
+  .bar-name { width: 78px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-track { flex: 1; height: 6px; background: rgba(148,163,184,0.15); border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 4px; transition: width 0.08s linear; }
+  .bar-num { width: 42px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 10px; }
+
+  .safety-box {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.38;
+    padding: 6px 7px; border-radius: 7px; background: rgba(4, 8, 15, 0.8);
+    border: 1px solid rgba(52, 211, 153, 0.25); color: #a7f3d0; word-break: break-word;
+  }
+  .organ-card {
+    padding: 7px 8px; border-radius: 8px; background: rgba(251, 113, 133, 0.08);
+    border: 1px solid rgba(251, 113, 133, 0.25); font-size: 11px; line-height: 1.45;
+  }
+
+  .cam-bar {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 6px; padding: 7px 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    backdrop-filter: blur(14px); z-index: 20; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  }
+  .cam-bar button { flex: 0 0 auto; padding: 5px 10px; font-size: 11px; }
+
+  #loadingOverlay {
+    position: fixed; inset: 0; background: rgba(6, 9, 15, 0.90);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; z-index: 100; backdrop-filter: blur(10px);
+  }
+  .spinner {
+    width: 34px; height: 34px; border: 3px solid rgba(56,189,248,0.2);
+    border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://esm.sh/three@0.170.0",
+    "three/addons/": "https://esm.sh/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="viewport"></div>
+
+<div class="hud-top">
+  <span class="brand">GENNY v5 × PHYSI × INSTINCT</span>
+  <span class="pill" id="badgeLayers">220+ Bones · 86 Muscles · Subsurface Organs</span>
+  <span class="pill ok" id="badgeEngine">Live Rust ODE + FPACK02</span>
+  <span class="pill rose" id="badgeFps">-- FPS</span>
+</div>
+
+<!-- LEFT CONTROL DOCK -->
+<div class="dock left">
+  <div class="dock-scroll">
+    <div class="sec">
+      <div class="sec-title"><span>Character &amp; Anatomy</span><span id="metaStats">44.5k v</span></div>
+      <div class="btn-row">
+        <button id="btnSexFemale" class="active">Female</button>
+        <button id="btnSexMale">Male</button>
+      </div>
+      <div class="btn-row">
+        <button id="btnPelvisOn" class="active">Pelvis: Medical ON</button>
+        <button id="btnPelvisOff">Mannequin OFF</button>
+      </div>
+      <div class="btn-row">
+        <button id="btnHairToggle" class="active">Hair: ON</button>
+        <button id="btnPresetXray">X-Ray Split</button>
+        <button id="btnPresetFull">Full Skin</button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>Anatomical Layers</span><span>GPU Skinned</span></div>
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkSkin" checked /><span class="swatch" style="background:#eab89e"></span><label for="chkSkin">Skin (MatSynth PBR)</label></div>
+        <span class="val" id="valSkinOp">100%</span>
+      </div>
+      <div class="row"><input type="range" id="rngSkinOp" min="0" max="100" value="100" /></div>
+
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkMuscles" checked /><span class="swatch" style="background:#b91c1c"></span><label for="chkMuscles">Muscles + Tendons (86)</label></div>
+        <span class="val" id="valMuscleOp">100%</span>
+      </div>
+      <div class="row"><input type="range" id="rngMuscleOp" min="10" max="100" value="100" /></div>
+
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkBones" checked /><span class="swatch" style="background:#e8dec5"></span><label for="chkBones">Skeleton / Bones (220+)</label></div>
+        <span class="val" id="valBoneOp">100%</span>
+      </div>
+      <div class="row"><input type="range" id="rngBoneOp" min="10" max="100" value="100" /></div>
+
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkFascia" /><span class="swatch" style="background:#7dd3fc"></span><label for="chkFascia">Fascia Cage (17 shells)</label></div>
+        <label style="font-size:10px;color:var(--muted)"><input type="checkbox" id="chkFatigueHeat" checked /> Fatigue Tint</label>
+      </div>
+
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkOrgans" checked /><span class="swatch" style="background:#fb7185"></span><label for="chkOrgans">Subsurface Pelvic Organs</label></div>
+      </div>
+
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkRig" /><span class="swatch" style="background:#38bdf8"></span><label for="chkRig">31-Joint Skeleton &amp; MicroRig</label></div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>3D Anatomical Cutaway Plane</span><span id="valCutPlane">OFF</span></div>
+      <div class="btn-row">
+        <button id="btnCutOff" class="active">Off</button>
+        <button id="btnCutX">Sagittal X</button>
+        <button id="btnCutY">Axial Y</button>
+        <button id="btnCutZ">Coronal Z</button>
+      </div>
+      <div class="row"><label>Slice Pos</label><input type="range" id="rngCutPos" min="-100" max="100" value="0" /></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>Motion &amp; Instinct Rig</span><span id="valPoseLabel">Idle</span></div>
+      <div class="btn-row">
+        <button class="pose-btn" data-pose="rest">Rest</button>
+        <button class="pose-btn active" data-pose="idle">Idle</button>
+        <button class="pose-btn" data-pose="walk">Walk</button>
+        <button class="pose-btn" data-pose="run">Run</button>
+      </div>
+      <div class="btn-row">
+        <button class="pose-btn" data-pose="squat">DeepSquat</button>
+        <button class="pose-btn" data-pose="abduction">Abduction</button>
+        <button class="pose-btn" data-pose="leg_lift">LegLift</button>
+      </div>
+      <div class="toggle-line">
+        <div class="toggle-left"><input type="checkbox" id="chkInstinct" checked /><label for="chkInstinct">/rig/biped/anatomy Instinct</label></div>
+        <button id="btnPause" style="flex:0 0 auto;min-width:48px;padding:3px 8px">Pause</button>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>Whole-Body Physiology</span><button id="btnResetPhys" style="flex:0 0 auto;min-width:44px;padding:2px 7px;font-size:10px">Reset</button></div>
+      <div class="btn-row">
+        <button class="act-btn active" data-act="rest">Rest</button>
+        <button class="act-btn" data-act="walk">Walk</button>
+        <button class="act-btn" data-act="run">Run</button>
+        <button class="act-btn" data-act="cycle">Cycle</button>
+      </div>
+      <div class="row"><label>Arousal</label><input type="range" id="rngArousal" min="0" max="100" value="25" /><span class="val" id="valArousal">25%</span></div>
+      <div class="row"><label>Pelvic Floor</label><input type="range" id="rngPF" min="0" max="100" value="0" /><span class="val" id="valPF">0%</span></div>
+      <div class="row"><label>Fear / Stress</label><input type="range" id="rngFear" min="0" max="100" value="0" /><span class="val" id="valFear">0%</span></div>
+      <div class="row"><label>Altitude</label><input type="range" id="rngAlt" min="0" max="5500" step="100" value="0" /><span class="val" id="valAlt">0 m</span></div>
+      <div class="row"><label>Cold / Dartos</label><input type="range" id="rngCold" min="0" max="100" value="0" /><span class="val" id="valCold">0%</span></div>
+      <div class="row" id="rowForeskin" style="display:none"><label>Foreskin</label><input type="range" id="rngForeskin" min="0" max="100" value="0" /><span class="val" id="valForeskin">0%</span></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>FACS Facial Muscles</span><span>GLB Morphs</span></div>
+      <div class="row"><label>Smile</label><input type="range" class="facs-rng" data-morph="smile" min="0" max="100" value="20" /><span class="val">20%</span></div>
+      <div class="row"><label>Big Smile</label><input type="range" class="facs-rng" data-morph="big_smile" min="0" max="100" value="0" /><span class="val">0%</span></div>
+      <div class="row"><label>Wink</label><input type="range" class="facs-rng" data-morph="wink" min="0" max="100" value="0" /><span class="val">0%</span></div>
+      <div class="row"><label>Surprised</label><input type="range" class="facs-rng" data-morph="surprised" min="0" max="100" value="0" /><span class="val">0%</span></div>
+      <div class="row"><label>Angry</label><input type="range" class="facs-rng" data-morph="angry" min="0" max="100" value="0" /><span class="val">0%</span></div>
+      <div class="row"><label>Jaw Open</label><input type="range" class="facs-rng" data-morph="jaw_open" min="0" max="100" value="0" /><span class="val">0%</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- RIGHT LIVE PHYSIOLOGY & INSTINCT TELEMETRY DOCK -->
+<div class="dock right">
+  <div class="dock-scroll">
+    <div class="sec">
+      <div class="sec-title"><span>Hemodynamic Vitals (Live ODE)</span><span id="valBloodLoss" style="color:var(--emerald)">Loss: 0.000 L</span></div>
+      <canvas id="ecgCanvas" width="276" height="46"></canvas>
+      <div class="vitals-grid">
+        <div class="vcard"><div class="k">Heart Rate</div><div class="v" style="color:var(--emerald)"><span id="vHr">--</span><span class="u">bpm</span></div></div>
+        <div class="vcard"><div class="k">MAP / CVP</div><div class="v"><span id="vMap">--</span><span class="u">/ <span id="vCvp">-</span></span></div></div>
+        <div class="vcard"><div class="k">SpO₂ / VE</div><div class="v" style="color:var(--accent)"><span id="vSpo2">--</span><span class="u">% · <span id="vVe">-</span>L</span></div></div>
+        <div class="vcard"><div class="k">Core °C / Lactate</div><div class="v" style="color:var(--amber)"><span id="vTemp">--</span><span class="u">° · <span id="vLac">-</span></span></div></div>
+      </div>
+      <div class="bar-row">
+        <span class="bar-name">Pooled Blood</span>
+        <div class="bar-track"><div class="bar-fill" id="barPooled" style="width:0%;background:linear-gradient(90deg,#fb7185,#f43f5e)"></div></div>
+        <span class="bar-num" id="vPooled">0.000 L</span>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>7-Group Muscle Fatigue</span><span>Heitsman 3-Comp</span></div>
+      <div id="fatigueBars" style="display:flex;flex-direction:column;gap:4px"></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>Pelvic Subsurface Compartments</span><span id="vBulbGain">+0% vol</span></div>
+      <div id="compBars" style="display:flex;flex-direction:column;gap:4px"></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>Instinct Bus (/rig/biped/anatomy)</span><span id="vInstUs" style="color:var(--violet)">-- µs</span></div>
+      <div id="instinctBars" style="display:flex;flex-direction:column;gap:4px"></div>
+      <button id="btnCrossClass" class="danger">Fire Quadruped Signal (Test Cross-Class Rail)</button>
+      <div class="safety-box" id="safetyBox">Isolated: /rig/biped/anatomy accepts RigClass::BipedAnatomy only</div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>Subsurface Organ Inspector</span><span>Click / Hover</span></div>
+      <div class="organ-card" id="organCard">
+        Enable <b>X-Ray Split</b> or lower Skin opacity and hover/click any glowing internal pelvic organ to inspect live volume &amp; kPa pressure.
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- BOTTOM CAMERA PRESETS -->
+<div class="cam-bar">
+  <button class="cam-btn active" data-cam="full">Full Body</button>
+  <button class="cam-btn" data-cam="xray">X-Ray Torso</button>
+  <button class="cam-btn" data-cam="face">Face &amp; FACS</button>
+  <button class="cam-btn" data-cam="pelvis_front">Pelvis Front</button>
+  <button class="cam-btn" data-cam="pelvis_34">Pelvis 3/4</button>
+  <button class="cam-btn" data-cam="pelvis_inf">Pelvis Inferior</button>
+  <button class="cam-btn" data-cam="organs">Organs Zoom</button>
+  <button id="btnTurntable">Turntable</button>
+</div>
+
+<div id="loadingOverlay">
+  <div class="spinner"></div>
+  <div id="loadingText" style="font-weight:600;color:#e2e8f0">Loading rigged GLB + 220+ Bones + 86 Muscles + Subsurface Organs...</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ============================================================================
+// 1. WebGL2 Renderer, Studio Lighting & Clipping Plane Setup
+// ============================================================================
+const container = document.getElementById('viewport');
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.06;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.localClippingEnabled = true;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.02, 30);
+camera.position.set(0.58, 0.98, 3.12);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.07;
+controls.target.set(0, 0.88, 0);
+controls.minDistance = 0.20;
+controls.maxDistance = 6.5;
+
+// 3-point medical studio lighting
+const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.78);
+scene.add(hemi);
+
+const keyLight = new THREE.DirectionalLight(0xfff6eb, 2.15);
+keyLight.position.set(2.2, 3.2, 2.8);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.bias = -0.0005;
+scene.add(keyLight);
+
+const fillLight = new THREE.DirectionalLight(0xbae6fd, 0.92);
+fillLight.position.set(-2.4, 1.6, 1.8);
+scene.add(fillLight);
+
+const rimLight = new THREE.DirectionalLight(0xfde68a, 0.85);
+rimLight.position.set(0.2, 2.1, -2.8);
+scene.add(rimLight);
+
+const subLight = new THREE.PointLight(0xfda4af, 0.65, 2.4);
+subLight.position.set(0.0, 0.55, 0.75);
+scene.add(subLight);
+
+// Clean surgical studio floor grid
+const grid = new THREE.GridHelper(5, 25, 0x334155, 0x162033);
+grid.position.y = 0;
+scene.add(grid);
+
+const floorGeo = new THREE.CircleGeometry(2.6, 48);
+const floorMat = new THREE.MeshStandardMaterial({
+  color: 0x0b101b, roughness: 0.75, metalness: 0.15, transparent: true, opacity: 0.72
+});
+const floor = new THREE.Mesh(floorGeo, floorMat);
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = -0.001;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// Dynamic 3D cutaway clipping plane (applied to Skin + Fascia)
+const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 10);
+let cutAxis = 'off';
+let cutOffset = 0.0;
+
+// ============================================================================
+// 2. Application State
+// ============================================================================
+const state = {
+  sex: 'female',
+  pelvis: true,
+  hair: true,
+  pose: 'idle',
+  activity: 'rest',
+  arousal: 0.25,
+  pelvicFloor: 0.0,
+  fear: 0.0,
+  altitudeM: 0.0,
+  cold: 0.0,
+  foreskin: 0.0,
+  instinct: true,
+  paused: false,
+  turntable: false,
+  skinOpacity: 1.0,
+  muscleOpacity: 1.0,
+  boneOpacity: 1.0,
+  fatigueHeat: true,
+  showSkin: true,
+  showMuscles: true,
+  showBones: true,
+  showFascia: false,
+  showOrgans: true,
+  showRig: false,
+  phase: 0.0,
+  facs: { smile: 0.2, big_smile: 0, wink: 0, surprised: 0, angry: 0, jaw_open: 0 },
+  lastTelemetry: null,
+};
+
+let charRoot = null;
+let bodySkinned = null;
+let extraSkinMeshes = [];
+let bonesSkinned = null;
+let musclesSkinned = null;
+let muscleBaseColors = null;
+let muscleFatigueGroups = null;
+let fasciaSkinned = null;
+let organMeshes = [];
+let skeletonHelper = null;
+let microRigMarkers = null;
+let coreBones = [];
+let microBones = [];
+let restBoneQuats = [];
+let restBonePos = [];
+let glbMorphMap = new Map();
+let hoveredOrgan = null;
+
+const gltfLoader = new GLTFLoader();
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2(-99, -99);
+
+function showLoading(msg) {
+  document.getElementById('loadingText').textContent = msg;
+  document.getElementById('loadingOverlay').style.display = 'flex';
+}
+function hideLoading() {
+  document.getElementById('loadingOverlay').style.display = 'none';
+}
+
+// ============================================================================
+// 3. Parse Compact GSLY Multi-Layer Binary Packet
+// ============================================================================
+function parseGsly(arrayBuffer) {
+  const dv = new DataView(arrayBuffer);
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== 'GSLY') throw new Error('Invalid GSLY layers header: ' + magic);
+  const jsonLen = dv.getUint32(4, true);
+  const jsonText = new TextDecoder().decode(new Uint8Array(arrayBuffer, 8, jsonLen));
+  const manifest = JSON.parse(jsonText);
+  const binStart = 8 + jsonLen + 4;
+  const viewF32 = ([off, len]) => new Float32Array(arrayBuffer, binStart + off, len / 4);
+  const viewU32 = ([off, len]) => new Uint32Array(arrayBuffer, binStart + off, len / 4);
+  const viewU8  = ([off, len]) => new Uint8Array(arrayBuffer, binStart + off, len);
+  return { manifest, viewF32, viewU32, viewU8 };
+}
+
+function buildSkinnedLayerGeometry(desc, gsly) {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(gsly.viewF32(desc.pos)), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(gsly.viewF32(desc.nrm)), 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(gsly.viewF32(desc.col)), 3));
+  const siU8 = gsly.viewU8(desc.si);
+  const siU16 = new Uint16Array(siU8.length);
+  for (let i = 0; i < siU8.length; i++) siU16[i] = siU8[i];
+  geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(siU16, 4));
+  geo.setAttribute('skinWeight', new THREE.BufferAttribute(new Float32Array(gsly.viewF32(desc.sw)), 4));
+  geo.setIndex(new THREE.BufferAttribute(new Uint32Array(gsly.viewU32(desc.idx)), 1));
+  return geo;
+}
+
+function applyClippingPlanes() {
+  const active = cutAxis !== 'off';
+  if (cutAxis === 'x') clipPlane.set(new THREE.Vector3(-1, 0, 0), cutOffset * 0.48);
+  else if (cutAxis === 'y') clipPlane.set(new THREE.Vector3(0, -1, 0), 0.92 + cutOffset * 0.95);
+  else if (cutAxis === 'z') clipPlane.set(new THREE.Vector3(0, 0, -1), cutOffset * 0.35);
+  const planes = active ? [clipPlane] : [];
+  if (bodySkinned) {
+    const mats = Array.isArray(bodySkinned.material) ? bodySkinned.material : [bodySkinned.material];
+    mats.forEach(m => { m.clippingPlanes = planes; m.needsUpdate = true; });
+  }
+  extraSkinMeshes.forEach(m => {
+    if (m.material) { m.material.clippingPlanes = planes; m.material.needsUpdate = true; }
+  });
+  if (fasciaSkinned) {
+    fasciaSkinned.material.clippingPlanes = planes;
+    fasciaSkinned.material.needsUpdate = true;
+  }
+  const lbl = cutAxis === 'off' ? 'OFF' : `${cutAxis.toUpperCase()} ${(cutOffset * 100).toFixed(0)}%`;
+  document.getElementById('valCutPlane').textContent = lbl;
+}
+
+function applyLayerVisibility() {
+  if (bodySkinned) {
+    bodySkinned.visible = state.showSkin && state.skinOpacity > 0.01;
+    const mats = Array.isArray(bodySkinned.material) ? bodySkinned.material : [bodySkinned.material];
+    mats.forEach(m => {
+      m.transparent = state.skinOpacity < 0.99;
+      m.opacity = state.skinOpacity;
+      m.depthWrite = state.skinOpacity > 0.85;
+      m.side = state.skinOpacity < 0.99 || cutAxis !== 'off' ? THREE.DoubleSide : THREE.FrontSide;
+      m.needsUpdate = true;
+    });
+  }
+  extraSkinMeshes.forEach(m => {
+    const isHair = (m.name || '').toLowerCase().includes('hair');
+    m.visible = state.showSkin && state.skinOpacity > 0.25 && (!isHair || state.hair);
+  });
+  if (musclesSkinned) {
+    musclesSkinned.visible = state.showMuscles;
+    musclesSkinned.material.transparent = state.muscleOpacity < 0.99;
+    musclesSkinned.material.opacity = state.muscleOpacity;
+    musclesSkinned.material.depthWrite = state.muscleOpacity > 0.75;
+  }
+  if (bonesSkinned) {
+    bonesSkinned.visible = state.showBones;
+    bonesSkinned.material.transparent = state.boneOpacity < 0.99;
+    bonesSkinned.material.opacity = state.boneOpacity;
+  }
+  if (fasciaSkinned) fasciaSkinned.visible = state.showFascia;
+  organMeshes.forEach(o => { o.mesh.visible = state.showOrgans && state.pelvis; });
+  if (skeletonHelper) skeletonHelper.visible = state.showRig;
+  if (microRigMarkers) microRigMarkers.visible = state.showRig && state.pelvis;
+}
+
+// ============================================================================
+// 4. Load Character GLB + Synchronized Anatomical Layers
+// ============================================================================
+async function loadCharacter() {
+  const pelvisStr = state.pelvis ? 'on' : 'off';
+  const hairStr = state.hair ? 'on' : 'off';
+  showLoading(`Synthesizing ${state.sex.toUpperCase()} (Pelvis ${pelvisStr.toUpperCase()}) + 220+ Bones + 86 Muscles...`);
+
+  if (charRoot) {
+    scene.remove(charRoot);
+    charRoot = null;
+  }
+  if (skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
+  bodySkinned = null; extraSkinMeshes = []; bonesSkinned = null; musclesSkinned = null;
+  fasciaSkinned = null; organMeshes = []; coreBones = []; microBones = [];
+  restBoneQuats = []; restBonePos = []; glbMorphMap.clear();
+
+  try {
+    const [glbResp, layersResp] = await Promise.all([
+      fetch(`/api/model.glb?sex=${state.sex}&pelvis=${pelvisStr}&hair=${hairStr}`),
+      fetch(`/api/layers.bin?sex=${state.sex}&pelvis=${pelvisStr}`),
+    ]);
+    if (!glbResp.ok) throw new Error('GLB HTTP ' + glbResp.status);
+    if (!layersResp.ok) throw new Error('Layers HTTP ' + layersResp.status);
+
+    const [glbBuf, layersBuf] = await Promise.all([glbResp.arrayBuffer(), layersResp.arrayBuffer()]);
+    const gltf = await new Promise((resolve, reject) => gltfLoader.parse(glbBuf, '', resolve, reject));
+    const gsly = parseGsly(layersBuf);
+    const man = gsly.manifest;
+
+    charRoot = new THREE.Group();
+    charRoot.add(gltf.scene);
+    scene.add(charRoot);
+
+    gltf.scene.traverse(obj => {
+      if (obj.isSkinnedMesh) {
+        bodySkinned = obj;
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+        obj.frustumCulled = false;
+        if (obj.morphTargetDictionary) {
+          for (const [k, idx] of Object.entries(obj.morphTargetDictionary)) {
+            glbMorphMap.set(k, idx);
+          }
+        }
+        // Upgrade PBR skin shading subtly for medical studio warmth
+        if (obj.material) {
+          obj.material.roughness = 0.56;
+          obj.material.metalness = 0.0;
+          obj.material.needsUpdate = true;
+        }
+      } else if (obj.isMesh) {
+        obj.castShadow = true;
+        obj.frustumCulled = false;
+        extraSkinMeshes.push(obj);
+      }
+    });
+
+    if (!bodySkinned || !bodySkinned.skeleton) {
+      throw new Error('Loaded GLB missing SkinnedMesh skeleton');
+    }
+
+    const skel = bodySkinned.skeleton;
+    coreBones = skel.bones.slice(0, 21);
+    microBones = skel.bones.slice(21);
+    restBoneQuats = skel.bones.map(b => b.quaternion.clone());
+    restBonePos = skel.bones.map(b => b.position.clone());
+
+    // Parent static head accessories (Eyes, OralCavity, TearMeniscus, HairGroom) cleanly to the Head bone
+    // so they follow Walk, Run, and DeepSquat in lockstep!
+    const headBone = coreBones[4];
+    if (headBone) {
+      charRoot.updateMatrixWorld(true);
+      extraSkinMeshes.forEach(m => {
+        headBone.attach(m);
+      });
+    }
+
+    // Bind 220+ Anatomical Bones directly onto the shared GPU Skeleton!
+    const bonesGeo = buildSkinnedLayerGeometry(man.skeleton, gsly);
+    const bonesMat = new THREE.MeshPhysicalMaterial({
+      vertexColors: true, roughness: 0.42, metalness: 0.04, clearcoat: 0.12,
+    });
+    bonesSkinned = new THREE.SkinnedMesh(bonesGeo, bonesMat);
+    bonesSkinned.frustumCulled = false;
+    bonesSkinned.bind(skel, bodySkinned.bindMatrix);
+    charRoot.add(bonesSkinned);
+
+    // Bind 86 Anatomical Muscles + Ivory Tendons directly onto the shared GPU Skeleton!
+    const muscGeo = buildSkinnedLayerGeometry(man.muscles, gsly);
+    muscleBaseColors = new Float32Array(muscGeo.attributes.color.array);
+    muscleFatigueGroups = new Uint8Array(gsly.viewU8(man.muscles.fg));
+    const muscMat = new THREE.MeshPhysicalMaterial({
+      vertexColors: true, roughness: 0.36, metalness: 0.02, clearcoat: 0.28, clearcoatRoughness: 0.38,
+    });
+    musclesSkinned = new THREE.SkinnedMesh(muscGeo, muscMat);
+    musclesSkinned.frustumCulled = false;
+    musclesSkinned.bind(skel, bodySkinned.bindMatrix);
+    charRoot.add(musclesSkinned);
+
+    // Bind 17 Connective Fascia Shells onto the shared GPU Skeleton!
+    const fascGeo = buildSkinnedLayerGeometry(man.fascia, gsly);
+    const fascMat = new THREE.MeshPhysicalMaterial({
+      vertexColors: true, roughness: 0.25, metalness: 0.05, transparent: true, opacity: 0.24,
+      wireframe: false, side: THREE.DoubleSide, depthWrite: false,
+    });
+    fasciaSkinned = new THREE.SkinnedMesh(fascGeo, fascMat);
+    fasciaSkinned.frustumCulled = false;
+    fasciaSkinned.bind(skel, bodySkinned.bindMatrix);
+    charRoot.add(fasciaSkinned);
+
+    // Attach Volumetric Subsurface Pelvic Organs directly to the live Pelvis bone!
+    const pelvisBone = coreBones[0];
+    const pelvisWorldRest = new THREE.Vector3();
+    pelvisBone.getWorldPosition(pelvisWorldRest);
+    const organGroup = new THREE.Group();
+    organGroup.name = 'SubsurfacePelvicOrgans';
+    pelvisBone.add(organGroup);
+
+    for (const o of man.organs) {
+      const og = new THREE.BufferGeometry();
+      const rawPos = new Float32Array(gsly.viewF32(o.pos));
+      // Express organ vertices relative to organ center so scaling expands organically around its centroid!
+      const cx = o.center[0], cy = o.center[1], cz = o.center[2];
+      for (let i = 0; i < rawPos.length; i += 3) {
+        rawPos[i]     -= cx;
+        rawPos[i + 1] -= cy;
+        rawPos[i + 2] -= cz;
+      }
+      og.setAttribute('position', new THREE.BufferAttribute(rawPos, 3));
+      og.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(gsly.viewF32(o.nrm)), 3));
+      og.setIndex(new THREE.BufferAttribute(new Uint32Array(gsly.viewU32(o.idx)), 1));
+      const baseCol = new THREE.Color(o.color[0], o.color[1], o.color[2]);
+      const om = new THREE.MeshPhysicalMaterial({
+        color: baseCol, emissive: baseCol.clone().multiplyScalar(0.22),
+        roughness: 0.28, metalness: 0.04, clearcoat: 0.55, clearcoatRoughness: 0.2,
+      });
+      const mesh = new THREE.Mesh(og, om);
+      mesh.position.set(cx - pelvisWorldRest.x, cy - pelvisWorldRest.y, cz - pelvisWorldRest.z);
+      mesh.userData = { organ: o };
+      organGroup.add(mesh);
+      organMeshes.push({ meta: o, mesh, baseColor: baseCol });
+    }
+
+    // Skeleton + 10-Joint PelvicMicroRig visual helper
+    skeletonHelper = new THREE.SkeletonHelper(charRoot);
+    skeletonHelper.material.linewidth = 2;
+    scene.add(skeletonHelper);
+
+    microRigMarkers = new THREE.Group();
+    const markerGeo = new THREE.SphereGeometry(0.0085, 10, 10);
+    const markerMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, depthTest: false });
+    microBones.forEach(mb => {
+      const m = new THREE.Mesh(markerGeo, markerMat);
+      m.renderOrder = 999;
+      mb.add(m);
+    });
+    charRoot.add(microRigMarkers);
+
+    // Update metadata badges
+    const bv = bodySkinned.geometry.attributes.position.count;
+    document.getElementById('metaStats').textContent = `${(bv / 1000).toFixed(1)}k v · ${skel.bones.length}j`;
+    document.getElementById('badgeLayers').textContent =
+      `${man.bone_count} Bones · ${man.muscle_group_count} Muscles · ${man.fascia_cell_count} Fascia · ${man.organs.length} Organs`;
+    document.getElementById('rowForeskin').style.display = state.sex === 'male' ? 'flex' : 'none';
+
+    applyClippingPlanes();
+    applyLayerVisibility();
+    applyFacsMorphs();
+    hideLoading();
+  } catch (err) {
+    document.getElementById('loadingText').textContent = 'Load Error: ' + err.message;
+    console.error(err);
+  }
+}
+
+function applyFacsMorphs() {
+  if (!bodySkinned || !bodySkinned.morphTargetInfluences) return;
+  for (const [name, val] of Object.entries(state.facs)) {
+    const idx = glbMorphMap.get(name);
+    if (idx !== undefined) bodySkinned.morphTargetInfluences[idx] = val;
+  }
+}
+
+// ============================================================================
+// 5. Live Rust Physiology + Instinct Step Loop
+// ============================================================================
+let stepInFlight = false;
+let lastStepTime = performance.now();
+
+async function stepRustSimulation() {
+  if (stepInFlight || !bodySkinned) return;
+  stepInFlight = true;
+  const now = performance.now();
+  const realDt = Math.min(0.15, Math.max(0.016, (now - lastStepTime) / 1000));
+  lastStepTime = now;
+
+  if (!state.paused) {
+    const speed = state.pose === 'run' ? 1.45 : state.pose === 'walk' ? 0.95 : state.pose === 'idle' ? 0.35 : 0.45;
+    state.phase = (state.phase + realDt * speed) % 1.0;
+  }
+
+  try {
+    const resp = await fetch('/api/step', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sex: state.sex,
+        pelvis_enabled: state.pelvis,
+        dt_s: realDt * (state.activity === 'rest' ? 4.0 : 6.0), // brisk real-time physiology visibility
+        activity: state.activity,
+        pose: state.pose,
+        phase: state.phase,
+        arousal: state.arousal,
+        pelvic_floor: state.pelvicFloor,
+        fear: state.fear,
+        altitude_m: state.altitudeM,
+        cold: state.cold,
+        foreskin_retract: state.foreskin,
+        instinct_enabled: state.instinct,
+      }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      state.lastTelemetry = data;
+      applyTelemetryToScene(data);
+      updateHud(data);
+    }
+  } catch (e) {
+    // Keep rendering smoothly even if a single poll hiccups
+  } finally {
+    stepInFlight = false;
+  }
+}
+
+const tmpQ = new THREE.Quaternion();
+function applyTelemetryToScene(data) {
+  if (!bodySkinned || !data.pose) return;
+
+  // 1. Apply 21 live core bones + root offset
+  const ro = data.pose.root_offset;
+  if (coreBones[0] && restBonePos[0]) {
+    coreBones[0].position.set(
+      restBonePos[0].x + ro[0],
+      restBonePos[0].y + ro[1],
+      restBonePos[0].z + ro[2],
+    );
+  }
+  for (let i = 0; i < Math.min(coreBones.length, data.pose.bones.length); i++) {
+    const b = data.pose.bones[i];
+    tmpQ.set(b[0], b[1], b[2], b[3]);
+    coreBones[i].quaternion.copy(restBoneQuats[i]).multiply(tmpQ);
+  }
+
+  // 2. Apply 10 live PelvicMicroRig joints
+  for (let i = 0; i < Math.min(microBones.length, data.pose.micro_joints.length); i++) {
+    const q = data.pose.micro_joints[i];
+    tmpQ.set(q[0], q[1], q[2], q[3]);
+    microBones[i].quaternion.copy(restBoneQuats[21 + i]).multiply(tmpQ);
+  }
+
+  // 3. Apply live Pelvic Physiology GLB morph targets (`pelvis_engorgement`, `pelvis_floor_tone`)
+  if (bodySkinned.morphTargetInfluences) {
+    const engIdx = glbMorphMap.get('pelvis_engorgement');
+    if (engIdx !== undefined) bodySkinned.morphTargetInfluences[engIdx] = data.pelvis.engorgement;
+    const pfIdx = glbMorphMap.get('pelvis_floor_tone');
+    if (pfIdx !== undefined) bodySkinned.morphTargetInfluences[pfIdx] = data.pelvis.pf_tone;
+  }
+
+  // 4. Scale & vascular-pulse Volumetric Subsurface Pelvic Organs live from PhysiCompartmentDrive!
+  const pulse = Math.pow(Math.max(0, Math.sin(data.cardiac_phase * Math.PI * 2)), 4) * 0.08 * data.pelvis.engorgement;
+  for (const o of organMeshes) {
+    const c = o.meta.compartment;
+    let fill = 0.0;
+    if (c === 'vestibular_bulb_l') fill = Math.max(0, (data.pelvis.bulb_kpa_l - 1.0) / 13.0);
+    else if (c === 'vestibular_bulb_r') fill = Math.max(0, (data.pelvis.bulb_kpa_r - 1.0) / 13.0);
+    else if (c === 'clitoral_crura') fill = Math.max(0, (data.pelvis.clitoral_crura_kpa - 1.0) / 14.0);
+    else if (c === 'clitoral_glans') fill = data.pelvis.clitoral_glans;
+    else if (c === 'skene') fill = data.pelvis.skene_turgor;
+    else if (c === 'bartholin_l') fill = data.pelvis.bartholin_l;
+    else if (c === 'bartholin_r') fill = data.pelvis.bartholin_r;
+    else if (c === 'cavernosa') fill = Math.max(0, (data.pelvis.cavernosa_kpa - 1.2) / 14.8);
+    else if (c === 'spongiosum') fill = Math.max(0, (data.pelvis.spongiosum_kpa - 1.0) / 10.5);
+    else if (c === 'testis_l') fill = data.pelvis.cremaster_l * 0.3;
+    else if (c === 'testis_r') fill = data.pelvis.cremaster_r * 0.3;
+
+    const s = 1.0 + fill * 0.38 + pulse;
+    o.mesh.scale.set(s, s, s);
+    const isHov = hoveredOrgan === o;
+    o.mesh.material.emissiveIntensity = isHov ? 1.25 : 0.25 + fill * 0.95 + pulse * 2.5;
+  }
+
+  // 5. Live 7-Group Muscle Fatigue Heat-Tint on the 86-muscle layer!
+  if (musclesSkinned && muscleBaseColors && muscleFatigueGroups && data.vitals && data.vitals.fatigue) {
+    const colAttr = musclesSkinned.geometry.attributes.color;
+    const arr = colAttr.array;
+    const fat = data.vitals.fatigue;
+    for (let i = 0; i < muscleFatigueGroups.length; i++) {
+      const b3 = i * 3;
+      const r0 = muscleBaseColors[b3], g0 = muscleBaseColors[b3 + 1], b0 = muscleBaseColors[b3 + 2];
+      if (!state.fatigueHeat) {
+        arr[b3] = r0; arr[b3 + 1] = g0; arr[b3 + 2] = b0;
+      } else {
+        const fg = fat[muscleFatigueGroups[i]] || { active: 0, tired: 0 };
+        const glow = Math.min(1, fg.active * 0.65 + fg.tired * 1.15);
+        arr[b3]     = Math.min(1, r0 + glow * 0.35);
+        arr[b3 + 1] = Math.min(1, g0 + fg.tired * 0.42 + fg.active * 0.14);
+        arr[b3 + 2] = Math.max(0, b0 - fg.tired * 0.08);
+      }
+    }
+    colAttr.needsUpdate = true;
+  }
+}
+
+// ============================================================================
+// 6. Telemetry HUD + Live ECG Waveform Renderer
+// ============================================================================
+const ecgCanvas = document.getElementById('ecgCanvas');
+const ecgCtx = ecgCanvas.getContext('2d');
+const ecgHistory = new Float32Array(140);
+let ecgIdx = 0;
+
+function sampleEcg(phase) {
+  // P-QRS-T synthetic physiological waveform synchronized to live Rust cardiac_phase
+  const p = phase % 1.0;
+  let y = 0;
+  y += 0.15 * Math.exp(-Math.pow((p - 0.16) / 0.035, 2)); // P wave
+  y -= 0.18 * Math.exp(-Math.pow((p - 0.28) / 0.014, 2)); // Q dip
+  y += 1.00 * Math.exp(-Math.pow((p - 0.31) / 0.015, 2)); // R spike
+  y -= 0.28 * Math.exp(-Math.pow((p - 0.34) / 0.016, 2)); // S dip
+  y += 0.28 * Math.exp(-Math.pow((p - 0.54) / 0.055, 2)); // T wave
+  return y;
+}
+
+function drawEcg(phase) {
+  ecgHistory[ecgIdx] = sampleEcg(phase);
+  ecgIdx = (ecgIdx + 1) % ecgHistory.length;
+  const w = ecgCanvas.width, h = ecgCanvas.height;
+  ecgCtx.fillStyle = '#04080f';
+  ecgCtx.fillRect(0, 0, w, h);
+  ecgCtx.strokeStyle = 'rgba(52,211,153,0.12)';
+  ecgCtx.lineWidth = 1;
+  ecgCtx.beginPath();
+  ecgCtx.moveTo(0, h * 0.65); ecgCtx.lineTo(w, h * 0.65);
+  ecgCtx.stroke();
+
+  ecgCtx.strokeStyle = '#34d399';
+  ecgCtx.lineWidth = 1.6;
+  ecgCtx.beginPath();
+  for (let i = 0; i < ecgHistory.length; i++) {
+    const idx = (ecgIdx + i) % ecgHistory.length;
+    const x = (i / (ecgHistory.length - 1)) * w;
+    const y = h * 0.68 - ecgHistory[idx] * (h * 0.52);
+    if (i === 0) ecgCtx.moveTo(x, y);
+    else ecgCtx.lineTo(x, y);
+  }
+  ecgCtx.stroke();
+}
+
+function renderBarList(elId, rows) {
+  const el = document.getElementById(elId);
+  el.innerHTML = rows.map(r => `
+    <div class="bar-row">
+      <span class="bar-name">${r.label}</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.max(0, Math.min(100, r.pct)).toFixed(1)}%;background:${r.color}"></div></div>
+      <span class="bar-num">${r.text}</span>
+    </div>
+  `).join('');
+}
+
+function updateHud(d) {
+  const v = d.vitals;
+  document.getElementById('vHr').textContent = v.hr_bpm.toFixed(0);
+  document.getElementById('vMap').textContent = v.map_mmhg.toFixed(0);
+  document.getElementById('vCvp').textContent = v.cvp_mmhg.toFixed(1);
+  document.getElementById('vSpo2').textContent = v.spo2_pct.toFixed(1);
+  document.getElementById('vVe').textContent = v.ve_l_min.toFixed(1);
+  document.getElementById('vTemp').textContent = v.core_c.toFixed(1);
+  document.getElementById('vLac').textContent = v.lactate_mmol.toFixed(1);
+  document.getElementById('vPooled').textContent = `${v.pooled_blood_l.toFixed(3)} L`;
+  document.getElementById('valBloodLoss').textContent = `Loss: ${v.blood_lost_l.toFixed(3)} L`;
+  document.getElementById('barPooled').style.width = `${Math.min(100, (v.pooled_blood_l / 0.5) * 100)}%`;
+
+  drawEcg(d.cardiac_phase);
+
+  renderBarList('fatigueBars', v.fatigue.map(g => ({
+    label: g.name,
+    pct: Math.min(100, (g.active * 0.5 + g.tired) * 100),
+    color: g.tired > 0.35 ? 'linear-gradient(90deg,#f59e0b,#ef4444)' : 'linear-gradient(90deg,#38bdf8,#818cf8)',
+    text: `${Math.round((1 - g.tired) * 100)}%`,
+  })));
+
+  const p = d.pelvis;
+  document.getElementById('vBulbGain').textContent =
+    d.sex === 'female' ? `+${p.bulb_vol_gain_pct.toFixed(0)}% vol` : `${p.cavernosa_kpa.toFixed(1)} kPa`;
+  const compRows = d.sex === 'female' ? [
+    { label: 'Vestib. Bulbs', pct: (p.bulb_kpa_l / 14) * 100, color: '#fb7185', text: `${p.bulb_kpa_l.toFixed(1)} kPa` },
+    { label: 'Clitoral Crura', pct: (p.clitoral_crura_kpa / 15) * 100, color: '#f472b6', text: `${p.clitoral_crura_kpa.toFixed(1)} kPa` },
+    { label: "Skene's Cushion", pct: p.skene_turgor * 100, color: '#60a5fa', text: `${Math.round(p.skene_turgor * 100)}%` },
+    { label: "Bartholin 4/8h", pct: p.bartholin_l * 100, color: '#22d3ee', text: `${Math.round(p.bartholin_l * 100)}%` },
+    { label: 'Pelvic Floor', pct: p.pf_tone * 100, color: '#a78bfa', text: `${Math.round(p.pf_tone * 100)}%` },
+  ] : [
+    { label: 'Corpora Cav.', pct: (p.cavernosa_kpa / 16) * 100, color: '#fb7185', text: `${p.cavernosa_kpa.toFixed(1)} kPa` },
+    { label: 'Spongiosum', pct: (p.spongiosum_kpa / 11.5) * 100, color: '#c084fc', text: `${p.spongiosum_kpa.toFixed(1)} kPa` },
+    { label: 'Dartos Tone', pct: p.dartos_tone * 100, color: '#38bdf8', text: `${Math.round(p.dartos_tone * 100)}%` },
+    { label: 'Cremaster L/R', pct: p.cremaster_l * 100, color: '#fbbf24', text: `${Math.round(p.cremaster_l * 100)}%` },
+    { label: "Cowper's Wet", pct: p.cowper_wet * 100, color: '#22d3ee', text: `${Math.round(p.cowper_wet * 100)}%` },
+  ];
+  renderBarList('compBars', compRows);
+
+  const ins = d.instinct;
+  document.getElementById('vInstUs').textContent = state.instinct ? `${ins.eval_us.toFixed(1)} µs` : 'MUTED';
+  renderBarList('instinctBars', [
+    { label: 'Hydrostatic Fill', pct: ins.hydrostatic_fill * 100, color: '#f43f5e', text: ins.hydrostatic_fill.toFixed(2) },
+    { label: 'Bulbospong.', pct: ins.bulbospongiosus * 100, color: '#a78bfa', text: ins.bulbospongiosus.toFixed(2) },
+    { label: 'Levator Ani', pct: ins.levator_ani * 100, color: '#818cf8', text: ins.levator_ani.toFixed(2) },
+    { label: d.sex === 'female' ? 'Labial Part' : 'Cremaster', pct: (d.sex === 'female' ? ins.labial_parting : ins.cremaster_tone) * 100, color: '#38bdf8', text: (d.sex === 'female' ? ins.labial_parting : ins.cremaster_tone).toFixed(2) },
+    { label: 'Hip Abd Spread', pct: d.hip_muscles.labial_spread * 100, color: '#34d399', text: d.hip_muscles.labial_spread.toFixed(2) },
+  ]);
+  document.getElementById('safetyBox').textContent = ins.safety_msg;
+}
+
+// ============================================================================
+// 7. Camera Presets & Organ Raycast Inspector
+// ============================================================================
+const CAM_PRESETS = {
+  full:         { pos: [0.58, 0.98, 3.12], tgt: [0, 0.88, 0] },
+  xray:         { pos: [0.76, 1.18, 1.56], tgt: [0, 1.08, 0.02] },
+  face:         { pos: [0.16, 1.56, 0.56], tgt: [0, 1.54, 0.04] },
+  pelvis_front: { pos: [0.00, 0.80, 0.54], tgt: [0, 0.80, 0.02] },
+  pelvis_34:    { pos: [0.34, 0.78, 0.42], tgt: [0, 0.80, 0.02] },
+  pelvis_inf:   { pos: [0.00, 0.48, 0.24], tgt: [0, 0.82, 0.01] },
+  organs:       { pos: [0.22, 0.84, 0.36], tgt: [0, 0.81, 0.02] },
+};
+
+let camAnim = null;
+function goCamera(key) {
+  const p = CAM_PRESETS[key];
+  if (!p) return;
+  camAnim = {
+    startPos: camera.position.clone(),
+    startTgt: controls.target.clone(),
+    endPos: new THREE.Vector3(...p.pos),
+    endTgt: new THREE.Vector3(...p.tgt),
+    t: 0,
+  };
+  document.querySelectorAll('.cam-btn').forEach(b => b.classList.toggle('active', b.dataset.cam === key));
+}
+
+function updateOrganHover() {
+  if (!state.showOrgans || !organMeshes.length) return;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(organMeshes.map(o => o.mesh), false);
+  hoveredOrgan = hits.length ? organMeshes.find(o => o.mesh === hits[0].object) : null;
+  if (hoveredOrgan) {
+    const m = hoveredOrgan.meta;
+    const t = state.lastTelemetry;
+    let extra = '';
+    if (t) {
+      const p = t.pelvis;
+      if (m.compartment.startsWith('vestibular')) extra = `Live Pressure: <b>${p.bulb_kpa_l.toFixed(1)} kPa</b> (+${p.bulb_vol_gain_pct.toFixed(0)}% MRI engorgement)`;
+      else if (m.compartment === 'clitoral_crura') extra = `Live Pressure: <b>${p.clitoral_crura_kpa.toFixed(1)} kPa</b>`;
+      else if (m.compartment === 'clitoral_glans') extra = `Engorgement: <b>${Math.round(p.clitoral_glans * 100)}%</b>`;
+      else if (m.compartment === 'skene') extra = `Paraurethral Turgor: <b>${Math.round(p.skene_turgor * 100)}%</b>`;
+      else if (m.compartment.startsWith('bartholin')) extra = `Secretion (4/8 o'clock): <b>${Math.round(p.bartholin_l * 100)}%</b>`;
+      else if (m.compartment === 'cavernosa') extra = `Intracavernous Pressure: <b>${p.cavernosa_kpa.toFixed(1)} kPa</b>`;
+      else if (m.compartment === 'spongiosum') extra = `Spongiosum Pressure: <b>${p.spongiosum_kpa.toFixed(1)} kPa</b>`;
+      else extra = `Cremaster Lift: <b>${Math.round(p.cremaster_l * 100)}%</b>`;
+    }
+    document.getElementById('organCard').innerHTML =
+      `<div style="font-weight:700;color:#fecdd3">${m.label}</div>` +
+      `<div style="color:var(--muted)">Rest Volume: ${m.vol_ml.toFixed(2)} mL · Compartment: <code>${m.compartment}</code></div>` +
+      `<div style="margin-top:3px;color:#e2e8f0">${extra}</div>`;
+  }
+}
+
+renderer.domElement.addEventListener('pointermove', e => {
+  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  updateOrganHover();
+});
+
+// ============================================================================
+// 8. Wire UI Controls
+// ============================================================================
+document.getElementById('btnSexFemale').onclick = () => {
+  state.sex = 'female';
+  document.getElementById('btnSexFemale').classList.add('active');
+  document.getElementById('btnSexMale').classList.remove('active');
+  loadCharacter();
+};
+document.getElementById('btnSexMale').onclick = () => {
+  state.sex = 'male';
+  document.getElementById('btnSexMale').classList.add('active');
+  document.getElementById('btnSexFemale').classList.remove('active');
+  loadCharacter();
+};
+document.getElementById('btnPelvisOn').onclick = () => {
+  state.pelvis = true;
+  document.getElementById('btnPelvisOn').classList.add('active');
+  document.getElementById('btnPelvisOff').classList.remove('active');
+  loadCharacter();
+};
+document.getElementById('btnPelvisOff').onclick = () => {
+  state.pelvis = false;
+  document.getElementById('btnPelvisOff').classList.add('active');
+  document.getElementById('btnPelvisOn').classList.remove('active');
+  loadCharacter();
+};
+document.getElementById('btnHairToggle').onclick = e => {
+  state.hair = !state.hair;
+  e.target.textContent = state.hair ? 'Hair: ON' : 'Hair: OFF';
+  e.target.classList.toggle('active', state.hair);
+  applyLayerVisibility();
+};
+document.getElementById('btnPresetXray').onclick = () => {
+  cutAxis = 'x'; cutOffset = 0.0;
+  document.getElementById('rngCutPos').value = 0;
+  setCutButtons('x');
+  state.showSkin = true; state.skinOpacity = 0.92;
+  document.getElementById('rngSkinOp').value = 92;
+  document.getElementById('valSkinOp').textContent = '92%';
+  state.showMuscles = true; state.showBones = true; state.showOrgans = true;
+  document.getElementById('chkSkin').checked = true;
+  document.getElementById('chkMuscles').checked = true;
+  document.getElementById('chkBones').checked = true;
+  document.getElementById('chkOrgans').checked = true;
+  applyClippingPlanes();
+  applyLayerVisibility();
+  goCamera('xray');
+};
+document.getElementById('btnPresetFull').onclick = () => {
+  cutAxis = 'off'; setCutButtons('off');
+  state.showSkin = true; state.skinOpacity = 1.0;
+  document.getElementById('rngSkinOp').value = 100;
+  document.getElementById('valSkinOp').textContent = '100%';
+  document.getElementById('chkSkin').checked = true;
+  applyClippingPlanes();
+  applyLayerVisibility();
+  goCamera('full');
+};
+
+document.getElementById('chkSkin').onchange = e => { state.showSkin = e.target.checked; applyLayerVisibility(); };
+document.getElementById('rngSkinOp').oninput = e => {
+  state.skinOpacity = +e.target.value / 100;
+  document.getElementById('valSkinOp').textContent = `${e.target.value}%`;
+  applyLayerVisibility();
+};
+document.getElementById('chkMuscles').onchange = e => { state.showMuscles = e.target.checked; applyLayerVisibility(); };
+document.getElementById('rngMuscleOp').oninput = e => {
+  state.muscleOpacity = +e.target.value / 100;
+  document.getElementById('valMuscleOp').textContent = `${e.target.value}%`;
+  applyLayerVisibility();
+};
+document.getElementById('chkBones').onchange = e => { state.showBones = e.target.checked; applyLayerVisibility(); };
+document.getElementById('rngBoneOp').oninput = e => {
+  state.boneOpacity = +e.target.value / 100;
+  document.getElementById('valBoneOp').textContent = `${e.target.value}%`;
+  applyLayerVisibility();
+};
+document.getElementById('chkFascia').onchange = e => { state.showFascia = e.target.checked; applyLayerVisibility(); };
+document.getElementById('chkFatigueHeat').onchange = e => { state.fatigueHeat = e.target.checked; };
+document.getElementById('chkOrgans').onchange = e => { state.showOrgans = e.target.checked; applyLayerVisibility(); };
+document.getElementById('chkRig').onchange = e => { state.showRig = e.target.checked; applyLayerVisibility(); };
+
+function setCutButtons(axis) {
+  ['Off', 'X', 'Y', 'Z'].forEach(k => {
+    document.getElementById('btnCut' + k).classList.toggle('active', k.toLowerCase() === axis);
+  });
+}
+document.getElementById('btnCutOff').onclick = () => { cutAxis = 'off'; setCutButtons('off'); applyClippingPlanes(); applyLayerVisibility(); };
+document.getElementById('btnCutX').onclick = () => { cutAxis = 'x'; setCutButtons('x'); applyClippingPlanes(); applyLayerVisibility(); };
+document.getElementById('btnCutY').onclick = () => { cutAxis = 'y'; setCutButtons('y'); applyClippingPlanes(); applyLayerVisibility(); };
+document.getElementById('btnCutZ').onclick = () => { cutAxis = 'z'; setCutButtons('z'); applyClippingPlanes(); applyLayerVisibility(); };
+document.getElementById('rngCutPos').oninput = e => { cutOffset = +e.target.value / 100; applyClippingPlanes(); };
+
+document.querySelectorAll('.pose-btn').forEach(b => {
+  b.onclick = () => {
+    state.pose = b.dataset.pose;
+    document.querySelectorAll('.pose-btn').forEach(x => x.classList.toggle('active', x === b));
+    document.getElementById('valPoseLabel').textContent = b.textContent;
+  };
+});
+document.getElementById('chkInstinct').onchange = e => { state.instinct = e.target.checked; };
+document.getElementById('btnPause').onclick = e => {
+  state.paused = !state.paused;
+  e.target.textContent = state.paused ? 'Play' : 'Pause';
+  e.target.classList.toggle('active', state.paused);
+};
+
+document.querySelectorAll('.act-btn').forEach(b => {
+  b.onclick = () => {
+    state.activity = b.dataset.act;
+    document.querySelectorAll('.act-btn').forEach(x => x.classList.toggle('active', x === b));
+  };
+});
+const bindRange = (id, valId, fn, fmt) => {
+  document.getElementById(id).oninput = e => {
+    fn(+e.target.value);
+    document.getElementById(valId).textContent = fmt(+e.target.value);
+  };
+};
+bindRange('rngArousal', 'valArousal', v => state.arousal = v / 100, v => `${v}%`);
+bindRange('rngPF', 'valPF', v => state.pelvicFloor = v / 100, v => `${v}%`);
+bindRange('rngFear', 'valFear', v => state.fear = v / 100, v => `${v}%`);
+bindRange('rngAlt', 'valAlt', v => state.altitudeM = v, v => `${v} m`);
+bindRange('rngCold', 'valCold', v => state.cold = v / 100, v => `${v}%`);
+bindRange('rngForeskin', 'valForeskin', v => state.foreskin = v / 100, v => `${v}%`);
+
+document.getElementById('btnResetPhys').onclick = async () => {
+  state.arousal = 0; state.pelvicFloor = 0; state.fear = 0; state.altitudeM = 0; state.cold = 0; state.activity = 'rest';
+  ['rngArousal', 'rngPF', 'rngFear', 'rngAlt', 'rngCold'].forEach(id => document.getElementById(id).value = 0);
+  document.getElementById('valArousal').textContent = '0%';
+  document.getElementById('valPF').textContent = '0%';
+  document.getElementById('valFear').textContent = '0%';
+  document.getElementById('valAlt').textContent = '0 m';
+  document.getElementById('valCold').textContent = '0%';
+  document.querySelectorAll('.act-btn').forEach(x => x.classList.toggle('active', x.dataset.act === 'rest'));
+  await fetch('/api/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sex: state.sex }) });
+};
+
+document.querySelectorAll('.facs-rng').forEach(el => {
+  el.oninput = () => {
+    state.facs[el.dataset.morph] = +el.value / 100;
+    el.nextElementSibling.textContent = `${el.value}%`;
+    applyFacsMorphs();
+  };
+});
+
+document.getElementById('btnCrossClass').onclick = async () => {
+  const r = await fetch('/api/test-cross-class', { method: 'POST' });
+  const j = await r.json();
+  document.getElementById('safetyBox').textContent = j.message;
+};
+
+document.querySelectorAll('.cam-btn').forEach(b => {
+  b.onclick = () => {
+    const key = b.dataset.cam;
+    if (key === 'organs') {
+      state.skinOpacity = 0.25;
+      document.getElementById('rngSkinOp').value = 25;
+      document.getElementById('valSkinOp').textContent = '25%';
+      state.showOrgans = true;
+      document.getElementById('chkOrgans').checked = true;
+      applyLayerVisibility();
+    }
+    goCamera(key);
+  };
+});
+document.getElementById('btnTurntable').onclick = e => {
+  state.turntable = !state.turntable;
+  e.target.classList.toggle('active', state.turntable);
+};
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ============================================================================
+// 9. Main 60 FPS Render Loop + 20 Hz Live Rust Physiology Sync
+// ============================================================================
+let frames = 0, fpsLast = performance.now();
+function animate() {
+  requestAnimationFrame(animate);
+  frames++;
+  const now = performance.now();
+  if (now - fpsLast >= 600) {
+    document.getElementById('badgeFps').textContent = `${Math.round((frames * 1000) / (now - fpsLast))} FPS`;
+    frames = 0; fpsLast = now;
+  }
+
+  if (camAnim) {
+    camAnim.t = Math.min(1, camAnim.t + 0.075);
+    const e = 1 - Math.pow(1 - camAnim.t, 3);
+    camera.position.lerpVectors(camAnim.startPos, camAnim.endPos, e);
+    controls.target.lerpVectors(camAnim.startTgt, camAnim.endTgt, e);
+    if (camAnim.t >= 1) camAnim = null;
+  }
+  if (state.turntable && charRoot) {
+    charRoot.rotation.y += 0.008;
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+await loadCharacter();
+setInterval(stepRustSimulation, 50);
+animate();
+</script>
+</body>
+</html>

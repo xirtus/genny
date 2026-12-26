@@ -35,6 +35,7 @@ pub mod pelvic_subsurface;
 pub mod pelvis_qa;
 pub mod presets;
 pub mod retarget;
+pub mod showcase;
 pub mod skin_synth;
 pub mod spectral_skin;
 pub mod tissue_physics;
@@ -138,4 +139,9 @@ pub use tissue_physics::{
 pub use wiggy_xpbd::{
     BEND_COLOR_COUNT, DENT_SLOT_COUNT, DentSlot, RIPPLE_SLOT_COUNT, ReciprocalSoftBodyWorld,
     RippleSlot, SoftBodyProxy, SoftCollider, WiggyStepInput, WiggyXpbdMesh, WiggyXpbdSolver,
+};
+pub use showcase::{
+    SHOWCASE_HTML, SHOWCASE_LAYERS_MAGIC, ShowcaseEngine, ShowcaseLayers, ShowcaseOrganMesh,
+    ShowcaseSkinnedMesh, ShowcaseStepRequest, build_showcase_layers, encode_layers_binary,
+    export_showcase_static, run_showcase_server,
 };
