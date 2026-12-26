@@ -335,6 +335,83 @@ fn release_timing_idle_bypass_and_active_pelvic_roi() {
 }
 
 #[test]
+fn release_timing_800v_default_config_under_200us() {
+    let (pos, tris, pins) = build_pelvic_patch(28, 29, 0.16, 0.16); // 812 verts
+    let roi: Vec<u32> = (0..pos.len() as u32).collect();
+    let cfg = AnatomyPhysicsConfig::default();
+    assert_eq!(cfg.substeps, 2);
+    assert_eq!(cfg.solver_passes, 4);
+    assert_eq!(cfg.smoothing_passes, 2);
+
+    let mut solver = WiggyXpbdSolver::from_pelvic_roi(&pos, &tris, &roi, &pins, cfg);
+    let targets = pos.clone();
+    let mut out = pos.clone();
+    let center = pos.iter().copied().sum::<Vec3>() / pos.len() as f32;
+    let cols = [SoftCollider::Sphere {
+        center: center + vec3(0.032, 0.0, 0.010),
+        radius: 0.022,
+    }];
+    solver.trigger_ripple(center, 0.004, 0.040);
+
+    let active_in = WiggyStepInput {
+        dt_s: 1.0 / 120.0,
+        targets: &targets,
+        gravity: Vec3::ZERO,
+        external_accel: vec3(1.8, -0.5, 0.8),
+        external_impulse: Vec3::ZERO,
+        colliders: &cols,
+        bending_stiffness_scale: 1.0,
+    };
+    for _ in 0..80 {
+        let tel = solver.step_into(active_in, &mut out);
+        assert!(!tel.xpbd_idle_bypassed);
+    }
+
+    let mut best_min = f64::INFINITY;
+    let mut best_p50 = f64::INFINITY;
+    let mut best_p99 = f64::INFINITY;
+    let mut max_vol_err = 0.0_f32;
+    let mut samples_ns = Vec::with_capacity(200);
+    for _ in 0..5 {
+        samples_ns.clear();
+        for _ in 0..200 {
+            let t0 = Instant::now();
+            let tel = solver.step_into(active_in, &mut out);
+            samples_ns.push(t0.elapsed().as_nanos());
+            max_vol_err = max_vol_err.max(tel.volume_error_pct);
+            black_box(&out);
+        }
+        let mn = percentile_ms(&mut samples_ns, 0.0);
+        let p50 = percentile_ms(&mut samples_ns, 0.50);
+        let p99 = percentile_ms(&mut samples_ns, 0.99);
+        if p50 < best_p50 {
+            best_min = mn;
+            best_p50 = p50;
+            best_p99 = p99;
+        }
+    }
+
+    eprintln!(
+        "WiggyXPBD timing (812v/{}t/{}e/{}b, default 2x4 s=2): active min={best_min:.4}ms p50={best_p50:.4}ms p99={best_p99:.4}ms vol_err={max_vol_err:.3}%",
+        solver.mesh().triangles.len(),
+        solver.mesh().edge_count(),
+        solver.mesh().bend_count(),
+    );
+
+    if !cfg!(debug_assertions) {
+        assert!(
+            best_p50 <= 0.200,
+            "812v default active pelvic ROI exceeded 200 us p50 budget: {:.1} us",
+            best_p50 * 1000.0
+        );
+        assert!(
+            max_vol_err <= 1.5,
+            "812v default volume error exceeded 1.5%: {max_vol_err:.3}%"
+        );
+    }
+}
+
+#[test]
 fn area_weighted_mass_and_monotonic_bone_restore_with_rest_relative_damping() {
     let (pos, tris, pins) = build_pelvic_patch(10, 10, 0.10, 0.10);
     let cfg = AnatomyPhysicsConfig::default();

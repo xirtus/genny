@@ -24,10 +24,10 @@ pub const EPIDERMAL_F0: f32 = 0.028;
 pub const MUCOSA_CLEARCOAT_F0: f32 = 0.020;
 
 /// Maximum wet mucosa / glans clearcoat weight preventing plastic white-dot blowout.
-pub const MAX_CLEARCOAT_WEIGHT: f32 = 0.52;
+pub const MAX_CLEARCOAT_WEIGHT: f32 = 0.22;
 
 /// Minimum clearcoat GGX roughness alpha ensuring broad organic sheen (never needle-sharp glare).
-pub const MIN_CLEARCOAT_ALPHA: f32 = 0.075;
+pub const MIN_CLEARCOAT_ALPHA: f32 = 0.14;
 
 /// Normalized subsurface scattering RGB radius ratio (`[1.0, 0.20, 0.10]`).
 pub const PELVIC_SSS_RADIUS_RATIO: [f32; 3] = [1.0, 0.20, 0.10];
@@ -59,6 +59,19 @@ fn clean_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Nyquist band-limiting attenuation for a spatial wavelength `wavelength_m`
+/// sampled at footprint width `filter_width_m`.
+///
+/// Returns `1.0` when `filter_width_m <= 0.32 * wavelength_m`, fading smoothly
+/// to `0.0` at `0.78 * wavelength_m` to eliminate sub-pixel halftone stipple moire.
+#[inline]
+fn nyquist_atten(wavelength_m: f32, filter_width_m: f32) -> f32 {
+    if filter_width_m <= 0.0 {
+        return 1.0;
+    }
+    1.0 - smoothstep(0.32 * wavelength_m, 0.78 * wavelength_m, filter_width_m)
 }
 
 #[inline]
@@ -653,9 +666,9 @@ pub fn multi_bounce_crease_ao_rgb(cavity: f32, burley: &BurleyDiffusionProfile) 
 ///
 /// - **Lobe 1 (Epidermal Sebum Lipid):** `F0 = 0.028` (`IOR = 1.40`), `alpha1 = roughness^2`.
 /// - **Lobe 2 (Wet Mucosa Clearcoat):** `F0 = 0.020` (`IOR = 1.333`),
-///   `alpha2 = lerp(0.20, 0.075, smoothstep(0.05, 0.85, moisture)).max(0.075)`,
-///   gated by `wet = 0.52 * smoothstep(0.10, 0.95, moisture)` so highlights stay
-///   broad and organic instead of exploding into white plastic dots.
+///   `alpha2 = lerp(0.24, 0.14, smoothstep(0.05, 0.85, moisture)).max(0.14)`,
+///   gated by `wet = 0.22 * smoothstep(0.10, 0.95, moisture)` so highlights stay
+///   broad, velvety, and organic instead of exploding into white plastic dots.
 #[inline]
 #[must_use]
 pub fn eval_dual_lobe_ggx(
@@ -695,7 +708,7 @@ pub fn eval_dual_lobe_ggx(
     let vdh = v.dot(h).clamp(0.0, 1.0);
 
     let alpha1 = (rough * rough).clamp(0.02, 0.98);
-    let alpha2 = lerp(0.20, MIN_CLEARCOAT_ALPHA, smoothstep(0.05, 0.85, moist))
+    let alpha2 = lerp(0.24, MIN_CLEARCOAT_ALPHA, smoothstep(0.05, 0.85, moist))
         .max(MIN_CLEARCOAT_ALPHA);
 
     let f1 = fresnel_schlick(EPIDERMAL_F0, vdh);
@@ -1045,7 +1058,7 @@ pub enum PelvicMicroZone {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PelvicMicroNormalParams {
     /// Dartos smooth-muscle tone (`0.0` relaxed -> `1.0` contracted): scales
-    /// [`PelvicMicroZone::ScrotalRugae`] frequency (`14 -> 26` cycles) and tilt (`±14° -> ±26°`).
+    /// [`PelvicMicroZone::ScrotalRugae`] frequency (`14 -> 26` cycles) and tilt (`±8.2° -> ±17.2°`).
     pub dartos_tone: f32,
     /// Pelvic-floor / external sphincter tone (`0.0..=1.0`): deepens radial
     /// [`PelvicMicroZone::AnalRosette`] perianal micro-folds.
@@ -1130,13 +1143,36 @@ fn follicle_dimple_grad_2d(pos: Vec3, t: Vec3, b: Vec3, cell_m: f32, seed: u32) 
 /// Deterministic, zero-alloc analytic micro-normal perturbation parameterized by
 /// [`PelvicMicroZone`] and live [`PelvicMicroNormalParams`].
 ///
-/// Always returns a finite unit vector in the same hemisphere as `normal`.
+/// Delegates to [`perturb_pelvic_micro_normal_filtered`] with `filter_width_m = 0.0`
+/// for 100% backwards compatibility. Always returns a finite unit vector in the
+/// same hemisphere as `normal`.
+#[inline]
 #[must_use]
 pub fn perturb_pelvic_micro_normal(
     rest_pos: Vec3,
     normal: Vec3,
     zone: PelvicMicroZone,
     params: &PelvicMicroNormalParams,
+) -> Vec3 {
+    perturb_pelvic_micro_normal_filtered(rest_pos, normal, zone, params, 0.0)
+}
+
+/// Nyquist band-limited analytic micro-normal perturbation eliminating sub-pixel
+/// halftone stipple moire when rasterized at footprint width `filter_width_m` (meters).
+///
+/// Each spatial frequency band is attenuated smoothly via
+/// `1.0 - smoothstep(0.32 * lambda, 0.78 * lambda, filter_width_m)`, preserving
+/// smooth macro curvature and low-frequency anatomical folds while filtering out
+/// sub-pixel follicular grain, mucosal striations, and high-frequency rugae harmonics.
+///
+/// Always returns a finite unit vector in the same hemisphere as `normal`.
+#[must_use]
+pub fn perturb_pelvic_micro_normal_filtered(
+    rest_pos: Vec3,
+    normal: Vec3,
+    zone: PelvicMicroZone,
+    params: &PelvicMicroNormalParams,
+    filter_width_m: f32,
 ) -> Vec3 {
     let n = sanitize_unit(normal, Vec3::Y);
     if !rest_pos.is_finite() {
@@ -1148,6 +1184,7 @@ pub fn perturb_pelvic_micro_normal(
         return n;
     }
 
+    let fw = clean_clamp(filter_width_m, 0.0, 1.0, 0.0);
     let dartos = clean_clamp(params.dartos_tone, 0.0, 1.0, 0.25);
     let pf_tone = clean_clamp(params.pf_tone, 0.0, 1.0, 0.0);
     let center = if params.anatomy_center.is_finite() {
@@ -1199,118 +1236,183 @@ pub fn perturb_pelvic_micro_normal(
 
     let (dh_dt, dh_db) = match zone {
         PelvicMicroZone::ScrotalRugae => {
-            // Anisotropic transverse rugae wavelets:
-            // frequency `14 -> 26` cycles across ~60 mm sac height, peak tilt `±14° -> ±26°`
-            // scaling live with `dartos_tone ∈ [0, 1]`.
+            // Soft anisotropic transverse rugae wavelets:
+            // frequency `14 -> 26` cycles across ~60 mm sac height, peak tilt `±8.2° -> ±17.2°`
+            // (smooth soft folds, never harsh 26° corduroy stripes) scaling live with `dartos_tone`.
             let cycles = lerp(14.0, 26.0, dartos);
             let sac_span_m = 0.060;
-            let k_v = TAU * cycles / sac_span_m;
-            let k_u = TAU * 3.5 / sac_span_m; // ~5:1 lateral anisotropy
+            let lambda_1 = sac_span_m / cycles;
+            let atten_1 = nyquist_atten(lambda_1, fw);
+            let atten_2 = nyquist_atten(0.5 * lambda_1, fw);
+            if atten_1 <= 1e-4 && atten_2 <= 1e-4 {
+                (0.0, 0.0)
+            } else {
+                let k_v = TAU / lambda_1;
+                let k_u = TAU * 3.5 / sac_span_m; // ~5:1 lateral anisotropy
 
-            let u_coord = rel.x;
-            let v_coord = rel.y + 0.35 * rel.z;
-            let warp = 0.65 * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).sin();
-            let phase = k_v * v_coord + warp;
+                let u_coord = rel.x;
+                let v_coord = rel.y + 0.35 * rel.z;
+                let warp = 0.65 * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).sin();
+                let phase = k_v * v_coord + warp;
 
-            // Harmonic waveform: rounded crests, slightly crisper dartos creases.
-            let dphi_dv = (phase.cos() + 0.28 * (2.0 * phase).cos()) / 1.28;
-            let dphi_du =
-                0.22 * dphi_dv * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).cos();
+                // Soft rounded harmonic waveform; second harmonic band-limits out first.
+                let dphi_dv =
+                    (atten_1 * phase.cos() + atten_2 * 0.18 * (2.0 * phase).cos()) / 1.18;
+                let dphi_du = atten_1
+                    * 0.22
+                    * dphi_dv
+                    * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).cos();
 
-            let max_tilt_rad = lerp(14.0_f32.to_radians(), 26.0_f32.to_radians(), dartos);
-            let max_slope = max_tilt_rad.tan();
+                let max_tilt_rad = lerp(8.2_f32.to_radians(), 17.2_f32.to_radians(), dartos);
+                let max_slope = max_tilt_rad.tan();
 
-            // Project spatial gradient onto surface tangent frame `(t, b)`.
-            let grad_3d = vec3(dphi_du, dphi_dv, 0.35 * dphi_dv) * max_slope;
-            (grad_3d.dot(t), grad_3d.dot(b))
+                // Project spatial gradient onto surface tangent frame `(t, b)`.
+                let grad_3d = vec3(dphi_du, dphi_dv, 0.35 * dphi_dv) * max_slope;
+                (grad_3d.dot(t), grad_3d.dot(b))
+            }
         }
         PelvicMicroZone::MonsFollicle | PelvicMicroZone::LabiaMajora => {
-            // Subtle ~1.2 mm follicular pore micro-grain + fine diamond skin micro-sulci.
-            let (ft, fb) = follicle_dimple_grad_2d(rest_pos, t, b, 0.0012, 0xF011_C1E5);
-            let u_s = rest_pos.dot(t) * (TAU / 0.0009);
-            let v_s = rest_pos.dot(b) * (TAU / 0.0009);
-            let grain_t = (u_s + v_s).cos() + (u_s - v_s).cos();
-            let grain_b = (u_s + v_s).cos() - (u_s - v_s).cos();
-            let amp = if zone == PelvicMicroZone::MonsFollicle {
-                0.145
+            // Subtle ~1.2 mm follicular pore micro-grain + ~0.9 mm diamond skin micro-sulci.
+            let atten_f = nyquist_atten(0.0012, fw);
+            let atten_g = nyquist_atten(0.0009, fw);
+            if atten_f <= 1e-4 && atten_g <= 1e-4 {
+                (0.0, 0.0)
             } else {
-                0.110
-            };
-            (amp * (0.72 * ft + 0.14 * grain_t), amp * (0.72 * fb + 0.14 * grain_b))
+                let (ft, fb) = if atten_f > 1e-4 {
+                    let (raw_t, raw_b) = follicle_dimple_grad_2d(rest_pos, t, b, 0.0012, 0xF011_C1E5);
+                    (raw_t * atten_f, raw_b * atten_f)
+                } else {
+                    (0.0, 0.0)
+                };
+                let (grain_t, grain_b) = if atten_g > 1e-4 {
+                    let u_s = rest_pos.dot(t) * (TAU / 0.0009);
+                    let v_s = rest_pos.dot(b) * (TAU / 0.0009);
+                    let a = (u_s + v_s).cos();
+                    let c = (u_s - v_s).cos();
+                    ((a + c) * atten_g, (a - c) * atten_g)
+                } else {
+                    (0.0, 0.0)
+                };
+                let amp = if zone == PelvicMicroZone::MonsFollicle {
+                    0.095
+                } else {
+                    0.072
+                };
+                (
+                    amp * (0.72 * ft + 0.14 * grain_t),
+                    amp * (0.72 * fb + 0.14 * grain_b),
+                )
+            }
         }
         PelvicMicroZone::LabiaMinoraMucosa | PelvicMicroZone::GlansCorona => {
-            // Fine longitudinal mucosal micro-striations (~1.0 mm transverse, 4:1 longitudinal)
-            // catching crisp wet clearcoat micro-highlights.
-            let u = rest_pos.dot(t);
-            let v = rest_pos.dot(b);
-            let ku = TAU / 0.0011;
-            let kv = TAU / 0.0048;
-            let warp = 0.45 * (kv * v + 0.5 * (ku * 0.25 * u).sin()).sin();
-            let p1 = ku * u + warp;
-            let p2 = 2.0 * ku * u - 0.6 * warp + 1.1;
-            let amp = if zone == PelvicMicroZone::LabiaMinoraMucosa {
-                0.105
+            // Soft longitudinal mucosal micro-striations (~1.1 mm transverse, ~4.8 mm longitudinal).
+            let atten_u = nyquist_atten(0.0011, fw);
+            let atten_u2 = nyquist_atten(0.00055, fw);
+            let atten_v = nyquist_atten(0.0048, fw);
+            if atten_u <= 1e-4 && atten_u2 <= 1e-4 && atten_v <= 1e-4 {
+                (0.0, 0.0)
             } else {
-                0.088
-            };
-            let gt = amp * (0.70 * p1.cos() + 0.30 * p2.cos());
-            let gb = amp * 0.24 * (kv * v).cos();
-            (gt, gb)
+                let u = rest_pos.dot(t);
+                let v = rest_pos.dot(b);
+                let ku = TAU / 0.0011;
+                let kv = TAU / 0.0048;
+                let warp = 0.45 * (kv * v + 0.5 * (ku * 0.25 * u).sin()).sin();
+                let p1 = ku * u + warp;
+                let p2 = 2.0 * ku * u - 0.6 * warp + 1.1;
+                let amp = if zone == PelvicMicroZone::LabiaMinoraMucosa {
+                    0.068
+                } else {
+                    0.052
+                };
+                let gt = amp * (0.70 * atten_u * p1.cos() + 0.30 * atten_u2 * p2.cos());
+                let gb = amp * 0.24 * atten_v * (kv * v).cos();
+                (gt, gb)
+            }
         }
         PelvicMicroZone::PerinealRaphe => {
-            // Subtle midline fibrous seam ridge + fine oblique perineal grain.
+            // Smooth midline fibrous seam ridge (~6.4 mm macro wavelength) + ~1.4 mm grain.
+            let atten_seam = nyquist_atten(0.0064, fw);
+            let atten_f = nyquist_atten(0.0014, fw);
             let seam_w = 0.0032;
             let x = rel.x;
-            let ridge_gx = -(x / (seam_w * seam_w)) * (-0.5 * (x / seam_w).powi(2)).exp() * 0.00055;
-            let (ft, fb) = follicle_dimple_grad_2d(rest_pos, t, b, 0.0014, 0x9A9E_411E);
+            let ridge_gx = if atten_seam > 1e-4 {
+                -(x / (seam_w * seam_w)) * (-0.5 * (x / seam_w).powi(2)).exp() * 0.00055 * atten_seam
+            } else {
+                0.0
+            };
+            let (ft, fb) = if atten_f > 1e-4 {
+                let (raw_t, raw_b) = follicle_dimple_grad_2d(rest_pos, t, b, 0.0014, 0x9A9E_411E);
+                (raw_t * atten_f, raw_b * atten_f)
+            } else {
+                (0.0, 0.0)
+            };
             let seam_vec = vec3(ridge_gx, 0.0, 0.0);
             (
-                seam_vec.dot(t) + 0.085 * ft,
-                seam_vec.dot(b) + 0.085 * fb,
+                seam_vec.dot(t) + 0.055 * ft,
+                seam_vec.dot(b) + 0.055 * fb,
             )
         }
         PelvicMicroZone::AnalRosette => {
             // Domain-warped, irregular multi-frequency perianal folds attenuating smoothly
             // toward both inner verge and outer halo; tilt strictly capped <= 9 deg to
-            // eliminate geometric bicycle-spoke striping.
+            // eliminate geometric bicycle-spoke striping. Each circumferential harmonic is
+            // independently Nyquist band-limited at physical arc wavelength `2*pi*r / k`.
             let radial_vec = rel - n * rel.dot(n);
             let r = radial_vec.length();
             let env = smoothstep(0.0015, 0.0055, r) * (1.0 - smoothstep(0.0125, 0.0240, r));
             if env <= 1e-5 {
                 (0.0, 0.0)
             } else {
-                // Deterministic angle in tangent plane around `anatomy_center`.
-                let ref_ax = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-                let e0 = sanitize_unit(ref_ax.cross(n), Vec3::X);
-                let e1 = n.cross(e0);
-                let theta = radial_vec.dot(e1).atan2(radial_vec.dot(e0));
-                let r_norm = r / 0.009;
-                let theta_warped = theta
-                    + 0.35 * (3.0 * theta + r_norm).sin()
-                    + 0.22 * (5.0 * theta - 2.0 * r_norm).cos();
-                let irregular_folds = 0.52 * (7.0 * theta_warped + 0.4).sin()
-                    + 0.36 * (11.0 * theta_warped - 1.1 + 0.35 * r_norm).cos()
-                    + 0.24 * (15.0 * theta_warped + 2.0 - 0.45 * r_norm).sin()
-                    + 0.18 * (4.0 * theta_warped + 0.9 * r_norm).cos();
-                let pleat_slope = (irregular_folds * 1.25).tanh();
-                let max_tilt = lerp(3.0_f32.to_radians(), 8.95_f32.to_radians(), pf_tone);
-                let max_slope = max_tilt.tan() * env;
-                let radial_ripple =
-                    0.10 * max_slope * (TAU * r / 0.0055 + 0.7 * (2.0 * theta_warped).sin()).cos();
-                let circ_slope = max_slope * pleat_slope;
-                let mag = (radial_ripple * radial_ripple + circ_slope * circ_slope).sqrt();
-                if mag > max_slope && mag > 1e-6 {
-                    let s = max_slope / mag;
-                    (radial_ripple * s, circ_slope * s)
+                let circ = TAU * r;
+                let a4 = nyquist_atten(circ * (1.0 / 4.0), fw);
+                let a7 = nyquist_atten(circ * (1.0 / 7.0), fw);
+                let a11 = nyquist_atten(circ * (1.0 / 11.0), fw);
+                let a15 = nyquist_atten(circ * (1.0 / 15.0), fw);
+                let atten_rad = nyquist_atten(0.0055, fw);
+                if a4 <= 1e-4 && a7 <= 1e-4 && a11 <= 1e-4 && a15 <= 1e-4 && atten_rad <= 1e-4 {
+                    (0.0, 0.0)
                 } else {
-                    (radial_ripple, circ_slope)
+                    // Deterministic angle in tangent plane around `anatomy_center`.
+                    let ref_ax = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    let e0 = sanitize_unit(ref_ax.cross(n), Vec3::X);
+                    let e1 = n.cross(e0);
+                    let theta = radial_vec.dot(e1).atan2(radial_vec.dot(e0));
+                    let r_norm = r / 0.009;
+                    let theta_warped = theta
+                        + 0.35 * (3.0 * theta + r_norm).sin()
+                        + 0.22 * (5.0 * theta - 2.0 * r_norm).cos();
+                    let irregular_folds = 0.52 * a7 * (7.0 * theta_warped + 0.4).sin()
+                        + 0.36 * a11 * (11.0 * theta_warped - 1.1 + 0.35 * r_norm).cos()
+                        + 0.24 * a15 * (15.0 * theta_warped + 2.0 - 0.45 * r_norm).sin()
+                        + 0.18 * a4 * (4.0 * theta_warped + 0.9 * r_norm).cos();
+                    let pleat_slope = (irregular_folds * 1.25).tanh();
+                    let max_tilt = lerp(3.0_f32.to_radians(), 8.95_f32.to_radians(), pf_tone);
+                    let max_slope = max_tilt.tan() * env;
+                    let radial_ripple = 0.10
+                        * max_slope
+                        * atten_rad
+                        * (TAU * r / 0.0055 + 0.7 * (2.0 * theta_warped).sin()).cos();
+                    let circ_slope = max_slope * pleat_slope;
+                    let mag = (radial_ripple * radial_ripple + circ_slope * circ_slope).sqrt();
+                    if mag > max_slope && mag > 1e-6 {
+                        let s = max_slope / mag;
+                        (radial_ripple * s, circ_slope * s)
+                    } else {
+                        (radial_ripple, circ_slope)
+                    }
                 }
             }
         }
         PelvicMicroZone::DrySkin => {
-            // Ultra-subtle epidermal skin grain (~1.5 mm) breaking plastic clay smoothness.
-            let (ft, fb) = follicle_dimple_grad_2d(rest_pos, t, b, 0.0015, 0xD715_4100);
-            (0.052 * ft, 0.052 * fb)
+            // Silky-soft epidermal skin grain (~1.5 mm) band-limited cleanly away at pixel Nyquist.
+            let atten_f = nyquist_atten(0.0015, fw);
+            if atten_f <= 1e-4 {
+                (0.0, 0.0)
+            } else {
+                let (ft, fb) = follicle_dimple_grad_2d(rest_pos, t, b, 0.0015, 0xD715_4100);
+                let amp = 0.028 * atten_f;
+                (amp * ft, amp * fb)
+            }
         }
     };
 
@@ -1492,26 +1594,28 @@ pub fn grade_pelvic_chromophores_from_base(
                 0.20,
                 SHAFT_SSS_SCALE_M,
             ),
-            // Non-keratinized thin mucosa: reduced epidermal melanin (-0.08),
-            // elevated oxygenated capillary blood volume (+0.30..+0.55, SpO2 = 0.96).
+            // Non-keratinized thin mucosa: gentle melanin transition (-0.02),
+            // softened oxygenated capillary warmth (+0.20..+0.38, SpO2 = 0.93) preventing
+            // raw dark-crimson redness bleed while preserving clear vascular contrast.
             PelvicMicroZone::LabiaMinoraMucosa => (
-                -0.08,
-                0.30 + 0.25 * vas,
-                Some(0.96),
-                lerp(0.32, 0.16, moist_drv),
+                -0.02,
+                0.20 + 0.18 * vas,
+                Some(0.93),
+                lerp(0.42, 0.30, moist_drv),
                 (0.28 + 0.68 * moist_drv).clamp(0.20, 0.98),
                 0.22,
                 0.20,
                 GLANS_SSS_SCALE_M,
             ),
-            // Velvety non-plastic glans & coronal plum-rose gradient:
-            // dry (`moisture == 0.0`) stays matte-velvety (`roughness = 0.48`, `clearcoat = 0.0`,
-            // `clearcoat_roughness = 0.18`); wetness ramps smoothly to broad capped clearcoat (`<= 0.52`).
+            // Velvety non-plastic glans calibrated for soft subsurface warmth:
+            // dry (`moisture == 0.0`) stays matte-velvety (`roughness = 0.50`, `clearcoat = 0.0`);
+            // even at `moisture = 1.0`, `roughness >= 0.38`, `clearcoat <= 0.22`, and `alpha2 >= 0.14`
+            // so zero sharp plastic specular dots ever wash out to white.
             PelvicMicroZone::GlansCorona => (
-                0.02,
-                0.16 + 0.24 * vas,
-                Some(0.88),
-                lerp(0.48, 0.28, moist_drv),
+                0.04,
+                0.12 + 0.16 * vas,
+                Some(0.90),
+                lerp(0.50, 0.38, moist_drv),
                 moist_drv.clamp(0.0, 1.0),
                 0.28,
                 0.18,

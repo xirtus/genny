@@ -21,7 +21,8 @@ use genny_v5::pelvic_shading::{
     blend_collar_host_normals, blend_pelvic_zonal_material, classify_pelvic_micro_zone,
     compute_cavity_ao, eval_dual_lobe_ggx, grade_pelvic_chromophores, modulate_cavity_live_into,
     multi_bounce_crease_ao_rgb, perturb_dorsal_vein_normal, perturb_pelvic_micro_normal,
-    shade_pelvic_barycentric, shade_pelvic_fragment, shade_pelvic_fragment_detailed,
+    perturb_pelvic_micro_normal_filtered, shade_pelvic_barycentric, shade_pelvic_fragment,
+    shade_pelvic_fragment_detailed,
 };
 use genny_v5::{
     Archetype, BaseCage, BiophysicalChromophores, BuildOptions, BurleyDiffusionProfile,
@@ -269,8 +270,8 @@ fn dual_lobe_ggx_energy_conservation_and_dry_thigh_matte() {
         "dry upper thigh specular must stay soft matte <= 0.04, got face={dry_spec_max:.4} mirror={dry_mirror_spec:.4}"
     );
     assert!(
-        wet_clearcoat > 0.30 && wet_total_spec > dry_mirror_spec * 8.0,
-        "wet mucosa must exhibit crisp clearcoat highlight, got wet={wet_clearcoat:.4} vs dry={dry_mirror_spec:.4}"
+        wet_clearcoat > 0.03 && wet_clearcoat <= 0.10 && wet_total_spec > dry_mirror_spec * 8.0,
+        "wet mucosa must exhibit broad capped velvety clearcoat (no white plastic dot), got wet={wet_clearcoat:.4} vs dry={dry_mirror_spec:.4}"
     );
 
     // 3. Warm blood-tinted multi-bounce Crease AO (red > green > blue in deep recesses, never flat grey).
@@ -410,8 +411,10 @@ fn chromophore_grading_fitzpatrick_monotonic_and_dartos_rugae_response() {
         "[M4-RUGAE] dartos=0.0: max={max_deg_relaxed:.2}deg rms={rms_relaxed:.2}deg | dartos=1.0: max={max_deg_contracted:.2}deg rms={rms_contracted:.2}deg"
     );
     assert!(
-        max_deg_contracted > max_deg_relaxed + 6.0 && rms_contracted > rms_relaxed + 3.0,
-        "dartos_tone=1.0 must strongly deepen rugae deflection ({max_deg_relaxed:.2} -> {max_deg_contracted:.2} deg)"
+        max_deg_contracted <= 18.0
+            && max_deg_contracted > max_deg_relaxed + 6.0
+            && rms_contracted > rms_relaxed + 3.0,
+        "dartos_tone=1.0 must deepen smooth soft rugae (<= 18 deg), got {max_deg_relaxed:.2} -> {max_deg_contracted:.2} deg (rms {rms_relaxed:.2} -> {rms_contracted:.2})"
     );
 
     // 3. AnalRosette radial pleats deepen with pf_tone, and all other zones stay finite unit normals.
@@ -547,15 +550,36 @@ fn velvety_glans_non_plastic_and_aces_tonemap_rolloff() {
         );
         let mapped = aces_filmic_tonemap_rgb(br.rgb);
         for c in mapped {
-            assert!(c.is_finite() && c >= 0.0 && c < 0.96, "ACES specular clipped at m={m}: {mapped:?}");
+            assert!(c.is_finite() && c >= 0.0 && c < 0.84, "ACES wet glans peak too bright/plastic at m={m}: {mapped:?}");
             peak_aces = peak_aces.max(c);
         }
+        // Direct-view sanity check (normal aligned with view) must also stay velvety < 0.84.
+        let direct_br = shade_pelvic_fragment_detailed(
+            &PelvicFragmentInput {
+                normal: Vec3::Z,
+                view_dir: Vec3::Z,
+                albedo_rgb: mat.albedo_rgb,
+                roughness: mat.roughness,
+                moisture: mat.moisture,
+                cavity: 0.0,
+                thickness_norm: mat.thickness_norm,
+                flush: mat.flush,
+            },
+            &lights,
+            &mat.to_burley_profile(),
+        );
+        let direct_aces = aces_filmic_tonemap_rgb(direct_br.rgb);
+        assert!(
+            rel_luminance(direct_aces) < 0.84 && direct_aces.iter().all(|&c| c < 0.86),
+            "direct-view wet glans ACES luminance not velvety at m={m}: {direct_aces:?}"
+        );
     }
     eprintln!(
         "[W1-C-GLANS] dry_rough={:.3} dry_cc={:.3} wet_cc_max={:.3} peak_aces_wet={:.4}",
         dry_glans.roughness, dry_glans.clearcoat_weight, prev_cc, peak_aces
     );
     assert!((prev_cc - MAX_CLEARCOAT_WEIGHT).abs() < 1e-5);
+    assert!(MAX_CLEARCOAT_WEIGHT <= 0.22 + 1e-6 && peak_aces < 0.84);
 
     // ACES edge safety & exposure knob.
     let bad = aces_filmic_tonemap_rgb([f32::NAN, -2.0, f32::INFINITY]);
@@ -782,4 +806,101 @@ fn collar_host_normal_transfer_and_dorsal_vein_relief() {
         "expected subtle dorsal vein tilt in (4, 22] deg, got {max_dorsal_deg:.2}"
     );
     assert!(max_ventral_deg < 0.01, "ventral surface must remain free of dorsal vein bump");
+}
+
+#[test]
+fn nyquist_band_limiting_suppresses_subpixel_moire_and_preserves_macro_folds() {
+    let base_n = Vec3::Z;
+    let params = PelvicMicroNormalParams {
+        dartos_tone: 0.25,
+        pf_tone: 0.5,
+        strength: 1.0,
+        anatomy_center: Vec3::ZERO,
+    };
+
+    let sample_variance = |zone: PelvicMicroZone, p: &PelvicMicroNormalParams, fw: f32| -> f32 {
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for iy in 0..16 {
+            for ix in 0..16 {
+                let x = -0.02 + 0.04 * (ix as f32 / 15.0);
+                let y = -0.02 + 0.04 * (iy as f32 / 15.0);
+                let pos = vec3(x, y, 0.012);
+                let n = perturb_pelvic_micro_normal_filtered(pos, base_n, zone, p, fw);
+                assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-4 && n.dot(base_n) > 0.0);
+                if fw == 0.0 {
+                    let n_unfiltered = perturb_pelvic_micro_normal(pos, base_n, zone, p);
+                    assert!(
+                        (n - n_unfiltered).length() < 1e-6,
+                        "unfiltered wrapper diverged from filtered(0.0) for {zone:?}"
+                    );
+                }
+                let nd = n.dot(base_n).clamp(-1.0, 1.0);
+                sum += (1.0 - nd * nd).max(0.0);
+                count += 1;
+            }
+        }
+        sum / count as f32
+    };
+
+    for zone in [
+        PelvicMicroZone::DrySkin,
+        PelvicMicroZone::MonsFollicle,
+        PelvicMicroZone::LabiaMajora,
+        PelvicMicroZone::LabiaMinoraMucosa,
+        PelvicMicroZone::GlansCorona,
+    ] {
+        let v0 = sample_variance(zone, &params, 0.0);
+        let v_06 = sample_variance(zone, &params, 0.0006);
+        let v_12 = sample_variance(zone, &params, 0.0012);
+        let v_24 = sample_variance(zone, &params, 0.0024);
+        assert!(v0 > 1e-6, "{zone:?}: expected non-zero close-up micro-normal variance");
+        let drop_pct = (1.0 - v_12 / v0) * 100.0;
+        eprintln!(
+            "[W2-NYQUIST] {zone:?}: v0={v0:.6} v0.6mm={v_06:.6} v1.2mm={v_12:.6} v2.4mm={v_24:.6} drop@1.2mm={drop_pct:.1}%"
+        );
+        assert!(
+            drop_pct >= 85.0,
+            "{zone:?}: expected >= 85% variance drop at filter_width_m=1.2mm, got {drop_pct:.2}%"
+        );
+        assert!(
+            v_12 <= v_06 + 1e-7 && v_24 <= v_12 + 1e-7,
+            "{zone:?}: Nyquist attenuation must decrease monotonically with filter_width_m"
+        );
+    }
+
+    // Low-frequency scrotal rugae folds (lambda ~3.53 mm at dartos=0.25) stay intact at 1.2 mm
+    // and fade smoothly to zero past Nyquist.
+    let rv0 = sample_variance(PelvicMicroZone::ScrotalRugae, &params, 0.0);
+    let rv_12 = sample_variance(PelvicMicroZone::ScrotalRugae, &params, 0.0012);
+    let rv_24 = sample_variance(PelvicMicroZone::ScrotalRugae, &params, 0.0024);
+    let rv_40 = sample_variance(PelvicMicroZone::ScrotalRugae, &params, 0.0040);
+    eprintln!(
+        "[W2-NYQUIST] ScrotalRugae(d=0.25): v0={rv0:.6} v1.2mm={rv_12:.6} v2.4mm={rv_24:.6} v4.0mm={rv_40:.6}"
+    );
+    assert!(
+        rv_12 > rv0 * 0.50 && rv_24 < rv_12 && rv_40 < 1e-7,
+        "macro rugae folds must remain visible at 1.2mm and fade cleanly to 0 by 4.0mm"
+    );
+
+    // Contracted rugae (dartos=1.0, lambda ~2.31 mm) attenuate significantly at 1.2 mm.
+    let p_tight = PelvicMicroNormalParams {
+        dartos_tone: 1.0,
+        ..params
+    };
+    let tv0 = sample_variance(PelvicMicroZone::ScrotalRugae, &p_tight, 0.0);
+    let tv_12 = sample_variance(PelvicMicroZone::ScrotalRugae, &p_tight, 0.0012);
+    let tv_20 = sample_variance(PelvicMicroZone::ScrotalRugae, &p_tight, 0.0020);
+    assert!(tv_12 < tv0 * 0.45 && tv_20 < 1e-7);
+
+    // PerinealRaphe grain clears out while smooth macro seam ridge remains intact at 1.2 mm.
+    let seam_pos = vec3(0.0025, 0.003, 0.0);
+    let seam_n = perturb_pelvic_micro_normal_filtered(
+        seam_pos,
+        base_n,
+        PelvicMicroZone::PerinealRaphe,
+        &params,
+        0.0012,
+    );
+    assert!(seam_n.dot(base_n) < 0.99999, "macro perineal raphe ridge must persist at 1.2mm");
 }

@@ -100,9 +100,9 @@ impl HydrostaticPressures {
 /// physics (`#![forbid(unsafe_code)]`, zero hot-loop heap allocations).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnatomyPhysicsConfig {
-    /// XPBD substeps per frame (`1..=8`, default `4`).
+    /// XPBD substeps per frame (`1..=8`, default `2`).
     pub substeps: u32,
-    /// Constraint solver passes per substep (`2..=16`, default `6`).
+    /// Constraint solver passes per substep (`2..=16`, default `4`).
     pub solver_passes: u32,
     /// Total particle mass scale in kg (`0.01..=10.0`, default `0.35`).
     pub mass_kg: f32,
@@ -124,7 +124,7 @@ pub struct AnatomyPhysicsConfig {
     pub wave_decay: f32,
     /// Relaxation time in seconds (`0.05..=5.0`, default `0.85`).
     pub relax_time_s: f32,
-    /// Delta-only `Wiggy Corrective Smooth` passes (`0..=8`, default `3`).
+    /// Delta-only `Wiggy Corrective Smooth` passes (`0..=8`, default `2`).
     pub smoothing_passes: u32,
     /// Spherical max-distance leash in metres (`0.0` = auto, default `0.045`).
     pub max_distance_m: f32,
@@ -139,8 +139,8 @@ pub struct AnatomyPhysicsConfig {
 impl Default for AnatomyPhysicsConfig {
     fn default() -> Self {
         Self {
-            substeps: 4,
-            solver_passes: 6,
+            substeps: 2,
+            solver_passes: 4,
             mass_kg: 0.35,
             stretchiness: 0.08,
             bendiness: 0.22,
@@ -151,7 +151,7 @@ impl Default for AnatomyPhysicsConfig {
             ripple_amp: 0.35,
             wave_decay: 0.55,
             relax_time_s: 0.85,
-            smoothing_passes: 3,
+            smoothing_passes: 2,
             max_distance_m: 0.045,
             bounce: 0.25,
             friction: 0.20,
