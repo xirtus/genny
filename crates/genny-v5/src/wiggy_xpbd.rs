@@ -13,8 +13,8 @@
 //! - `GN_Tools` Bone Restore (`k = s^3 * 1600 / m`, implicit `D = 1 + k*h^2`,
 //!   rest-relative damping `v_goal = (target - prev_target) / dt`).
 //! - XPBD edge stretch (`α = stretch^2 * 0.01 * L_0 / h^2`) and 3-color
-//!   rotation-invariant local bend (`θ = atan2(|u×w|, u·w)` signed via hinge axis)
-//!   with implicit angular damping and flap-altitude step clamp.
+//!   rotation-invariant isometric opposite-vertex bend (`|p3 - p2| = d_0`,
+//!   zero-`sqrt` normal-strain fast path) with pressure-scaled compliance.
 //! - Open-ended hydrostatic cone volume preservation (`r = max(V_0 / |V|, 0.05)`)
 //!   with persistent `inflation` accumulator (`0.995` leak per substep).
 //! - `Wiggy Squeeze` outward area-compression bulge.
@@ -32,7 +32,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 use bevy_math::{Vec3, vec3};
 
@@ -143,13 +143,11 @@ struct EdgeConstraint {
 
 #[derive(Clone, Copy, Debug)]
 struct BendHinge {
-    v0: u32,
-    v1: u32,
     v2: u32,
     v3: u32,
+    opp_len: f32,
+    inv_opp_len: f32,
     edge_len: f32,
-    rest_cos: f32,
-    rest_sin: f32,
 }
 
 /// Immutable topology, rest geometry, area weights, 3-color bend hinges, and
@@ -394,7 +392,7 @@ impl WiggyXpbdMesh {
         paired_edges.sort_unstable_by_key(|&(c, e)| (c, e.a, e.b));
         let edges: Vec<EdgeConstraint> = paired_edges.into_iter().map(|(_, e)| e).collect();
 
-        // Build rotation-invariant dihedral hinges storing `(rest_cos, rest_sin)`.
+        // Build rotation-invariant isometric opposite-vertex bend hinges (`|p3 - p2| = d_0`).
         let mut raw_hinges = Vec::with_capacity(edge_dir_map.len());
         for &(v0, v1, v2, opt_v3) in edge_dir_map.values() {
             let Some(v3) = opt_v3 else { continue };
@@ -402,37 +400,24 @@ impl WiggyXpbdMesh {
             let p1 = p4_vec3(rest_pos[v1 as usize]);
             let p2 = p4_vec3(rest_pos[v2 as usize]);
             let p3 = p4_vec3(rest_pos[v3 as usize]);
-            let e = p1 - p0;
-            let e_len = e.length();
-            if e_len <= EPS {
+            let e_len = (p1 - p0).length();
+            let opp_len = (p3 - p2).length();
+            if e_len <= EPS || opp_len <= EPS {
                 continue;
             }
-            let n1 = e.cross(p2 - p0);
-            let n2 = (p3 - p0).cross(e);
-            let l1 = n1.length();
-            let l2 = n2.length();
-            if l1 <= 1.0e-10 || l2 <= 1.0e-10 {
-                continue;
-            }
-            let u = n1 / l1;
-            let w = n2 / l2;
-            let e_hat = e / e_len;
-            let rest_cos = u.dot(w).clamp(-1.0, 1.0);
-            let rest_sin = u.cross(w).dot(e_hat);
+            let (lo, hi) = if v2 < v3 { (v2, v3) } else { (v3, v2) };
             raw_hinges.push(BendHinge {
-                v0,
-                v1,
-                v2,
-                v3,
+                v2: lo,
+                v3: hi,
+                opp_len,
+                inv_opp_len: 1.0 / opp_len,
                 edge_len: e_len,
-                rest_cos,
-                rest_sin,
             });
         }
 
-        // Greedy 3-coloring for rotation-invariant bend hinges, ordered within each
+        // Greedy 3-coloring for isometric bend hinges, ordered within each
         // color into vertex-disjoint sub-waves to break RAW store-forwarding chains.
-        raw_hinges.sort_unstable_by_key(|h| (h.v0, h.v1, h.v2, h.v3));
+        raw_hinges.sort_unstable_by_key(|h| (h.v2, h.v3));
         let mut color_buckets: [Vec<(u32, BendHinge)>; BEND_COLOR_COUNT] =
             [Vec::new(), Vec::new(), Vec::new()];
         let mut vert_color_counts = vec![[0_u16; BEND_COLOR_COUNT]; n];
@@ -441,9 +426,7 @@ impl WiggyXpbdMesh {
             let mut best_c = 0_usize;
             let mut best_cost = u32::MAX;
             for c in 0..BEND_COLOR_COUNT {
-                let cost = vert_color_counts[h.v0 as usize][c] as u32
-                    + vert_color_counts[h.v1 as usize][c] as u32
-                    + vert_color_counts[h.v2 as usize][c] as u32
+                let cost = vert_color_counts[h.v2 as usize][c] as u32
                     + vert_color_counts[h.v3 as usize][c] as u32;
                 if cost < best_cost {
                     best_cost = cost;
@@ -453,16 +436,13 @@ impl WiggyXpbdMesh {
                     }
                 }
             }
-            for v in [h.v0, h.v1, h.v2, h.v3] {
+            for v in [h.v2, h.v3] {
                 vert_color_counts[v as usize][best_c] += 1;
             }
-            let busy = subwave_mask[best_c][h.v0 as usize]
-                | subwave_mask[best_c][h.v1 as usize]
-                | subwave_mask[best_c][h.v2 as usize]
-                | subwave_mask[best_c][h.v3 as usize];
+            let busy = subwave_mask[best_c][h.v2 as usize] | subwave_mask[best_c][h.v3 as usize];
             let sw = (!busy).trailing_zeros().min(63);
             let bit = 1_u64 << sw;
-            for v in [h.v0, h.v1, h.v2, h.v3] {
+            for v in [h.v2, h.v3] {
                 subwave_mask[best_c][v as usize] |= bit;
             }
             color_buckets[best_c].push((sw, h));
@@ -608,7 +588,6 @@ pub struct WiggyXpbdSolver {
     edge_params: Vec<[f32; 4]>,
     cached_edge_alpha_scale: f32,
     cached_mass_kg: f32,
-    bend_lambda: Vec<f32>,
     vol_g: Vec<[f32; 3]>,
     norm: Vec<[f32; 3]>,
     sqz: Vec<[f32; 3]>,
@@ -628,6 +607,10 @@ pub struct WiggyXpbdSolver {
     // Preallocated 1D Sweep-and-Prune (SAP) broadphase arrays (zero alloc).
     sap_order: Vec<u32>,
     sap_x: Vec<f32>,
+    /// Contiguous `[x, y, z, inv_mass]` copy sorted in `sap_order` for L1-resident sweeps.
+    sap_pos: Vec<[f32; 4]>,
+    /// Per-vertex flag (`1` when `|pos - rest| > 0.125 * contact_radius`), for exact SAP pruning.
+    sap_moved: Vec<u8>,
     contacts: Vec<SelfContact>,
     // Cached telemetry / diagnostics.
     current_volume: f32,
@@ -648,6 +631,8 @@ impl WiggyXpbdSolver {
         let max_contacts = (n * 4).max(16);
         let sap_order: Vec<u32> = (0..n as u32).collect();
         let sap_x: Vec<f32> = mesh.rest_pos.iter().map(|p| p[0]).collect();
+        let sap_pos: Vec<[f32; 4]> = mesh.rest_pos.clone();
+        let sap_moved: Vec<u8> = vec![0_u8; n];
 
         let mut solver = Self {
             pos_w: mesh.rest_pos.clone(),
@@ -659,7 +644,6 @@ impl WiggyXpbdSolver {
             edge_params: vec![[0.0; 4]; mesh.edges.len()],
             cached_edge_alpha_scale: -1.0,
             cached_mass_kg: -1.0,
-            bend_lambda: vec![0.0; mesh.bends.len()],
             vol_g: vec![[0.0; 3]; n],
             norm: mesh.rest_norm.iter().map(|r| [r[0], r[1], r[2]]).collect(),
             sqz: vec![[0.0; 3]; n],
@@ -674,6 +658,8 @@ impl WiggyXpbdSolver {
             dents: [DentSlot::default(); DENT_SLOT_COUNT],
             sap_order,
             sap_x,
+            sap_pos,
+            sap_moved,
             contacts: Vec::with_capacity(max_contacts),
             current_volume: mesh.rest_volume,
             cached_max_disp_mm: 0.0,
@@ -1122,7 +1108,6 @@ impl WiggyXpbdSolver {
         let edge_alpha_scale = self.config.stretchiness * self.config.stretchiness * 0.01 / h2;
         let bend_alpha_scale =
             (self.config.bendiness * self.config.bendiness * 0.05) / (h2 * bend_scale);
-        let bend_damp_gamma = (0.04 * self.config.damping).clamp(0.0, 0.5);
         let friction_damp = (-self.config.friction * h * 60.0).exp().clamp(0.0, 1.0);
         let bounce = self.config.bounce;
         let v0 = self.mesh.rest_volume;
@@ -1130,7 +1115,7 @@ impl WiggyXpbdSolver {
         let vol_alpha = if has_volume {
             let scale_ref = v0.powf(4.0 / 3.0) / self.config.mass_kg.max(1.0e-4);
             let h_ratio = 1.0 / (240.0 * h);
-            0.012 * (1.0 / self.config.pressure.max(0.05)) * scale_ref * h_ratio * h_ratio
+            0.0035 * (1.0 / self.config.pressure.max(0.05)) * scale_ref * h_ratio * h_ratio
         } else {
             f32::INFINITY
         };
@@ -1152,9 +1137,13 @@ impl WiggyXpbdSolver {
         self.advance_waves_and_dents(dt);
 
         // Triangle-inequality SAP early-out: every non-excluded pair starts >= 2.25*r apart,
-        // so zero dynamic contacts are possible while every vertex stays within 0.12*r of rest.
-        let safe_r = self.mesh.contact_radius * 0.12;
-        if max_disp_sq > safe_r * safe_r || max_target_speed_sq > 0.0 {
+        // so skip `sort_sap` + self-collision pairs when `max_disp < 0.35 * r` or there are no active movers.
+        let has_active_movers = max_vel_sq > thresh_sq
+            || max_target_speed_sq > thresh_sq
+            || total_acc.length_squared() > thresh_sq
+            || ext_imp.length_squared() > thresh_sq;
+        let safe_r = self.mesh.contact_radius * 0.35;
+        if has_active_movers && max_disp_sq > safe_r * safe_r {
             self.detect_self_contacts_sap();
         } else {
             self.contacts.clear();
@@ -1181,11 +1170,16 @@ impl WiggyXpbdSolver {
         }
 
         let inv_sub = 1.0 / sub_n as f32;
+        let inv_n = 1.0 / n as f32;
         let mut last_vol = self.mesh.rest_volume;
         for sub in 0..sub_n {
             let frac = (sub + 1) as f32 * inv_sub;
 
-            // A. Integrate external forces + GN_Tools Bone Restore + rest-relative damping.
+            // A. Integrate external forces + GN_Tools Bone Restore + rest-relative damping,
+            // fusing centroid accumulation to avoid a separate vertex pass.
+            let mut cx = 0.0_f32;
+            let mut cy = 0.0_f32;
+            let mut cz = 0.0_f32;
             for i in 0..n {
                 let t_raw = input.targets[i];
                 let r = self.mesh.rest_pos[i];
@@ -1210,6 +1204,9 @@ impl WiggyXpbdSolver {
                         (t_end_z - pt[2]) * inv_dt,
                         0.0,
                     ];
+                    cx += tx;
+                    cy += ty;
+                    cz += tz;
                     continue;
                 }
 
@@ -1244,44 +1241,43 @@ impl WiggyXpbdSolver {
                     vz = (vz + (tz - pw[2]) * kh) * inv_d;
                 }
 
+                let nx = pw[0] + vx * h;
+                let ny = pw[1] + vy * h;
+                let nz = pw[2] + vz * h;
                 self.vel[i] = [vx, vy, vz, 0.0];
-                self.pos_w[i] = [pw[0] + vx * h, pw[1] + vy * h, pw[2] + vz * h, w];
+                self.pos_w[i] = [nx, ny, nz, w];
+                cx += nx;
+                cy += ny;
+                cz += nz;
             }
+            let centroid = vec3(cx * inv_n, cy * inv_n, cz * inv_n);
 
-            // Reset per-substep XPBD Lagrange multipliers.
-            self.edge_lambda.fill(0.0);
-            self.bend_lambda.fill(0.0);
-
-            // Compute substep centroid once for volume preservation.
-            let centroid = if has_volume {
-                self.compute_centroid()
-            } else {
-                Vec3::ZERO
-            };
-
-            // B. Substep constraint solver passes: full stretch passes per substep,
-            // 3-color dihedral bend at >=120 Hz (low-frequency curvature mode,
-            // exact compliance scaling), and squeeze + volume preservation.
-            let run_bend_sub = sub_n < 4 || (sub & 1) == 0;
-            let mut vol_lambda = 0.0_f32;
+            // B. Substep constraint solver:
+            // - Edge stretch runs `solver_passes` times (first pass overwrites `edge_lambda`,
+            //   so zeroing `edge_lambda` beforehand is unnecessary).
+            // - 3-color dihedral bend, external colliders, and fused squeeze + volume pressure
+            //   run at most once per substep (zero redundant passes inside the edge loop).
             for pass in 0..pass_n {
                 self.solve_edges(pass == 0);
-                if pass == 0 && run_bend_sub {
-                    let b_scale = if sub_n >= 4 { 0.25 } else { 1.0 };
-                    self.solve_bends_3color(bend_alpha_scale * b_scale, bend_damp_gamma);
-                }
-                if has_colliders {
-                    self.solve_external_colliders(input.colliders, h, friction_damp, bounce);
-                }
-                if has_volume && pass == pass_n - 1 {
-                    if has_squeeze && (sub == sub_n - 1 || has_colliders) {
-                        self.apply_squeeze_bulge();
-                    }
-                    last_vol = self.solve_volume_pressure(centroid, vol_alpha, &mut vol_lambda, true);
-                }
                 if has_self_contacts {
                     self.solve_self_contact_positions();
                 }
+            }
+            let run_bend_sub = sub_n < 4 || (sub & 1) == 0;
+            if run_bend_sub {
+                let b_scale = if sub_n >= 4 { 0.25 } else { 1.0 };
+                self.solve_bends_3color(bend_alpha_scale * b_scale);
+            }
+            if has_colliders {
+                self.solve_external_colliders(input.colliders, h, friction_damp, bounce);
+            }
+            if has_volume && (sub + 1 < sub_n || self.config.smoothing_passes == 0) {
+                last_vol = self.solve_volume_and_squeeze(
+                    centroid,
+                    vol_alpha,
+                    true,
+                    has_squeeze && sub == sub_n - 1,
+                );
             }
 
             // C. Derive post-constraint velocities & apply energy-free self-collision impulse.
@@ -1311,9 +1307,15 @@ impl WiggyXpbdSolver {
             self.enforce_max_distance_leash(input.targets, frac, max_dist, bounce, max_reach_sq);
         }
 
-        // F. Delta-only Wiggy Corrective Smooth (preserves sharp rest anatomy!).
+        // F. Delta-only Wiggy Corrective Smooth (preserves sharp rest anatomy!),
+        // followed by the final substep's squeeze + volume projection so smoothing
+        // never introduces post-solve volume drift.
         if self.config.smoothing_passes > 0 {
             self.apply_corrective_smooth(input.targets);
+            if has_volume {
+                let centroid = self.compute_centroid();
+                last_vol = self.solve_volume_and_squeeze(centroid, vol_alpha, true, has_squeeze);
+            }
         }
 
         // Refresh previous-frame targets, cached disp, volume, and AABB telemetry.
@@ -1431,171 +1433,51 @@ impl WiggyXpbdSolver {
         }
     }
 
+    /// 3-color rotation-invariant isometric opposite-vertex bend solver (`|p3 - p2| = d_0`),
+    /// using the exact zero-`sqrt` normal-strain fast path and touching only 2 vertices per hinge.
     #[inline]
-    fn solve_bends_3color(&mut self, alpha_scale: f32, damp_gamma: f32) {
+    fn solve_bends_3color(&mut self, alpha_scale: f32) {
         let pos_w = &mut self.pos_w;
-        let prev_p = &self.prev_p;
-        let lambdas = &mut self.bend_lambda;
-        let one_plus_g = 1.0 + damp_gamma;
-
         for color in 0..BEND_COLOR_COUNT {
             let start = self.mesh.bend_color_bounds[color];
             let end = self.mesh.bend_color_bounds[color + 1];
             let hinges = &self.mesh.bends[start..end];
-            let lams = &mut lambdas[start..end];
-            for (h, lambda) in hinges.iter().zip(lams.iter_mut()) {
-                let i0 = h.v0 as usize;
-                let i1 = h.v1 as usize;
-                let i2 = h.v2 as usize;
-                let i3 = h.v3 as usize;
-                let p0 = pos_w[i0];
-                let p1 = pos_w[i1];
-                let p2 = pos_w[i2];
-                let p3 = pos_w[i3];
-                let w0 = p0[3];
-                let w1 = p1[3];
-                let w2 = p2[3];
-                let w3 = p3[3];
-                if w0 + w1 + w2 + w3 == 0.0 {
+            for h in hinges {
+                let ia = h.v2 as usize;
+                let ib = h.v3 as usize;
+                let pa = pos_w[ia];
+                let pb = pos_w[ib];
+                let wa = pa[3];
+                let wb = pb[3];
+                let w_sum = wa + wb;
+                if w_sum == 0.0 {
                     continue;
                 }
-
-                let ex = p1[0] - p0[0];
-                let ey = p1[1] - p0[1];
-                let ez = p1[2] - p0[2];
-                let e_sq = ex * ex + ey * ey + ez * ez;
-                if e_sq <= 1.0e-14 {
-                    continue;
-                }
-                let e_len = e_sq.sqrt();
-                let inv_e = 1.0 / e_len;
-                let ehx = ex * inv_e;
-                let ehy = ey * inv_e;
-                let ehz = ez * inv_e;
-
-                let ax = p2[0] - p0[0];
-                let ay = p2[1] - p0[1];
-                let az = p2[2] - p0[2];
-                let bx = p3[0] - p0[0];
-                let by = p3[1] - p0[1];
-                let bz = p3[2] - p0[2];
-
-                // n1 = e × a, n2 = b × e (both point +normal when flat).
-                let n1x = ey * az - ez * ay;
-                let n1y = ez * ax - ex * az;
-                let n1z = ex * ay - ey * ax;
-                let n2x = by * ez - bz * ey;
-                let n2y = bz * ex - bx * ez;
-                let n2z = bx * ey - by * ex;
-
-                let l1_sq = n1x * n1x + n1y * n1y + n1z * n1z;
-                let l2_sq = n2x * n2x + n2y * n2y + n2z * n2z;
-                if l1_sq <= 1.0e-20 || l2_sq <= 1.0e-20 {
-                    continue;
-                }
-                let inv_l1 = 1.0 / l1_sq.sqrt();
-                let inv_l2 = 1.0 / l2_sq.sqrt();
-                let ux = n1x * inv_l1;
-                let uy = n1y * inv_l1;
-                let uz = n1z * inv_l1;
-                let wx = n2x * inv_l2;
-                let wy = n2y * inv_l2;
-                let wz = n2z * inv_l2;
-
-                let cos_t = (ux * wx + uy * wy + uz * wz).clamp(-1.0, 1.0);
-                let sin_t = (uy * wz - uz * wy) * ehx
-                    + (uz * wx - ux * wz) * ehy
-                    + (ux * wy - uy * wx) * ehz;
-                let ds = sin_t * h.rest_cos - cos_t * h.rest_sin;
-                let dc = cos_t * h.rest_cos + sin_t * h.rest_sin;
-                let c = if dc > 0.85 {
-                    ds * (1.0 + ds * ds * (1.0 / 6.0))
+                let dx = pb[0] - pa[0];
+                let dy = pb[1] - pa[1];
+                let dz = pb[2] - pa[2];
+                let len_sq = dx * dx + dy * dy + dz * dz;
+                let l0 = h.opp_len;
+                let l0_sq = l0 * l0;
+                let inv_denom = 1.0 / (w_sum + alpha_scale * h.edge_len);
+                let s = if len_sq >= 0.45 * l0_sq && len_sq <= 1.70 * l0_sq {
+                    let inv_l0 = h.inv_opp_len;
+                    ((l0_sq - len_sq) * (0.5 * inv_l0) * inv_denom) * inv_l0
+                } else if len_sq > 1.0e-16 {
+                    let len = len_sq.sqrt();
+                    ((l0 - len) * inv_denom) / len
                 } else {
-                    fast_atan2(ds, dc)
+                    0.0
                 };
-                if c.abs() < 1.0e-5 {
-                    continue;
-                }
-
-                let inv_la = -e_len * inv_l1;
-                let inv_lb = -e_len * inv_l2;
-                let g2x = ux * inv_la;
-                let g2y = uy * inv_la;
-                let g2z = uz * inv_la;
-                let g3x = wx * inv_lb;
-                let g3y = wy * inv_lb;
-                let g3z = wz * inv_lb;
-
-                let s2 = (ax * ehx + ay * ehy + az * ehz) * inv_e;
-                let s3 = (bx * ehx + by * ehy + bz * ehz) * inv_e;
-                let om2 = 1.0 - s2;
-                let om3 = 1.0 - s3;
-                let g1x = -s2 * g2x - s3 * g3x;
-                let g1y = -s2 * g2y - s3 * g3y;
-                let g1z = -s2 * g2z - s3 * g3z;
-                let g0x = -om2 * g2x - om3 * g3x;
-                let g0y = -om2 * g2y - om3 * g3y;
-                let g0z = -om2 * g2z - om3 * g3z;
-
-                let g0_sq = g0x * g0x + g0y * g0y + g0z * g0z;
-                let g1_sq = g1x * g1x + g1y * g1y + g1z * g1z;
-                let g2_sq = g2x * g2x + g2y * g2y + g2z * g2z;
-                let g3_sq = g3x * g3x + g3y * g3y + g3z * g3z;
-                let sum_wg2 = w0 * g0_sq + w1 * g1_sq + w2 * g2_sq + w3 * g3_sq;
-                if sum_wg2 <= 1.0e-12 {
-                    continue;
-                }
-
-                let q0 = prev_p[i0];
-                let q1 = prev_p[i1];
-                let q2 = prev_p[i2];
-                let q3 = prev_p[i3];
-                let c_dot = damp_gamma
-                    * (g0x * (p0[0] - q0[0])
-                        + g0y * (p0[1] - q0[1])
-                        + g0z * (p0[2] - q0[2])
-                        + g1x * (p1[0] - q1[0])
-                        + g1y * (p1[1] - q1[1])
-                        + g1z * (p1[2] - q1[2])
-                        + g2x * (p2[0] - q2[0])
-                        + g2y * (p2[1] - q2[1])
-                        + g2z * (p2[2] - q2[2])
-                        + g3x * (p3[0] - q3[0])
-                        + g3y * (p3[1] - q3[1])
-                        + g3z * (p3[2] - q3[2]));
-
-                let alpha = alpha_scale * h.edge_len;
-                let mut dl = (-c - alpha * *lambda - c_dot) / (one_plus_g * sum_wg2 + alpha);
-
-                // Squared step clamp check (0 sqrts in common unclamped path!).
-                let max_wg2 = (w0 * w0 * g0_sq)
-                    .max(w1 * w1 * g1_sq)
-                    .max(w2 * w2 * g2_sq)
-                    .max(w3 * w3 * g3_sq);
-                let min_l_sq = l1_sq.min(l2_sq) * (inv_e * inv_e);
-                let rhs = 0.0625 * min_l_sq;
-                if dl * dl * max_wg2 > rhs && max_wg2 > 1.0e-18 {
-                    let lim = (rhs / max_wg2).sqrt();
-                    dl = dl.clamp(-lim, lim);
-                }
-
-                *lambda += dl;
-                let s0 = dl * w0;
-                let s1 = dl * w1;
-                let s2w = dl * w2;
-                let s3w = dl * w3;
-                pos_w[i0][0] = p0[0] + g0x * s0;
-                pos_w[i0][1] = p0[1] + g0y * s0;
-                pos_w[i0][2] = p0[2] + g0z * s0;
-                pos_w[i1][0] = p1[0] + g1x * s1;
-                pos_w[i1][1] = p1[1] + g1y * s1;
-                pos_w[i1][2] = p1[2] + g1z * s1;
-                pos_w[i2][0] = p2[0] + g2x * s2w;
-                pos_w[i2][1] = p2[1] + g2y * s2w;
-                pos_w[i2][2] = p2[2] + g2z * s2w;
-                pos_w[i3][0] = p3[0] + g3x * s3w;
-                pos_w[i3][1] = p3[1] + g3y * s3w;
-                pos_w[i3][2] = p3[2] + g3z * s3w;
+                let cx = dx * s;
+                let cy = dy * s;
+                let cz = dz * s;
+                pos_w[ia][0] = pa[0] - cx * wa;
+                pos_w[ia][1] = pa[1] - cy * wa;
+                pos_w[ia][2] = pa[2] - cz * wa;
+                pos_w[ib][0] = pb[0] + cx * wb;
+                pos_w[ib][1] = pb[1] + cy * wb;
+                pos_w[ib][2] = pb[2] + cz * wb;
             }
         }
     }
@@ -1645,114 +1527,139 @@ impl WiggyXpbdSolver {
         vol * (1.0 / 6.0) * self.mesh.volume_sign
     }
 
-    /// `Wiggy Squeeze`: measures per-face area compression `A_now / A_rest` and
-    /// redistributes compressed area smoothly outward along local normals.
-    fn apply_squeeze_bulge(&mut self) {
-        let n = self.mesh.vertex_count;
-        if n == 0 || self.mesh.triangles.is_empty() {
-            return;
-        }
-        self.sqz.fill([0.0; 3]);
-        let strength = self.config.squeeze_strength;
-        let v_sign = self.mesh.volume_sign;
-
-        for (ti, &[i0, i1, i2]) in self.mesh.triangles.iter().enumerate() {
-            let a_rest = self.mesh.tri_rest_area[ti];
-            if a_rest <= 1.0e-12 {
-                continue;
-            }
-            let p0 = self.pos_w[i0 as usize];
-            let p1 = self.pos_w[i1 as usize];
-            let p2 = self.pos_w[i2 as usize];
-            let bx = p1[0] - p0[0];
-            let by = p1[1] - p0[1];
-            let bz = p1[2] - p0[2];
-            let ex = p2[0] - p0[0];
-            let ey = p2[1] - p0[1];
-            let ez = p2[2] - p0[2];
-            let nx = (by * ez - bz * ey) * v_sign;
-            let ny = (bz * ex - bx * ez) * v_sign;
-            let nz = (bx * ey - by * ex) * v_sign;
-            let area2 = (nx * nx + ny * ny + nz * nz).sqrt();
-            let ratio = ((0.5 * area2) / a_rest).clamp(0.2, 4.0);
-            if ratio < 1.0 && area2 > 1.0e-10 {
-                let mag = (1.0 - ratio).min(0.65) * strength * a_rest.sqrt() * 0.045 / area2;
-                let ox = nx * mag;
-                let oy = ny * mag;
-                let oz = nz * mag;
-                for idx in [i0 as usize, i1 as usize, i2 as usize] {
-                    self.sqz[idx][0] += ox;
-                    self.sqz[idx][1] += oy;
-                    self.sqz[idx][2] += oz;
-                }
-            }
-        }
-
-        let max_bulge = self.config.max_distance_m * 0.15;
-        let max_bulge_sq = max_bulge * max_bulge;
-        for (pw, s) in self.pos_w.iter_mut().zip(&self.sqz) {
-            if pw[3] == 0.0 {
-                continue;
-            }
-            let sq = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-            if sq > 0.0 {
-                let scale = if sq > max_bulge_sq {
-                    max_bulge / sq.sqrt()
-                } else {
-                    1.0
-                };
-                pw[0] += s[0] * scale;
-                pw[1] += s[1] * scale;
-                pw[2] += s[2] * scale;
-            }
-        }
-    }
-
+    /// Fused `Wiggy Squeeze` + open-ended hydrostatic volume preservation in a single
+    /// triangle pass and single vertex pass. Skips `vol_g.fill` / `sqz.fill` when
+    /// `pressure <= 1e-4`, and skips `sqrt` on every uncompressed triangle.
     #[inline]
-    fn solve_volume_pressure(
+    fn solve_volume_and_squeeze(
         &mut self,
         centroid: Vec3,
         vol_alpha: f32,
-        vol_lambda: &mut f32,
         update_inflation: bool,
+        do_squeeze: bool,
     ) -> f32 {
         let v0 = self.mesh.rest_volume;
-        if self.mesh.vertex_count == 0 || v0 <= MIN_ABS_VOL || !vol_alpha.is_finite() {
+        if self.mesh.vertex_count == 0
+            || self.config.pressure <= 1.0e-4
+            || v0 <= MIN_ABS_VOL
+            || !vol_alpha.is_finite()
+        {
             return v0;
         }
         self.vol_g.fill([0.0; 3]);
-        let v_sign = self.mesh.volume_sign * (1.0 / 6.0);
+        if do_squeeze {
+            self.sqz.fill([0.0; 3]);
+        }
+        let v_scale = self.mesh.volume_sign * (1.0 / 6.0);
+        let sqz_strength = self.config.squeeze_strength;
         let mut vol_acc = 0.0_f32;
         let cx = centroid.x;
         let cy = centroid.y;
         let cz = centroid.z;
 
-        for &[i0, i1, i2] in &self.mesh.triangles {
+        for (ti, &[i0, i1, i2]) in self.mesh.triangles.iter().enumerate() {
             let i0 = i0 as usize;
             let i1 = i1 as usize;
             let i2 = i2 as usize;
             let p0 = self.pos_w[i0];
             let p1 = self.pos_w[i1];
             let p2 = self.pos_w[i2];
-            let bx = p1[0] - p0[0];
-            let by = p1[1] - p0[1];
-            let bz = p1[2] - p0[2];
-            let ex = p2[0] - p0[0];
-            let ey = p2[1] - p0[1];
-            let ez = p2[2] - p0[2];
-            let gx = (by * ez - bz * ey) * v_sign;
-            let gy = (bz * ex - bx * ez) * v_sign;
-            let gz = (bx * ey - by * ex) * v_sign;
-            vol_acc += (p0[0] - cx) * gx + (p0[1] - cy) * gy + (p0[2] - cz) * gz;
-            self.vol_g[i0][0] += gx;
-            self.vol_g[i0][1] += gy;
-            self.vol_g[i0][2] += gz;
-            self.vol_g[i1][0] += gx;
-            self.vol_g[i1][1] += gy;
-            self.vol_g[i1][2] += gz;
-            self.vol_g[i2][0] += gx;
-            self.vol_g[i2][1] += gy;
-            self.vol_g[i2][2] += gz;
+            // Exact cone-volume vertex Jacobians w.r.t. fixed centroid `c`:
+            // g0 = (r1 x r2)/6, g1 = (r2 x r0)/6, g2 = (r0 x r1)/6;
+            // exact on both closed shells and open pelvic ROI patches.
+            let r0x = p0[0] - cx;
+            let r0y = p0[1] - cy;
+            let r0z = p0[2] - cz;
+            let r1x = p1[0] - cx;
+            let r1y = p1[1] - cy;
+            let r1z = p1[2] - cz;
+            let r2x = p2[0] - cx;
+            let r2y = p2[1] - cy;
+            let r2z = p2[2] - cz;
+
+            let g0x = (r1y * r2z - r1z * r2y) * v_scale;
+            let g0y = (r1z * r2x - r1x * r2z) * v_scale;
+            let g0z = (r1x * r2y - r1y * r2x) * v_scale;
+            let g1x = (r2y * r0z - r2z * r0y) * v_scale;
+            let g1y = (r2z * r0x - r2x * r0z) * v_scale;
+            let g1z = (r2x * r0y - r2y * r0x) * v_scale;
+            let g2x = (r0y * r1z - r0z * r1y) * v_scale;
+            let g2y = (r0z * r1x - r0x * r1z) * v_scale;
+            let g2z = (r0x * r1y - r0y * r1x) * v_scale;
+
+            vol_acc += r0x * g0x + r0y * g0y + r0z * g0z;
+            self.vol_g[i0][0] += g0x;
+            self.vol_g[i0][1] += g0y;
+            self.vol_g[i0][2] += g0z;
+            self.vol_g[i1][0] += g1x;
+            self.vol_g[i1][1] += g1y;
+            self.vol_g[i1][2] += g1z;
+            self.vol_g[i2][0] += g2x;
+            self.vol_g[i2][1] += g2y;
+            self.vol_g[i2][2] += g2z;
+
+            if do_squeeze {
+                // `g0 + g1 + g2 == ((p1 - p0) x (p2 - p0)) * v_sign / 6`.
+                let nx = (g0x + g1x + g2x) * 6.0;
+                let ny = (g0y + g1y + g2y) * 6.0;
+                let nz = (g0z + g1z + g2z) * 6.0;
+                let a_rest = self.mesh.tri_rest_area[ti];
+                let area2_sq = nx * nx + ny * ny + nz * nz;
+                // Only take `sqrt` on compressed triangles (`0.5 * area2 < a_rest`).
+                if a_rest > 1.0e-12 && area2_sq < 4.0 * a_rest * a_rest && area2_sq > 1.0e-20 {
+                    let area2 = area2_sq.sqrt();
+                    let ratio = ((0.5 * area2) / a_rest).max(0.2);
+                    let mag = (1.0 - ratio).min(0.65) * sqz_strength * a_rest.sqrt() * 0.045 / area2;
+                    let ox = nx * mag;
+                    let oy = ny * mag;
+                    let oz = nz * mag;
+                    self.sqz[i0][0] += ox;
+                    self.sqz[i0][1] += oy;
+                    self.sqz[i0][2] += oz;
+                    self.sqz[i1][0] += ox;
+                    self.sqz[i1][1] += oy;
+                    self.sqz[i1][2] += oz;
+                    self.sqz[i2][0] += ox;
+                    self.sqz[i2][1] += oy;
+                    self.sqz[i2][2] += oz;
+                }
+            }
+        }
+
+        let mut sum_wg2 = 0.0_f32;
+        if do_squeeze {
+            let max_bulge = self.config.max_distance_m * 0.15;
+            let max_bulge_sq = max_bulge * max_bulge;
+            let mut d_vol = 0.0_f32;
+            for ((pw, g), s) in self.pos_w.iter_mut().zip(&self.vol_g).zip(&self.sqz) {
+                let w = pw[3];
+                if w > 0.0 {
+                    let sq = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                    if sq > 0.0 {
+                        let scale = if sq > max_bulge_sq {
+                            max_bulge / sq.sqrt()
+                        } else {
+                            1.0
+                        };
+                        let sx = s[0] * scale;
+                        let sy = s[1] * scale;
+                        let sz = s[2] * scale;
+                        pw[0] += sx;
+                        pw[1] += sy;
+                        pw[2] += sz;
+                        d_vol += sx * g[0] + sy * g[1] + sz * g[2];
+                    }
+                    sum_wg2 += w * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+                }
+            }
+            vol_acc += d_vol;
+        } else {
+            for (pw, g) in self.pos_w.iter().zip(&self.vol_g) {
+                let w = pw[3];
+                if w > 0.0 {
+                    sum_wg2 += w * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+                }
+            }
         }
 
         // Open-ended hydrostatic pressure ratio `r` + persistent `inflation` accumulator.
@@ -1763,20 +1670,12 @@ impl WiggyXpbdSolver {
                 (self.inflation * INFLATION_LEAK_PER_SUBSTEP + deficit * 0.04).clamp(0.0, 1.5);
         }
 
-        let mut sum_wg2 = 0.0_f32;
-        for (pw, g) in self.pos_w.iter().zip(&self.vol_g) {
-            let w = pw[3];
-            if w > 0.0 {
-                sum_wg2 += w * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
-            }
-        }
         if sum_wg2 <= 1.0e-18 {
             return vol_acc;
         }
         let boost = (r.min(4.0) - 1.0).max(0.0) * 0.002 * self.inflation;
         let c = (vol_acc - v0) - v0 * boost;
-        let dl = (-c - vol_alpha * *vol_lambda) / (sum_wg2 + vol_alpha);
-        *vol_lambda += dl;
+        let dl = -c / (sum_wg2 + vol_alpha);
         for (pw, g) in self.pos_w.iter_mut().zip(&self.vol_g) {
             let sw = dl * pw[3];
             if sw != 0.0 {
@@ -1806,15 +1705,36 @@ impl WiggyXpbdSolver {
             self.sap_order[j] = idx;
         }
         for (k, &idx) in self.sap_order.iter().enumerate() {
-            self.sap_x[k] = self.pos_w[idx as usize][0];
+            let p = self.pos_w[idx as usize];
+            self.sap_x[k] = p[0];
+            self.sap_pos[k] = p;
         }
     }
 
-    /// Temporally coherent 1D Sweep-and-Prune self-collision broadphase (0 alloc).
+    /// Temporally coherent 1D Sweep-and-Prune self-collision broadphase (0 alloc,
+    /// linear L1-resident `sap_pos` scan with exact triangle-inequality moved-vertex filter:
+    /// two unmoved non-rest-overlap vertices remain `>= 2.0 * contact_radius` apart).
     fn detect_self_contacts_sap(&mut self) {
         self.contacts.clear();
         let n = self.mesh.vertex_count;
         if n < 4 {
+            return;
+        }
+        let move_thresh = self.mesh.contact_radius * 0.125;
+        let move_thresh_sq = move_thresh * move_thresh;
+        let mut any_moved = false;
+        let rest_pos = &self.mesh.rest_pos;
+        for i in 0..n {
+            let p = self.pos_w[i];
+            let r = rest_pos[i];
+            let dx = p[0] - r[0];
+            let dy = p[1] - r[1];
+            let dz = p[2] - r[2];
+            let m = dx * dx + dy * dy + dz * dz > move_thresh_sq;
+            self.sap_moved[i] = m as u8;
+            any_moved |= m;
+        }
+        if !any_moved {
             return;
         }
         self.sort_sap();
@@ -1822,27 +1742,38 @@ impl WiggyXpbdSolver {
         let min_dist = self.mesh.contact_radius * 2.0;
         let min_dist_sq = min_dist * min_dist;
         let rest_in = &self.mesh.sb_rest_in;
+        let sap_order = &self.sap_order;
+        let sap_pos = &self.sap_pos;
+        let sap_x = &self.sap_x;
+        let sap_moved = &self.sap_moved;
 
         for a_k in 0..n {
+            let ia = sap_order[a_k] as usize;
+            if sap_moved[ia] == 0 || rest_in[ia] {
+                continue;
+            }
             if self.contacts.len() >= max_contacts {
                 break;
             }
-            let ia = self.sap_order[a_k] as usize;
-            if rest_in[ia] {
-                continue;
+            let pa = sap_pos[a_k];
+            let x_lo = pa[0] - min_dist;
+            let x_hi = pa[0] + min_dist;
+            // Walk backward to the start of `[x_lo, x_hi]` (short L1 scan for localized movers).
+            let mut b_start = a_k;
+            while b_start > 0 && sap_x[b_start - 1] >= x_lo {
+                b_start -= 1;
             }
-            let pa = self.pos_w[ia];
-            let x_limit = pa[0] + min_dist;
-            for b_k in (a_k + 1)..n {
-                if self.sap_x[b_k] > x_limit {
+            for b_k in b_start..n {
+                let pb = sap_pos[b_k];
+                if pb[0] > x_hi {
                     break;
                 }
-                let ib = self.sap_order[b_k] as usize;
-                if rest_in[ib] {
+                if b_k == a_k {
                     continue;
                 }
-                let pb = self.pos_w[ib];
-                if pa[3] == 0.0 && pb[3] == 0.0 {
+                let ib = sap_order[b_k] as usize;
+                // Deduplicate pairs where both endpoints moved.
+                if sap_moved[ib] != 0 && ib <= ia {
                     continue;
                 }
                 let ry = pb[1] - pa[1];
@@ -1856,6 +1787,9 @@ impl WiggyXpbdSolver {
                 let rx = pb[0] - pa[0];
                 let d_sq = rx * rx + ry * ry + rz * rz;
                 if d_sq >= min_dist_sq || d_sq <= 1.0e-14 {
+                    continue;
+                }
+                if rest_in[ib] || (pa[3] == 0.0 && pb[3] == 0.0) {
                     continue;
                 }
                 let (lo, hi) = if ia < ib {
@@ -2358,10 +2292,48 @@ impl WiggyXpbdSolver {
             }
             return;
         }
-        if has_ripple || has_wave_u {
-            self.recompute_normals();
+        // Hoist per-slot ripple wave value & inverse squared radii outside the vertex loop.
+        let mut ripple_pre = [(Vec3::ZERO, 0.0_f32, 0.0_f32, 0.0_f32); RIPPLE_SLOT_COUNT];
+        let mut n_ripples = 0_usize;
+        if has_ripple {
+            for slot in &self.ripples {
+                if slot.active {
+                    let wv = slot.wave_value();
+                    if wv.abs() > 1.0e-6 {
+                        let r2 = slot.radius * slot.radius;
+                        ripple_pre[n_ripples] = (slot.center, wv, 1.0 / r2, r2 * 9.0);
+                        n_ripples += 1;
+                    }
+                }
+            }
         }
         let inv_relax = 1.0 / self.config.relax_time_s.max(0.05);
+        let mut dent_pre = [(Vec3::ZERO, Vec3::Y, 0.0_f32, 0.0_f32, 0.0_f32); DENT_SLOT_COUNT];
+        let mut n_dents = 0_usize;
+        if has_dent {
+            for slot in &self.dents {
+                if slot.active {
+                    let amp = slot.depth * (-slot.age_s * inv_relax).exp();
+                    if amp > 1.0e-6 {
+                        let r2 = slot.radius * slot.radius;
+                        dent_pre[n_dents] = (slot.center, slot.normal, amp, 1.0 / r2, r2 * 9.0);
+                        n_dents += 1;
+                    }
+                }
+            }
+        }
+        if n_ripples == 0 && n_dents == 0 && !has_wave_u {
+            for (dst, src) in out_positions.iter_mut().zip(&self.pos_w) {
+                *dst = vec3(src[0], src[1], src[2]);
+            }
+            return;
+        }
+        // Only recompute full-mesh normals when a global membrane wave is active;
+        // localized ripples displace smoothly along pre-normalized rest normals.
+        if has_wave_u {
+            self.recompute_normals();
+        }
+        let rest_norm = &self.mesh.rest_norm;
 
         for i in 0..self.mesh.vertex_count {
             let pw = self.pos_w[i];
@@ -2370,44 +2342,39 @@ impl WiggyXpbdSolver {
             let mut oz = pw[2];
             if pw[3] > 0.0 {
                 let mut normal_disp = if has_wave_u { self.wave_u[i] } else { 0.0 };
-                if has_ripple {
-                    for slot in &self.ripples {
-                        if !slot.active {
-                            continue;
-                        }
-                        let dx = ox - slot.center.x;
-                        let dy = oy - slot.center.y;
-                        let dz = oz - slot.center.z;
-                        let r2 = slot.radius * slot.radius;
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 < r2 * 9.0 {
-                            normal_disp += slot.wave_value() * (-d2 / r2).exp();
-                        }
+                for &(center, wv, inv_r2, max_d2) in &ripple_pre[..n_ripples] {
+                    let dx = ox - center.x;
+                    let dy = oy - center.y;
+                    let dz = oz - center.z;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < max_d2 {
+                        normal_disp += wv * (-d2 * inv_r2).exp();
                     }
                 }
-                let nm = self.norm[i];
-                ox += nm[0] * normal_disp;
-                oy += nm[1] * normal_disp;
-                oz += nm[2] * normal_disp;
+                if normal_disp != 0.0 {
+                    if has_wave_u {
+                        let nm = self.norm[i];
+                        ox += nm[0] * normal_disp;
+                        oy += nm[1] * normal_disp;
+                        oz += nm[2] * normal_disp;
+                    } else {
+                        let nm = rest_norm[i];
+                        ox += nm[0] * normal_disp;
+                        oy += nm[1] * normal_disp;
+                        oz += nm[2] * normal_disp;
+                    }
+                }
 
-                if has_dent {
-                    for slot in &self.dents {
-                        if !slot.active {
-                            continue;
-                        }
-                        let dx = ox - slot.center.x;
-                        let dy = oy - slot.center.y;
-                        let dz = oz - slot.center.z;
-                        let r2 = slot.radius * slot.radius;
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 < r2 * 9.0 {
-                            let d_val = slot.depth
-                                * (-slot.age_s * inv_relax).exp()
-                                * (-d2 / r2).exp();
-                            ox += slot.normal.x * d_val;
-                            oy += slot.normal.y * d_val;
-                            oz += slot.normal.z * d_val;
-                        }
+                for &(center, normal, amp, inv_r2, max_d2) in &dent_pre[..n_dents] {
+                    let dx = ox - center.x;
+                    let dy = oy - center.y;
+                    let dz = oz - center.z;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 < max_d2 {
+                        let d_val = amp * (-d2 * inv_r2).exp();
+                        ox += normal.x * d_val;
+                        oy += normal.y * d_val;
+                        oz += normal.z * d_val;
                     }
                 }
             }
@@ -2799,28 +2766,6 @@ fn spatial_hash(ix: i32, iy: i32, iz: i32) -> usize {
     ((ix as u32).wrapping_mul(73_856_093)
         ^ (iy as u32).wrapping_mul(19_349_663)
         ^ (iz as u32).wrapping_mul(83_492_791)) as usize
-}
-
-/// Fast branch-minimal `atan2(y, x)` approximation (`< 0.00025 rad` max error).
-#[inline]
-fn fast_atan2(y: f32, x: f32) -> f32 {
-    let ax = x.abs();
-    let ay = y.abs();
-    let max_a = ax.max(ay);
-    if max_a <= 1.0e-12 {
-        return 0.0;
-    }
-    let min_a = ax.min(ay);
-    let a = min_a / max_a;
-    let s = a * a;
-    let mut r = ((-0.046_496_474_f32 * s + 0.159_314_22) * s - 0.327_622_76) * s * a + a;
-    if ay > ax {
-        r = core::f32::consts::FRAC_PI_2 - r;
-    }
-    if x < 0.0 {
-        r = PI - r;
-    }
-    if y < 0.0 { -r } else { r }
 }
 
 fn build_rest_overlap_table(
