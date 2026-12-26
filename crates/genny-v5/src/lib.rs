@@ -29,6 +29,7 @@ pub mod pelvic_live;
 pub mod pelvic_micro_rig;
 pub mod pelvic_sculpt;
 pub mod pelvic_shading;
+pub mod pelvic_subsurface;
 pub mod pelvis_qa;
 pub mod presets;
 pub mod retarget;
@@ -96,15 +97,22 @@ pub use pelvic_micro_rig::{
 };
 pub use pelvic_shading::{
     CavityAoGraph, DEFAULT_MATSYNTH_PELVIC_ATLAS_SIZE, DualLobeGgxSample, EPIDERMAL_F0,
-    MAX_CAVITY_AO, MUCOSA_CLEARCOAT_F0, MatsynthPelvicAtlas, MatsynthPelvicSample,
-    PelvicFragmentInput, PelvicLightRig, PelvicMicroNormalParams, PelvicMicroZone,
-    PelvicShadeBreakdown, PelvicZonalMaterial, aces_filmic_tonemap_exposed,
-    aces_filmic_tonemap_rgb, blend_collar_host_normals, blend_pelvic_zonal_material,
-    classify_pelvic_micro_zone, compute_cavity_ao, eval_dual_lobe_ggx, grade_pelvic_chromophores,
+    GlandularWetnessField, HARTS_LINE_DEFAULT_WIDTH_M, HARTS_LINE_MAX_WIDTH_M,
+    HARTS_LINE_MIN_WIDTH_M, HartsLineOpticalSample, MAX_CAVITY_AO, MUCOSA_CLEARCOAT_F0,
+    MatsynthPelvicAtlas, MatsynthPelvicSample, PelvicFragmentInput, PelvicLightRig,
+    PelvicMicroNormalParams, PelvicMicroZone, PelvicShadeBreakdown, PelvicZonalMaterial,
+    aces_filmic_tonemap_exposed, aces_filmic_tonemap_rgb, blend_collar_host_normals,
+    blend_pelvic_zonal_material, classify_pelvic_micro_zone, compute_cavity_ao,
+    eval_dual_lobe_ggx, eval_harts_line_step, grade_pelvic_chromophores,
     grade_pelvic_chromophores_from_base, modulate_cavity_live_into, multi_bounce_crease_ao_rgb,
     perturb_dorsal_vein_normal, perturb_pelvic_micro_normal, perturb_pelvic_micro_normal_filtered,
     shade_pelvic_barycentric, shade_pelvic_barycentric_filtered,
     shade_pelvic_barycentric_matsynth, shade_pelvic_fragment, shade_pelvic_fragment_detailed,
+};
+pub use pelvic_subsurface::{
+    MAX_SUBSURFACE_ROI_VERTS, OrganPrimitive, OrganPrimitiveShape, PhysiAnatomyParams,
+    PhysiCompartmentDrive, SubsurfaceOrganKind, SubsurfaceOrganSolver, SubsurfaceTelemetry,
+    VESTIBULAR_BULB_MAX_KPA, VESTIBULAR_BULB_REST_KPA,
 };
 pub use pelvis_qa::{
     PelvicFidelityReport, PelvicQaReport, evaluate_pelvis_fidelity, evaluate_pelvis_qa,

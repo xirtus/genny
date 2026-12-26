@@ -365,10 +365,11 @@ impl CavityAoGraph {
             h_curv_1
         };
         let h_curv = h_curv_1.max(0.0) * 0.45 + h_curv_2.max(0.0) * 0.55;
-        // Subsurface-aware onset: gentle 1–3 mm skin contours stay clean, warm skin
-        // instead of painting dark-brown outlines; only true anatomical sulci & deep
-        // occluded cavities accumulate strong Crease AO.
-        let occ_curv = smoothstep(0.018, 0.115, h_curv);
+        // Subsurface-aware onset (`0.032` smoothstep knee): gentle 1–3 mm perineal quad
+        // ripples stay clean, warm skin with zero dark corduroy banding while true
+        // anatomical sulci (interlabial sulcus, clitoral hood pocket, penoscrotal shadow)
+        // accumulate rich Crease AO (`>= 0.35`).
+        let occ_curv = smoothstep(0.032, 0.115, h_curv);
 
         // 2. Multi-Sector Horizon Occlusion across 12 azimuth bins (`ao_hor = 1 - mean(sin^2)`).
         //    Bridge isolated empty bins strictly between two populated neighboring sectors
@@ -389,9 +390,10 @@ impl CavityAoGraph {
             sin2_sum += val;
         }
         let mean_sin2 = (sin2_sum * (1.0 / 12.0)).clamp(0.0, 1.0);
-        let ao_hor = (1.0 - mean_sin2).clamp(0.0, 1.0);
-        // Smooth subsurface-respecting horizon occlusion (avoids over-darkening shallow
-        // 1–3 mm skin contours while keeping deep introital/groin cavities rich & grounded).
+        // Smooth onset gate suppresses shallow quad-facet ripples (`mean_sin2 < 0.012`)
+        // while leaving deep anatomical creases & penoscrotal pockets at full fidelity.
+        let hor_gate = smoothstep(0.010, 0.038, mean_sin2);
+        let ao_hor = (1.0 - mean_sin2 * hor_gate).clamp(0.0, 1.0);
         let occ_hor = 1.0 - ao_hor.powf(2.6);
 
         let blended = 0.52 * occ_curv + 0.48 * occ_hor;
@@ -2552,4 +2554,420 @@ impl MatsynthPelvicAtlas {
             ao_mul,
         }
     }
+}
+
+// ============================================================================
+// 6. Hart's Line Optical Step & Localized Bartholin's / Skene's Wetness Field
+// ============================================================================
+
+/// Minimum histological Hart's line optical transition width (`1.5 mm`).
+pub const HARTS_LINE_MIN_WIDTH_M: f32 = 0.0015;
+
+/// Default histological Hart's line optical transition width (`2.2 mm`).
+pub const HARTS_LINE_DEFAULT_WIDTH_M: f32 = 0.0022;
+
+/// Maximum histological Hart's line optical transition width (`3.0 mm`).
+pub const HARTS_LINE_MAX_WIDTH_M: f32 = 0.0030;
+
+/// Evaluates the monotonic `C1` Hart's line histological transition (`0.0` = cutaneous
+/// keratinized outer labia majora, `1.0` = non-keratinized inner vestibular mucosa)
+/// across a signed physical distance `signed_dist_m` (`< 0` inside vestibule, `> 0`
+/// lateral cutaneous skin) over a `1.5–3.0 mm` transition band.
+#[inline]
+#[must_use]
+pub fn eval_harts_line_step(signed_dist_m: f32, transition_width_m: f32) -> f32 {
+    if !signed_dist_m.is_finite() {
+        return 0.0;
+    }
+    let w = clean_clamp(
+        transition_width_m,
+        HARTS_LINE_MIN_WIDTH_M,
+        HARTS_LINE_MAX_WIDTH_M,
+        HARTS_LINE_DEFAULT_WIDTH_M,
+    );
+    let half_w = 0.5 * w;
+    1.0 - smoothstep(-half_w, half_w, signed_dist_m)
+}
+
+/// Spatially localized Hart's line & glandular wetness field anchored in pelvis-local space.
+///
+/// Models:
+/// - **Hart's line (`1.5–3.0 mm` optical step):** cutaneous outer labia majora
+///   (`roughness >= 0.42`, subtle keratin matte) transitioning smoothly to moist
+///   inner vestibular mucosa (`roughness <= 0.16`, vascular Beer-Lambert hemoglobin
+///   warmth + clearcoat sheen),
+/// - **Bartholin's greater vestibular glands (`4 & 8 o'clock`):** posterolateral
+///   introital moisture plumes trailing softly into the posterior vestibule,
+/// - **Skene's paraurethral ducts (`5 & 7 o'clock`):** anterior periurethral sheen
+///   over the urethral sponge between clitoral frenulum and introitus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlandularWetnessField {
+    /// Pelvis-local vulvar vestibule center in rest-pose meters.
+    pub vulva_center: Vec3,
+    /// Outward vulvar unit axis (inferior-anterior).
+    pub vulva_out_ax: Vec3,
+    /// Longitudinal vulvar cleft unit axis (posterior fourchette -> anterior clitoris).
+    pub vulva_z_ax: Vec3,
+    /// Stature scale (`height_m / 1.72`).
+    pub scale: f32,
+    /// Lateral semi-axis of the almond-shaped Hart's line boundary in meters (`~10.5 mm * sc`).
+    pub harts_half_width_m: f32,
+    /// Longitudinal semi-axis of Hart's line enclosing the vestibule (`~23.0 mm * sc`).
+    pub harts_half_length_m: f32,
+    /// Physical histological transition width in meters, clamped to `[1.5 mm, 3.0 mm]`.
+    pub transition_width_m: f32,
+    /// Left Bartholin's gland (`4 o'clock`, `+X`) secretion drive (`0.0..=1.0`).
+    pub bartholin_moisture_l: f32,
+    /// Right Bartholin's gland (`8 o'clock`, `-X`) secretion drive (`0.0..=1.0`).
+    pub bartholin_moisture_r: f32,
+    /// Skene's paraurethral (`5 & 7 o'clock`) secretion drive (`0.0..=1.0`).
+    pub skene_secretion: f32,
+    /// Inner vestibular transudation baseline moisture (`0.0..=1.0`).
+    pub vestibular_transudation: f32,
+    /// Mucosal vasocongestion / erythema boost (`0.0..=1.0`).
+    pub vasocongestion: f32,
+}
+
+impl Default for GlandularWetnessField {
+    fn default() -> Self {
+        Self::for_female_pelvis(
+            Vec3::ZERO,
+            vec3(0.0, -0.82, 0.57).normalize(),
+            vec3(0.0, 0.57, 0.82).normalize(),
+            1.0,
+        )
+    }
+}
+
+impl GlandularWetnessField {
+    /// Constructs a calibrated female pelvis Hart's line & glandular wetness field.
+    #[must_use]
+    pub fn for_female_pelvis(
+        vulva_center: Vec3,
+        vulva_out_ax: Vec3,
+        vulva_z_ax: Vec3,
+        scale: f32,
+    ) -> Self {
+        let sc = clean_clamp(scale, 0.70, 1.35, 1.0);
+        let center = if vulva_center.is_finite() {
+            vulva_center
+        } else {
+            Vec3::ZERO
+        };
+        let out_ax = sanitize_unit(vulva_out_ax, vec3(0.0, -0.82, 0.57).normalize());
+        let z_proj = vulva_z_ax - out_ax * vulva_z_ax.dot(out_ax);
+        let z_ax = sanitize_unit(z_proj, vec3(0.0, 0.57, 0.82).normalize());
+        Self {
+            vulva_center: center,
+            vulva_out_ax: out_ax,
+            vulva_z_ax: z_ax,
+            scale: sc,
+            harts_half_width_m: 0.0105 * sc,
+            harts_half_length_m: 0.0235 * sc,
+            transition_width_m: HARTS_LINE_DEFAULT_WIDTH_M,
+            bartholin_moisture_l: 0.0,
+            bartholin_moisture_r: 0.0,
+            skene_secretion: 0.0,
+            vestibular_transudation: 0.25,
+            vasocongestion: 0.0,
+        }
+    }
+
+    /// Updates the live glandular & vascular moisture drives cleanly.
+    #[must_use]
+    pub fn with_drives(
+        mut self,
+        bartholin_l: f32,
+        bartholin_r: f32,
+        skene_secretion: f32,
+        vestibular_transudation: f32,
+        vasocongestion: f32,
+    ) -> Self {
+        self.bartholin_moisture_l = clean_clamp(bartholin_l, 0.0, 1.0, 0.0);
+        self.bartholin_moisture_r = clean_clamp(bartholin_r, 0.0, 1.0, 0.0);
+        self.skene_secretion = clean_clamp(skene_secretion, 0.0, 1.0, 0.0);
+        self.vestibular_transudation = clean_clamp(vestibular_transudation, 0.0, 1.0, 0.25);
+        self.vasocongestion = clean_clamp(vasocongestion, 0.0, 1.0, 0.0);
+        self
+    }
+
+    /// Sets the physical Hart's line transition width, clamped to `[1.5 mm, 3.0 mm]`.
+    #[must_use]
+    pub fn with_transition_width_m(mut self, width_m: f32) -> Self {
+        self.transition_width_m = clean_clamp(
+            width_m,
+            HARTS_LINE_MIN_WIDTH_M,
+            HARTS_LINE_MAX_WIDTH_M,
+            HARTS_LINE_DEFAULT_WIDTH_M,
+        );
+        self
+    }
+
+    /// Returns the pelvis-local rest positions of the left (`4 o'clock`, `+X`) and
+    /// right (`8 o'clock`, `-X`) Bartholin's gland duct openings.
+    #[inline]
+    #[must_use]
+    pub fn bartholin_orifice_positions(&self) -> (Vec3, Vec3) {
+        let sc = self.scale;
+        let lat = sanitize_unit(self.vulva_z_ax.cross(self.vulva_out_ax), Vec3::X);
+        let x_off = 0.0082 * sc;
+        let lz_off = -0.0095 * sc;
+        let base = self.vulva_center + self.vulva_z_ax * lz_off;
+        (base + lat * x_off, base - lat * x_off)
+    }
+
+    /// Returns the pelvis-local rest positions of the left (`5 o'clock`, `+X`) and
+    /// right (`7 o'clock`, `-X`) Skene's paraurethral duct openings adjacent to the
+    /// urethral meatus in the anterior vestibule.
+    #[inline]
+    #[must_use]
+    pub fn skene_duct_positions(&self) -> (Vec3, Vec3) {
+        let sc = self.scale;
+        let lat = sanitize_unit(self.vulva_z_ax.cross(self.vulva_out_ax), Vec3::X);
+        let x_off = 0.0028 * sc;
+        let lz_off = 0.0092 * sc;
+        let base = self.vulva_center + self.vulva_z_ax * lz_off;
+        (base + lat * x_off, base - lat * x_off)
+    }
+
+    /// Evaluates the signed physical distance (in meters) from `rest_pos` to the
+    /// almond-shaped Hart's line contour (`< 0.0` = inner vestibular mucosa,
+    /// `0.0` = on Hart's line, `> 0.0` = outer cutaneous skin).
+    #[inline]
+    #[must_use]
+    pub fn signed_distance_to_harts_line_m(&self, rest_pos: Vec3) -> f32 {
+        if !rest_pos.is_finite() {
+            return 0.05;
+        }
+        let rel = rest_pos - self.vulva_center;
+        let lat = sanitize_unit(self.vulva_z_ax.cross(self.vulva_out_ax), Vec3::X);
+        let lx = rel.dot(lat);
+        let lz = rel.dot(self.vulva_z_ax);
+        let lout = rel.dot(self.vulva_out_ax);
+
+        let a = self.harts_half_width_m.max(0.004);
+        let b = self.harts_half_length_m.max(0.008);
+        // Subtle anatomical almond taper (narrower anteriorly at clitoral frenulum &
+        // posteriorly at fourchette, widest at mid-introitus).
+        let u_z = (lz / b).clamp(-1.5, 1.5);
+        let almond_scale = (1.0 - 0.14 * u_z * u_z).clamp(0.68, 1.0);
+        let ax_eff = (a * almond_scale).max(0.003);
+
+        // First-order Euclidean distance approximation to the ellipse `f(x,z) = (x/ax)^2 + (z/b)^2 - 1`.
+        let nx = lx / ax_eff;
+        let nz = lz / b;
+        let r2 = nx * nx + nz * nz;
+        let r = r2.sqrt();
+        let gx = lx / (ax_eff * ax_eff);
+        let gz = lz / (b * b);
+        let grad = (gx * gx + gz * gz).sqrt();
+        let d_plane = if grad > 1e-6 && r > 1e-5 {
+            ((r - 1.0) * r) / grad
+        } else {
+            -ax_eff.min(b)
+        };
+
+        // Keep Hart's line localized to the superficial vulvar plane (exclude distant
+        // deep interior or distant posterior/anterior body regions cleanly).
+        let out_excess = (lout.abs() - 0.030 * self.scale).max(0.0);
+        d_plane + out_excess
+    }
+
+    /// Evaluates spatially localized glandular wetness at `rest_pos`, returning
+    /// `(bartholin_wetness, skene_wetness, total_wetness)` all in `[0.0, 1.0]`.
+    ///
+    /// - `bartholin_wetness` peaks at the **4 & 8 o'clock** posterolateral vestibule
+    ///   openings with a soft posterior film trail into the fossa navicularis.
+    /// - `skene_wetness` peaks at the **5 & 7 o'clock** anterior periurethral ducts.
+    /// - Outer mons pubis and medial thigh cutaneous surfaces stay strictly dry (`<= 0.05`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_glandular_wetness(&self, rest_pos: Vec3) -> (f32, f32, f32) {
+        if !rest_pos.is_finite() {
+            return (0.0, 0.0, 0.03);
+        }
+        let sc = self.scale;
+        let rel = rest_pos - self.vulva_center;
+        let lat = sanitize_unit(self.vulva_z_ax.cross(self.vulva_out_ax), Vec3::X);
+        let lx = rel.dot(lat);
+        let lz = rel.dot(self.vulva_z_ax);
+        let lout = rel.dot(self.vulva_out_ax);
+
+        let depth_env = 1.0 - smoothstep(0.022 * sc, 0.042 * sc, lout.abs());
+        if depth_env <= 1e-4 {
+            return (0.0, 0.0, 0.03);
+        }
+
+        let d_harts = self.signed_distance_to_harts_line_m(rest_pos);
+        // Glandular secretions stay confined inside the vestibule and taper rapidly
+        // across Hart's line (`<= 4 mm` lateral spillover) so outer mons/thigh stay dry.
+        let vest_contain = 1.0 - smoothstep(-0.001 * sc, 0.0045 * sc, d_harts);
+        let mucosa_blend = eval_harts_line_step(d_harts, self.transition_width_m);
+
+        // Bartholin's 4 o'clock (+X) & 8 o'clock (-X) posterolateral vestibule plumes.
+        let bx = 0.0082 * sc;
+        let bz = -0.0095 * sc;
+        let inv_sig_bx2 = 1.0 / (0.0068 * sc * 0.0068 * sc);
+        let inv_sig_bz2 = 1.0 / (0.0085 * sc * 0.0085 * sc);
+        let dz_b = lz - bz;
+        let pl_l = (-0.5 * ((lx - bx) * (lx - bx) * inv_sig_bx2 + dz_b * dz_b * inv_sig_bz2))
+            .exp();
+        let pl_r = (-0.5 * ((lx + bx) * (lx + bx) * inv_sig_bx2 + dz_b * dz_b * inv_sig_bz2))
+            .exp();
+        // Gentle posterior film pooling along fossa navicularis (`lz ∈ [-18 mm, -6 mm]`).
+        let dz_pool = lz + 0.0135 * sc;
+        let post_pool = (-0.5
+            * (lx * lx / (0.0095 * sc * 0.0095 * sc)
+                + dz_pool * dz_pool / (0.0065 * sc * 0.0065 * sc)))
+        .exp()
+            * 0.35;
+        let bartholin_l =
+            clean_clamp(self.bartholin_moisture_l, 0.0, 1.0, 0.0) * (pl_l + post_pool * 0.5);
+        let bartholin_r =
+            clean_clamp(self.bartholin_moisture_r, 0.0, 1.0, 0.0) * (pl_r + post_pool * 0.5);
+        let bartholin = ((bartholin_l + bartholin_r) * vest_contain * depth_env).clamp(0.0, 1.0);
+
+        // Skene's 5 o'clock (+X) & 7 o'clock (-X) anterior periurethral duct sheen.
+        let sx = 0.0028 * sc;
+        let sz = 0.0092 * sc;
+        let inv_sig_sx2 = 1.0 / (0.0046 * sc * 0.0046 * sc);
+        let inv_sig_sz2 = 1.0 / (0.0062 * sc * 0.0062 * sc);
+        let dz_s = lz - sz;
+        let sk_l = (-0.5 * ((lx - sx) * (lx - sx) * inv_sig_sx2 + dz_s * dz_s * inv_sig_sz2))
+            .exp();
+        let sk_r = (-0.5 * ((lx + sx) * (lx + sx) * inv_sig_sx2 + dz_s * dz_s * inv_sig_sz2))
+            .exp();
+        let skene = (clean_clamp(self.skene_secretion, 0.0, 1.0, 0.0)
+            * (sk_l.max(sk_r) + 0.25 * (sk_l + sk_r))
+            * vest_contain
+            * depth_env)
+            .clamp(0.0, 1.0);
+
+        // Inner vestibular baseline transudation + localized glandular peaks,
+        // over a dry outer cutaneous floor (`0.035`).
+        let trans = clean_clamp(self.vestibular_transudation, 0.0, 1.0, 0.25) * mucosa_blend * depth_env;
+        let gland_peak = (bartholin * 0.92 + skene * 0.88 - 0.35 * bartholin * skene).clamp(0.0, 0.96);
+        let inner_wet = (0.38 * trans + 0.82 * gland_peak).clamp(0.0, 0.98);
+        let total = lerp(0.035, inner_wet.max(0.18 * mucosa_blend), vest_contain.max(mucosa_blend))
+            .clamp(0.03, 0.98);
+
+        (bartholin, skene, total)
+    }
+
+    /// Evaluates the full Hart's line histological optical step from a caller-supplied
+    /// base [`BiophysicalChromophores`] and live [`PelvicTissueDrive`].
+    ///
+    /// Produces a clean `1.5–3.0 mm` monotonic transition from cutaneous outer labia
+    /// majora (`roughness >= 0.42`, subtle keratin matte) to moist inner vestibular
+    /// mucosa (`roughness <= 0.16`, vascular Beer-Lambert hemoglobin warmth + clearcoat
+    /// sheen) modulated spatially by Bartholin's (`4/8 o'clock`) and Skene's (`5/7 o'clock`)
+    /// glandular wetness.
+    #[must_use]
+    pub fn evaluate_harts_line_optical_from_base(
+        &self,
+        base: &BiophysicalChromophores,
+        rest_pos: Vec3,
+        drive: &PelvicTissueDrive,
+    ) -> HartsLineOpticalSample {
+        let b = base.sanitize();
+        let d = drive.sanitized();
+        let signed_dist_m = self.signed_distance_to_harts_line_m(rest_pos);
+        let mucosa_blend = eval_harts_line_step(signed_dist_m, self.transition_width_m);
+        let (bartholin_wetness, skene_wetness, total_wetness) =
+            self.evaluate_glandular_wetness(rest_pos);
+
+        let vas = (0.45 * d.perfusion
+            + 0.35 * d.color_shift
+            + 0.20 * clean_clamp(self.vasocongestion, 0.0, 1.0, 0.0))
+        .clamp(0.0, 1.0);
+
+        // Cutaneous outer labia majora vs non-keratinized inner vestibular mucosa chromophores.
+        let delta_eu = lerp(0.028, -0.035, mucosa_blend);
+        let delta_bv = lerp(0.025 + 0.07 * vas, 0.24 + 0.22 * vas, mucosa_blend);
+        let oxy_sat = lerp(b.oxygen_sat, 0.94, mucosa_blend);
+
+        let chromophores = BiophysicalChromophores {
+            eumelanin: (b.eumelanin + delta_eu).clamp(0.0, 1.5),
+            pheomelanin: b.pheomelanin,
+            blood_volume: (b.blood_volume + delta_bv).clamp(0.0, 1.0),
+            oxygen_sat: oxy_sat.clamp(0.55, 0.99),
+            carotene: b.carotene,
+            water_sheen: b.water_sheen.max(total_wetness),
+        }
+        .sanitize();
+
+        let albedo_rgb = chromophores.evaluate_skin_rgb();
+
+        // Histological optical roughness step:
+        // - Cutaneous outer labia majora: `0.45..0.50` (`>= 0.42`, subtle keratin matte)
+        // - Moist inner vestibular mucosa: `0.155 -> 0.115` (`<= 0.16`, driven to `~0.12` by
+        //   Bartholin's 4/8 o'clock & Skene's 5/7 o'clock wetness!).
+        let cutaneous_rough = lerp(0.49, 0.45, d.moisture * 0.5);
+        let wet_inner = total_wetness.max(0.28 + 0.65 * d.moisture).clamp(0.0, 1.0);
+        let mucosal_rough = lerp(0.158, 0.112, wet_inner);
+        let roughness = lerp(cutaneous_rough, mucosal_rough, mucosa_blend).clamp(0.10, 0.90);
+
+        let clearcoat_weight = (smoothstep(0.10, 0.95, total_wetness) * MAX_CLEARCOAT_WEIGHT)
+            .clamp(0.0, MAX_CLEARCOAT_WEIGHT);
+        let clearcoat_roughness = lerp(0.20, MIN_CLEARCOAT_ALPHA, mucosa_blend * total_wetness)
+            .clamp(MIN_CLEARCOAT_ALPHA, 0.24);
+        let thickness_norm = lerp(0.72, 0.20, mucosa_blend);
+        let flush = (chromophores.blood_volume - b.blood_volume * 0.5).clamp(0.0, 1.0);
+        let sss_scale_m = lerp(SHAFT_SSS_SCALE_M, GLANS_SSS_SCALE_M, mucosa_blend);
+        let sss_radius_m = [
+            PELVIC_SSS_RADIUS_RATIO[0] * sss_scale_m,
+            PELVIC_SSS_RADIUS_RATIO[1] * sss_scale_m,
+            PELVIC_SSS_RADIUS_RATIO[2] * sss_scale_m,
+        ];
+
+        HartsLineOpticalSample {
+            signed_dist_m,
+            mucosa_blend,
+            bartholin_wetness,
+            skene_wetness,
+            total_wetness,
+            material: PelvicZonalMaterial {
+                chromophores,
+                albedo_rgb,
+                roughness,
+                moisture: total_wetness,
+                clearcoat_weight,
+                clearcoat_roughness,
+                thickness_norm,
+                flush,
+                sss_radius_m,
+            },
+        }
+    }
+
+    /// Evaluates the full Hart's line optical step for Fitzpatrick phototypes `1..=6`.
+    #[must_use]
+    pub fn evaluate_harts_line_optical(
+        &self,
+        fitzpatrick_type: u8,
+        rest_pos: Vec3,
+        drive: &PelvicTissueDrive,
+    ) -> HartsLineOpticalSample {
+        let base = BiophysicalChromophores::fitzpatrick(fitzpatrick_type);
+        self.evaluate_harts_line_optical_from_base(&base, rest_pos, drive)
+    }
+}
+
+/// Output of [`GlandularWetnessField::evaluate_harts_line_optical`]: exact Hart's line
+/// mucosal transition weight, localized Bartholin's & Skene's wetness values, and the
+/// physically graded [`PelvicZonalMaterial`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HartsLineOpticalSample {
+    /// Signed physical distance from Hart's line in meters (`< 0` mucosa, `> 0` cutaneous).
+    pub signed_dist_m: f32,
+    /// Monotonic histological mucosa weight (`0.0` cutaneous .. `1.0` inner vestibule).
+    pub mucosa_blend: f32,
+    /// Localized Bartholin's (`4 & 8 o'clock`) posterolateral wetness (`0.0..=1.0`).
+    pub bartholin_wetness: f32,
+    /// Localized Skene's (`5 & 7 o'clock`) anterior periurethral sheen (`0.0..=1.0`).
+    pub skene_wetness: f32,
+    /// Combined localized fluid-film wetness (`0.0..=1.0`).
+    pub total_wetness: f32,
+    /// Graded Beer-Lambert chromophore & dual-lobe roughness/SSS material.
+    pub material: PelvicZonalMaterial,
 }
