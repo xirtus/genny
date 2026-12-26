@@ -1043,10 +1043,10 @@ impl QaShadingInputs {
                 && uv[0] >= 0.51
                 && uv[1] > 0.5245
                 && uv[1] <= 0.566
-                && rp.x.abs() < 0.030 * sc
-                && rp.y < crotch_y - 0.012 * sc
+                && rp.x.abs() < 0.044 * sc
+                && rp.y < crotch_y - 0.008 * sc
                 && rp.y > crotch_y - 0.14 * sc
-                && rp.z > 0.004 * sc;
+                && rp.z > -0.015 * sc;
             let _ = p_cur;
 
             if kind == PelvicAnatomyKind::Male
@@ -1082,18 +1082,22 @@ impl QaShadingInputs {
                     z = PelvicMicroZone::DrySkin;
                 } else if is_scro_uv {
                     z = PelvicMicroZone::ScrotalRugae;
-                    // Smooth scrotal neck collar normal blend (`uv[1] in [0.5245..0.5335]`).
-                    if uv[1] < 0.5335 {
-                        let t = ((0.5335 - uv[1]) / (0.5335 - 0.5245)).clamp(0.0, 1.0);
-                        collar_weights[vi] = 0.65 * t * t * (3.0 - 2.0 * t);
+                    // Gentle scrotal neck collar normal blend (`uv[1] in [0.5245..0.5315]`).
+                    if uv[1] < 0.5315 {
+                        let t = ((0.5315 - uv[1]) / (0.5315 - 0.5245)).clamp(0.0, 1.0);
+                        collar_weights[vi] = 0.28 * t * t * (3.0 - 2.0 * t);
                     }
                 }
             }
-            // Gently suppress low-amplitude 1-ring transition dimple noise on flat DrySkin /
-            // MonsFollicle patches while preserving 100% full Crease AO in deep sulci & creases.
-            if matches!(z, PelvicMicroZone::DrySkin | PelvicMicroZone::MonsFollicle) {
+            // Gently suppress shallow outer skin dimples on DrySkin, MonsFollicle, and outer
+            // LabiaMajora while preserving full rich Crease AO inside real sulci & cavities.
+            if matches!(
+                z,
+                PelvicMicroZone::DrySkin | PelvicMicroZone::MonsFollicle | PelvicMicroZone::LabiaMajora
+            ) {
                 let raw_c = cavity_ao[vi];
-                let t = ((raw_c - 0.24) / (0.86 - 0.24)).clamp(0.0, 1.0);
+                let lo = if z == PelvicMicroZone::LabiaMajora { 0.30 } else { 0.24 };
+                let t = ((raw_c - lo) / (0.86 - lo)).clamp(0.0, 1.0);
                 cavity_ao[vi] = raw_c * (t * t * (3.0 - 2.0 * t));
             }
             let mut zm = zonal_for(z);

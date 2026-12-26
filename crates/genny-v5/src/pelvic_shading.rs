@@ -364,7 +364,10 @@ impl CavityAoGraph {
             h_curv_1
         };
         let h_curv = h_curv_1.max(0.0) * 0.45 + h_curv_2.max(0.0) * 0.55;
-        let occ_curv = smoothstep(0.004, 0.075, h_curv);
+        // Subsurface-aware onset: gentle 1–3 mm skin contours stay clean, warm skin
+        // instead of painting dark-brown outlines; only true anatomical sulci & deep
+        // occluded cavities accumulate strong Crease AO.
+        let occ_curv = smoothstep(0.018, 0.115, h_curv);
 
         // 2. Multi-Sector Horizon Occlusion across 12 azimuth bins (`ao_hor = 1 - mean(sin^2)`).
         //    Bridge isolated empty bins strictly between two populated neighboring sectors
@@ -386,11 +389,11 @@ impl CavityAoGraph {
         }
         let mean_sin2 = (sin2_sum * (1.0 / 12.0)).clamp(0.0, 1.0);
         let ao_hor = (1.0 - mean_sin2).clamp(0.0, 1.0);
-        // Smooth perceptual curve for 2-sided smooth anatomical sulci (interlabial crease,
-        // inguinal fold, coronal sulcus, natal cleft) while keeping flat/convex ridges at 0.0.
-        let occ_hor = 1.0 - ao_hor.powf(4.0);
+        // Smooth subsurface-respecting horizon occlusion (avoids over-darkening shallow
+        // 1–3 mm skin contours while keeping deep introital/groin cavities rich & grounded).
+        let occ_hor = 1.0 - ao_hor.powf(2.6);
 
-        let blended = 0.58 * occ_curv + 0.42 * occ_hor;
+        let blended = 0.52 * occ_curv + 0.48 * occ_hor;
         clean_clamp(blended, 0.0, MAX_CAVITY_AO, 0.0)
     }
 
@@ -639,7 +642,9 @@ pub fn fresnel_schlick(f0: f32, cos_theta: f32) -> f32 {
 #[must_use]
 pub fn multi_bounce_crease_ao_rgb(cavity: f32, burley: &BurleyDiffusionProfile) -> [f32; 3] {
     let cav = clean_clamp(cavity, 0.0, MAX_CAVITY_AO, 0.0);
-    let ao = (1.0 - 0.72 * cav).clamp(0.25, 1.0);
+    // Super-linear response keeps shallow 0.0..0.25 contours warm & translucent via skin
+    // subsurface scattering while preserving rich occlusion inside true deep cavities.
+    let ao = (1.0 - 0.62 * cav.powf(1.25)).clamp(0.28, 1.0);
     let max_mfp = burley.mfp_m[0]
         .max(burley.mfp_m[1])
         .max(burley.mfp_m[2])
@@ -649,9 +654,9 @@ pub fn multi_bounce_crease_ao_rgb(cavity: f32, burley: &BurleyDiffusionProfile) 
     let g_mfp = clean_clamp(burley.mfp_m[1] / max_mfp, 0.15, 0.65, 0.37);
     let b_mfp = clean_clamp(burley.mfp_m[2] / max_mfp, 0.08, 0.45, 0.19);
     let sss_tint = [
-        (0.92 + 0.08 * r_mfp).clamp(0.0, 1.0),
-        (0.24 + 0.62 * g_mfp).clamp(0.0, 1.0),
-        (0.16 + 0.54 * b_mfp).clamp(0.0, 1.0),
+        (0.94 + 0.06 * r_mfp).clamp(0.0, 1.0),
+        (0.38 + 0.52 * g_mfp).clamp(0.0, 1.0),
+        (0.28 + 0.48 * b_mfp).clamp(0.0, 1.0),
     ];
     let ao2 = ao * ao;
     [
@@ -1240,18 +1245,19 @@ pub fn perturb_pelvic_micro_normal_filtered(
 
                 let u_coord = rel.x;
                 let v_coord = rel.y + 0.35 * rel.z;
-                let warp = 0.65 * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).sin();
+                let warp = 1.05 * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).sin()
+                    + 0.45 * (k_u * 1.7 * u_coord - 0.9 * k_u * v_coord + 0.7).cos();
                 let phase = k_v * v_coord + warp;
 
                 // Soft rounded harmonic waveform; second harmonic band-limits out first.
                 let dphi_dv =
-                    (atten_1 * phase.cos() + atten_2 * 0.18 * (2.0 * phase).cos()) / 1.18;
+                    (atten_1 * phase.cos() + atten_2 * 0.14 * (2.0 * phase).cos()) / 1.14;
                 let dphi_du = atten_1
-                    * 0.22
+                    * 0.32
                     * dphi_dv
                     * (k_u * u_coord + 1.3 * (k_u * 0.5 * v_coord).sin()).cos();
 
-                let max_tilt_rad = lerp(8.2_f32.to_radians(), 17.2_f32.to_radians(), dartos);
+                let max_tilt_rad = lerp(4.0_f32.to_radians(), 11.2_f32.to_radians(), dartos);
                 let max_slope = max_tilt_rad.tan();
 
                 // Project spatial gradient onto surface tangent frame `(t, b)`.
@@ -1282,9 +1288,9 @@ pub fn perturb_pelvic_micro_normal_filtered(
                     (0.0, 0.0)
                 };
                 let amp = if zone == PelvicMicroZone::MonsFollicle {
-                    0.095
+                    0.032
                 } else {
-                    0.072
+                    0.024
                 };
                 (
                     amp * (0.72 * ft + 0.14 * grain_t),
@@ -1446,10 +1452,10 @@ pub fn classify_pelvic_micro_zone(
             if mask.chart == SkinChartRegion::PelvicMucosa {
                 return PelvicMicroZone::LabiaMinoraMucosa;
             }
-            if ax < 0.044 * sc && dy > -0.028 * sc && dy < 0.042 * sc && z > -0.018 * sc {
+            if ax < 0.032 * sc && dy > -0.026 * sc && dy < 0.020 * sc && z > -0.016 * sc {
                 return PelvicMicroZone::LabiaMajora;
             }
-            if ax < 0.068 * sc && dy >= 0.030 * sc && dy < 0.115 * sc && z > 0.020 * sc {
+            if ax < 0.064 * sc && dy >= 0.020 * sc && dy < 0.110 * sc && z > 0.020 * sc {
                 return PelvicMicroZone::MonsFollicle;
             }
             PelvicMicroZone::DrySkin
@@ -1531,54 +1537,54 @@ pub fn grade_pelvic_chromophores_from_base(
         match zone {
             PelvicMicroZone::DrySkin => (0.0, 0.0, None, 0.60, 0.05, 0.85, 0.20, SHAFT_SSS_SCALE_M),
             PelvicMicroZone::MonsFollicle => (
-                0.03,
-                0.02 * vas,
+                0.008,
+                0.01 * vas,
                 None,
-                0.56,
-                0.06,
-                0.82,
+                0.58,
+                0.05,
+                0.84,
                 0.20,
                 SHAFT_SSS_SCALE_M,
             ),
-            // Physiological hyperpigmentation (+0.12..+0.26 eumelanin) on outer labia majora,
-            // scrotum, perineal raphe, and anal verge.
+            // Subtle, natural physiological pigmentation (+0.028..+0.095 eumelanin) — warm skin
+            // continuity across mons/labia/scrotum with zero harsh dark-brown mud outline.
             PelvicMicroZone::LabiaMajora => (
-                0.14,
-                0.05 + 0.14 * vas,
+                0.028,
+                0.025 + 0.09 * vas,
                 None,
-                lerp(0.50, 0.42, moist_drv),
-                (0.08 + 0.18 * moist_drv).clamp(0.05, 0.35),
-                0.66,
+                lerp(0.52, 0.44, moist_drv),
+                (0.06 + 0.14 * moist_drv).clamp(0.05, 0.28),
+                0.70,
                 0.20,
                 SHAFT_SSS_SCALE_M,
             ),
             PelvicMicroZone::ScrotalRugae => (
-                0.18,
-                0.04 + 0.12 * vas,
+                0.048,
+                0.03 + 0.09 * vas,
                 None,
-                0.52,
-                (0.07 + 0.10 * moist_drv).clamp(0.05, 0.24),
-                0.62,
+                0.54,
+                (0.06 + 0.08 * moist_drv).clamp(0.05, 0.20),
+                0.66,
                 0.20,
                 SHAFT_SSS_SCALE_M,
             ),
             PelvicMicroZone::PerinealRaphe => (
-                0.20,
-                0.04 + 0.10 * vas,
+                0.055,
+                0.03 + 0.08 * vas,
                 None,
-                0.50,
-                (0.08 + 0.12 * moist_drv).clamp(0.05, 0.26),
-                0.64,
+                0.52,
+                (0.07 + 0.10 * moist_drv).clamp(0.05, 0.22),
+                0.66,
                 0.20,
                 SHAFT_SSS_SCALE_M,
             ),
             PelvicMicroZone::AnalRosette => (
-                0.24,
-                0.08 + 0.12 * vas,
+                0.095,
+                0.06 + 0.10 * vas,
                 None,
-                lerp(0.45, 0.36, moist_drv),
-                (0.11 + 0.24 * moist_drv).clamp(0.08, 0.42),
-                0.54,
+                lerp(0.46, 0.38, moist_drv),
+                (0.10 + 0.20 * moist_drv).clamp(0.08, 0.36),
+                0.58,
                 0.20,
                 SHAFT_SSS_SCALE_M,
             ),

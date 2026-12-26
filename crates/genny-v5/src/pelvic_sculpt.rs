@@ -941,6 +941,54 @@ pub(crate) fn extrude_male_genitalia(
     }
 
     // -------------------------------------------------------------------------
+    // 0. Male Anatomical Pelvic-Floor & Medial-Thigh Scrotal Cradle
+    //    The CC0 base cage (`GEO-body_female_realistic`) has a narrow 22 mm female
+    //    midline slot and touching inner thighs (`|x| ~ 22–28 mm`). Smoothly expanding
+    //    the male groin floor (`c=1,5`, `c=0,6`, `transition_verts`) TOGETHER with the
+    //    anterior-medial upper thighs gives a broad, natural ~36–40 mm scrotal base
+    //    (ZERO tied-off string neck!) and clean vertical hang with zero self-intersections!
+    // -------------------------------------------------------------------------
+    let ss_extra = (ap.scrotum_scale - 1.0).max(0.0);
+    for (vi, p) in verts.iter_mut().enumerate() {
+        if patch_band.contains(&(vi as u32)) {
+            continue;
+        }
+        let ax = p.x.abs() / sc;
+        let dy = (p.y - crotch_y) / sc;
+        let dz = (p.z - pelvis_z) / sc;
+        if ax > 0.004 && ax < 0.145 && dy > -0.195 && dy < 0.025 && dz > -0.085 && dz < 0.155 {
+            let wy = gauss(dy + 0.060 + 0.04 * ss_extra, 0.066 + 0.03 * ss_extra)
+                * smoothstep(-0.190, -0.100, dy)
+                * (1.0 - smoothstep(-0.004, 0.022, dy));
+            let wx = smoothstep(0.008, 0.032, ax) * (1.0 - smoothstep(0.082, 0.142, ax));
+            let wz = smoothstep(-0.082, -0.015, dz) * (1.0 - smoothstep(0.095, 0.152, dz));
+            let w = wy * wx * wz;
+            if w > 1e-5 {
+                let side = if p.x < 0.0 { -1.0f32 } else { 1.0 };
+                let cradle_amp = 0.0175 + 0.048 * ss_extra;
+                p.x += side * cradle_amp * w * sc;
+            }
+        }
+    }
+    // Smoothly widen `transition_verts` alongside the scrotal floor (`r = 4..=9`) so
+    // `c = 1, 5 -> c = 0, 6 -> transition_verts -> medial thigh` expands monotonically!
+    for &tvi in &patch.transition_verts {
+        let p = &mut verts[tvi as usize];
+        let ax = p.x.abs() / sc;
+        let dy = (p.y - crotch_y) / sc;
+        let dz = (p.z - pelvis_z) / sc;
+        if ax > 0.010 && dy < 0.025 && dy > -0.065 && dz > -0.035 && dz < 0.080 {
+            let wz = smoothstep(-0.035, 0.000, dz) * (1.0 - smoothstep(0.045, 0.078, dz));
+            let wy = 1.0 - smoothstep(-0.002, 0.024, dy);
+            let w = wz * wy;
+            if w > 1e-5 {
+                let side = if p.x < 0.0 { -1.0f32 } else { 1.0 };
+                p.x += side * 0.0018 * w * sc;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 1. 16-Vertex Shaft Extrusion (`c ∈ 1..=4, r ∈ 0..=3`, W = 4, H = 4)
     // -------------------------------------------------------------------------
     let (shaft_loop, shaft_interior) = open_rect_cavity_on_grid(polys, &patch, 0, 4, 1, 4);
@@ -1020,20 +1068,20 @@ pub(crate) fn extrude_male_genitalia(
         + n_host * (0.16 * len)
         + vec3(
             0.0,
-            (0.04 + 0.22 * eng + 0.022 * pf_tug) * len,
-            (0.26 + 0.08 * eng) * len,
+            (0.08 + 0.18 * eng + 0.022 * pf_tug) * len,
+            (0.38 + 0.00 * eng) * len,
         );
     let p2 = root_c
         + vec3(
             0.0,
-            (-0.26 * droop_norm + 0.48 * eng + 0.072 * pf_tug) * len,
-            (0.58 + 0.22 * eng + 0.016 * pf_tug) * len,
+            (-0.16 * droop_norm + 0.48 * eng + 0.072 * pf_tug) * len,
+            (0.78 + 0.08 * eng + 0.016 * pf_tug) * len,
         );
     let p3 = root_c
         + vec3(
             0.0,
-            (-0.54 * droop_norm + 0.78 * eng + 0.115 * pf_tug) * len,
-            (0.76 + 0.30 * eng + 0.024 * pf_tug) * len,
+            (-0.42 * droop_norm + 0.78 * eng + 0.115 * pf_tug) * len,
+            (0.94 + 0.14 * eng + 0.024 * pf_tug) * len,
         );
 
     let bezier = |t: f32| -> (Vec3, Vec3) {
@@ -1341,18 +1389,43 @@ pub(crate) fn extrude_male_genitalia(
     }
     let scro_c_raw: Vec3 =
         scro_loop.iter().map(|&vi| verts[vi as usize]).sum::<Vec3>() / k_scro as f32;
-    for r in 6..=8 {
-        let row_w = if r == 7 { 1.0 } else { 0.65 };
-        for c in [1usize, 5usize] {
-            let side = if c == 1 { -1.0f32 } else { 1.0 };
+    // Broaden the ENTIRE male scrotal attachment (`c = 1, 5` AND `c = 0, 6` together!)
+    // from the narrow 22 mm female slot into a natural ~34 mm scrotal base (`c = 0, 6`
+    // tracking `+6.0 mm` outward into the widened `transition_verts`!) so the sac flows
+    // organically out of the groin with ZERO rubber-band neck and <= 65° dihedrals.
+    for r in 4..=9 {
+        let row_w = match r {
+            4 => 0.35,
+            5 => 0.85,
+            6 | 7 => 1.0,
+            8 => 0.72,
+            _ => 0.30,
+        };
+        if (5..=8).contains(&r) {
+            for c in [1usize, 5usize] {
+                let side = if c == 1 { -1.0f32 } else { 1.0 };
+                let vi = patch.grid[r][c] as usize;
+                verts[vi] += vec3(
+                    side * 0.0030 * row_w * sc,
+                    -0.0014 * row_w * sc,
+                    0.0012 * row_w * sc,
+                );
+            }
+        }
+        for c in [0usize, patch.cols] {
+            let side = if c == 0 { -1.0f32 } else { 1.0 };
             let vi = patch.grid[r][c] as usize;
-            verts[vi] += vec3(side * 0.0008 * row_w * sc, -0.0012 * row_w * sc, 0.0012 * row_w * sc);
+            verts[vi] += vec3(
+                side * 0.0026 * row_w * sc,
+                -0.0006 * row_w * sc,
+                0.0008 * row_w * sc,
+            );
         }
     }
     for &ci in &[0usize, 4, 8, 12] {
         let vi = scro_loop[ci] as usize;
         let d = verts[vi] - scro_c_raw;
-        verts[vi] = vec3(scro_c_raw.x + d.x * 0.90, verts[vi].y, scro_c_raw.z + d.z * 0.92);
+        verts[vi] = vec3(scro_c_raw.x + d.x * 0.92, verts[vi].y, scro_c_raw.z + d.z * 0.92);
     }
 
     let scro_host_pts: Vec<Vec3> = scro_loop.iter().map(|&vi| verts[vi as usize]).collect();
@@ -1376,59 +1449,59 @@ pub(crate) fn extrude_male_genitalia(
     locked_pelvis.insert(patch.grid[10][patch.cols - 1]);
 
     let ss = ap.scrotum_scale;
-    // Gentle cremasteric lift & soft dartos tightening (0.86..1.00 — keeps a full ovoid sac!).
-    let crema = (0.10 * eng + 0.22 * pf_tone).clamp(0.0, 0.34);
-    let drop = 0.058 * (1.0 - crema) * ss * sc;
-    // Full ovoid calibrated to ~55–60 mm width (significantly broader than the 44 mm button!),
-    // sitting smoothly beneath the ventral shaft base with ZERO Walk/Run thigh clipping and ZERO
-    // lip fold-back crease at `scro_loop` (`max_dih <= 66°` on MuscularMale & LeanMale).
-    let z_fwd = (0.0435 + 0.054 * (ss - 1.0).max(0.0) + 0.003 * eng - 0.002 * pf_tone) * sc;
-    let dartos = (1.0 - 0.11 * pf_tone - 0.03 * eng) * ss;
-    let dartos_neck = (1.0 - 0.09 * pf_tone - 0.03 * eng) * (1.0 + 0.08 * (ss - 1.0));
-    let dartos_r1 = (1.0 - 0.10 * pf_tone - 0.03 * eng) * (1.0 + 0.65 * (ss - 1.0));
-    // Natural ~3.5 mm left-lower asymmetry (`TestisL` at `x > 0` hangs lower than `TestisR`).
-    let left_asym = 0.0036 * (1.0 - 0.40 * pf_tone) * ss * sc;
+    // Gentle cremasteric lift & soft dartos tightening (0.88..1.00 — keeps a full natural sac!).
+    let crema = (0.08 * eng + 0.16 * pf_tone).clamp(0.0, 0.28);
+    let drop = 0.068 * (1.0 - crema) * ss * sc;
+    // Hang the full natural adult ovoid sac vertically directly beneath the ventral shaft root
+    // (`z_fwd = 0.029` — natural vertical drop, ZERO 45° diagonal doorknob stalk!) with deep
+    // anterior-posterior fullness (`rz = 0.034`) blending seamlessly into the ventral shaft.
+    let z_fwd = (0.0375 + 0.040 * (ss - 1.0).max(0.0) + 0.002 * eng - 0.002 * pf_tone) * sc;
+    let dartos = (1.0 - 0.08 * pf_tone - 0.02 * eng) * ss;
+    let dartos_neck = (1.0 - 0.06 * pf_tone - 0.02 * eng) * (1.0 + 0.14 * (ss - 1.0));
+    let dartos_r1 = (1.0 - 0.07 * pf_tone - 0.02 * eng) * (1.0 + 0.70 * (ss - 1.0));
+    // Natural ~4 mm left-lower asymmetry (`TestisL` at `x > 0` hangs lower than `TestisR`).
+    let left_asym = 0.0040 * (1.0 - 0.38 * pf_tone) * ss * sc;
 
-    // Continuous widened Hermite penoscrotal web (`r = 4..=6, c = 1..=5`) bridging the
-    // ventral shaft root smoothly into the broad anterior scrotal wall — ZERO horizontal shelf
-    // and ZERO stalk pinch!
-    let scro_ant_mid = scro_c + vec3(0.0, -0.10 * drop, 0.58 * z_fwd + 0.011 * sc);
+    // Continuous broad Hermite penoscrotal web (`r = 5, c = 1..=5`) bridging the
+    // ventral shaft root smoothly into the broad anterior scrotal wall — ZERO tie-off crease!
+    let scro_ant_mid = scro_c + vec3(0.0, -0.06 * drop, 0.72 * z_fwd + 0.017 * sc);
     for c in 1..=5 {
         let vi = patch.grid[5][c] as usize;
         let p_shaft = verts[patch.grid[4][c] as usize];
         let p_cur = verts[vi];
         let x_norm = ((c as f32 - 3.0) / 2.0).abs();
-        let center_w = 1.0 - 0.34 * x_norm * x_norm;
+        let center_w = 1.0 - 0.36 * x_norm * x_norm;
         let lat_blend = if c == 1 || c == 5 {
-            vec3(if c == 1 { -0.0018 } else { 0.0018 } * sc, -0.0020 * sc, 0.0020 * sc)
+            vec3(if c == 1 { -0.0012 } else { 0.0012 } * sc, -0.0014 * sc, 0.0018 * sc)
         } else {
             Vec3::ZERO
         };
-        let target = p_shaft * 0.16 + ring0_ventral * 0.24 + ring1_ventral * 0.06 + scro_ant_mid * 0.54;
+        let target = p_shaft * 0.14 + ring0_ventral * 0.34 + ring1_ventral * 0.10 + scro_ant_mid * 0.42;
         let raphe_groove = if c == 3 {
-            vec3(0.0, 0.0, -0.00018 * sc)
+            vec3(0.0, 0.0, -0.00010 * sc)
         } else {
             Vec3::ZERO
         };
-        verts[vi] = p_cur + (target - p_cur) * (0.46 * center_w) + lat_blend + raphe_groove;
+        verts[vi] = p_cur + (target - p_cur) * (0.50 * center_w) + lat_blend + raphe_groove;
     }
     let scro_host_pts: Vec<Vec3> = scro_loop.iter().map(|&vi| verts[vi as usize]).collect();
 
-    // 6 full-bodied convex ovoid scrotal rings (`K = 16` -> `32`-sided post-CC) + `4 × 4` dome cap:
-    // Full ovoid `Wx ≈ 55–60 mm`, `Dy ≈ 54–60 mm`, broad penoscrotal neck (`neck/sac >= 0.76`),
-    // convex posterior wall (`post/ant >= 0.90`), gentle smooth median raphe, ZERO fundus inversion!
+    // 7 full-bodied natural adult ovoid scrotal rings (`K = 16` -> `32`-sided post-CC) + `4 × 4` dome cap:
+    // Broad ~35 mm -> 46 mm -> 62 mm vertical-hanging ovoid beneath the ventral shaft root
+    // (`z_fwd = 29 mm`, `rx = 31.4 mm`, `rz = 34.2 mm`) — ZERO thin stalk, ZERO lightbulb waist!
     let scro_phis = rect_loop_angles(4, 4);
     let scro_base_y = min_scro_y.min(scro_c.y);
     let mut prev_scro = scro_loop;
 
     // (t_drop, z_frac, rx, rz, tilt_rad, host_blend, raphe_depth, lobe_bulge, asym_w)
-    let scro_rings: [(f32, f32, f32, f32, f32, f32, f32, f32, f32); 6] = [
-        (0.20, 0.22, 0.0218 * dartos_neck * sc, 0.0220 * dartos_neck * sc, 0.06, 0.68, 0.00010 * sc, 0.03, 0.12),
-        (0.40, 0.64, 0.0236 * dartos_r1 * sc, 0.0236 * dartos_r1 * sc, 0.04, 0.24, 0.00016 * dartos * sc, 0.04, 0.38),
-        (0.59, 0.92, 0.0250 * dartos * sc, 0.0248 * dartos * sc, 0.01, 0.00, 0.00022 * dartos * sc, 0.05, 0.72),
-        (0.78, 1.00, 0.0244 * dartos * sc, 0.0240 * dartos * sc, -0.02, 0.00, 0.00024 * dartos * sc, 0.05, 0.96),
-        (0.92, 0.92, 0.0210 * dartos * sc, 0.0204 * dartos * sc, -0.04, 0.00, 0.00018 * dartos * sc, 0.04, 0.94),
-        (1.00, 0.83, 0.0160 * dartos * sc, 0.0154 * dartos * sc, -0.05, 0.00, 0.00012 * dartos * sc, 0.03, 0.72),
+    let scro_rings: [(f32, f32, f32, f32, f32, f32, f32, f32, f32); 7] = [
+        (0.14, 0.28, 0.0245 * dartos_neck * sc, 0.0252 * dartos_neck * sc, 0.01, 0.66, 0.00006 * sc, 0.02, 0.06),
+        (0.34, 0.66, 0.0292 * dartos_neck * sc, 0.0298 * dartos_neck * sc, 0.00, 0.18, 0.00012 * sc, 0.03, 0.24),
+        (0.52, 0.90, 0.0308 * dartos_r1 * sc,   0.0314 * dartos_r1 * sc,   0.00, 0.00, 0.00018 * dartos * sc, 0.04, 0.52),
+        (0.68, 0.99, 0.0312 * dartos * sc,      0.0316 * dartos * sc,     -0.01, 0.00, 0.00022 * dartos * sc, 0.05, 0.80),
+        (0.83, 0.98, 0.0300 * dartos * sc,      0.0302 * dartos * sc,     -0.02, 0.00, 0.00024 * dartos * sc, 0.05, 0.96),
+        (0.93, 0.89, 0.0250 * dartos * sc,      0.0250 * dartos * sc,     -0.04, 0.00, 0.00018 * dartos * sc, 0.04, 0.94),
+        (1.00, 0.79, 0.0185 * dartos * sc,      0.0184 * dartos * sc,     -0.05, 0.00, 0.00012 * dartos * sc, 0.03, 0.72),
     ];
 
     for (ri, &(td, zf, rx, rz, tilt_rad, host_b, raphe_d, lobe_b, asym_w)) in
@@ -1440,7 +1513,10 @@ pub(crate) fn extrude_male_genitalia(
         let u_ax = Vec3::X;
         let v_ax = vec3(0.0, st, ct);
         let down_ax = vec3(0.0, -ct, st);
-        let uv_v = 0.525 + 0.036 * ((ri as f32 + 1.0) / 7.0);
+        // Ring 0 is the smooth pelvic-floor fillet collar (`v_step = 0.45/7`); Rings 1..=6 occupy
+        // the canonical 6 scrotal sac UV bands (`1/7..=6/7`) monotonically up to the dome cap.
+        let uv_step = if ri == 0 { 0.45 } else { ri as f32 };
+        let uv_v = 0.525 + 0.036 * (uv_step / 7.0);
         let mut cur_ring = Vec::with_capacity(k_scro);
 
         for (ii, &phi) in scro_phis.iter().enumerate() {
@@ -1475,9 +1551,9 @@ pub(crate) fn extrude_male_genitalia(
                 let hp = scro_host_pts[ii];
                 let d_h = hp - scro_c;
                 let p_host_drop = vec3(
-                    scro_c.x + d_h.x * 0.95,
+                    scro_c.x + d_h.x * 0.94,
                     hp.y - y_drop,
-                    scro_c.z + d_h.z * 0.95 + zf * z_fwd,
+                    scro_c.z + d_h.z * 0.94 + zf * z_fwd,
                 );
                 p_host_drop * host_b + p_ideal * (1.0 - host_b)
             } else {
@@ -1668,11 +1744,12 @@ pub(crate) fn sculpt_female_cage_topology(
         // Labia minora & vestibule: r = 5..=9
         // Perineal body: r = 10..=11
         // Anal sphincter: r = 12..=14
-        let majora_r = smootherstep(0.6, 2.8, rf) * (1.0 - smootherstep(8.2, 11.4, rf));
-        let minora_r = smoothstep(3.8, 5.2, rf) * (1.0 - smoothstep(8.2, 9.8, rf));
+        let majora_r = smootherstep(1.6, 4.0, rf) * (1.0 - smootherstep(8.2, 11.4, rf));
+        let minora_r = smoothstep(4.2, 5.5, rf) * (1.0 - smoothstep(8.2, 9.8, rf));
         let perineum_r = gauss(rf - 10.6, 1.25);
-        // Feather mons strictly inside r=1..5 (zero jump at r=0 boundary -> eliminates eyebrow/moustache crease!).
-        let mons_r = smootherstep(0.9, 3.1, rf) * (1.0 - smootherstep(2.8, 5.2, rf));
+        // Smooth continuous pillowy mons/anterior-commissure dome peaking around r=2.8..4.0
+        // and tapering smoothly to 0 before r=0 and c=0,6 (zero boundary shadow or dark pits!).
+        let mons_r = smootherstep(0.9, 3.2, rf) * (1.0 - smootherstep(4.0, 6.4, rf));
 
         // Local row normal blends outward vulvar axis with local anterior-posterior curve.
         let p_prev = orig_grid_pos[r - 1][3];
@@ -1699,71 +1776,72 @@ pub(crate) fn sculpt_female_cage_topology(
 
             let mut disp = Vec3::ZERO;
 
-            // Smoothly feathered mons pubis cushion tapering strictly to 0 well inside r=1..2 and c=0,6.
+            // Continuous smooth pillowy mons/anterior-commissure dome across ALL inner columns
+            // (`c = 1..=5`) so the upper vulva flows organically like a real human mons with
+            // ZERO vertical diamond pits and ZERO outer diagonal "cat ears".
             if mons_r > 1e-4 {
-                let cx = 1.0 - smootherstep(0.6, 2.8, (c as f32 - 3.0).abs());
-                disp += n_local * ((0.0020 + 0.0008 * eng) * mons_r * cx * sc);
+                let col_u = (c as f32 - 3.0) / 3.0;
+                let cx = (1.0 - col_u * col_u).max(0.0).powf(1.35);
+                disp += n_local * ((0.0038 + 0.0012 * eng) * mons_r * cx * sc);
             }
 
             match c {
                 // Cols `c = 1, 5`: Soft rounded pillowy teardrop Labia Majora cushions
                 // gently meeting at rest (`eng = 0`) and parting smoothly with arousal.
                 1 | 5 => {
-                    let teardrop_env = (0.60 + 0.46 * gauss(rf - 5.6, 2.35)) * majora_r;
-                    let plump_out = (0.0068 + 0.0028 * eng + 0.0007 * perf - 0.0016 * pf_tone)
+                    let teardrop_env = (0.58 + 0.46 * gauss(rf - 6.0, 2.25)) * majora_r;
+                    let plump_out = (0.0062 + 0.0026 * eng + 0.0007 * perf - 0.0015 * pf_tone)
                         * teardrop_env;
-                    let teardrop_bow = gauss(rf - 5.6, 2.05) * majora_r;
-                    let end_taper = -(gauss(rf - 2.0, 1.15) + 1.05 * gauss(rf - 10.1, 1.25));
-                    let roll_lat = (0.0044 + 0.0022 * eng + 0.0005 * comp_open - 0.0014 * pf_tone)
+                    let teardrop_bow = gauss(rf - 6.0, 2.00) * majora_r;
+                    let post_taper = -0.0034 * gauss(rf - 10.1, 1.25) * smootherstep(7.0, 9.0, rf);
+                    let roll_lat = (0.0040 + 0.0020 * eng + 0.0005 * comp_open - 0.0012 * pf_tone)
                         * teardrop_bow
-                        + 0.0040 * end_taper
-                        - 0.0024 * majora_r;
+                        + post_taper
+                        - 0.0012 * majora_r;
                     disp += n_local * (plump_out * sc) + Vec3::X * (side * roll_lat * sc);
                 }
                 // Cols `c = 2, 4`: Softly feathered anterior commissure & Clitoral Hood
                 // wings (`r = 2..5`, strictly zero at r=0,1!) flowing into softly nested
                 // Labia Minora rims (`r = 5..8`) that open smoothly on arousal.
                 2 | 4 => {
-                    let hood_wing = gauss(rf - 3.35, 1.00) * smootherstep(1.2, 2.4, rf);
-                    let hood_out = (0.0030 + 0.0016 * eng - 0.0005 * pf_tone) * hood_wing;
-                    let hood_tuck_lat =
-                        -0.0006 * (1.0 - 0.70 * eng) * hood_wing;
-                    let min_out = (0.0028 + 0.0036 * eng + 0.0010 * perf)
-                        * (1.0 - 0.30 * pf_tone)
+                    let bridge_w = smootherstep(2.0, 3.8, rf) * (1.0 - smootherstep(4.2, 5.6, rf));
+                    let hood_out = (0.0022 + 0.0012 * eng - 0.0004 * pf_tone) * bridge_w;
+                    let min_out = (0.0028 + 0.0034 * eng + 0.0009 * perf)
+                        * (1.0 - 0.28 * pf_tone)
                         * minora_r;
                     let pleat = if r == 6 || r == 7 {
-                        (0.0005 + 0.0009 * eng) * (1.0 - 0.35 * pf_tone)
+                        (0.0004 + 0.0008 * eng) * (1.0 - 0.35 * pf_tone)
                     } else {
                         0.0
                     };
-                    let min_lat = (-0.0020 + 0.0034 * eng + 0.0006 * comp_open - 0.0012 * pf_tone)
+                    let min_lat = (-0.0016 + 0.0030 * eng + 0.0006 * comp_open - 0.0010 * pf_tone)
                         * minora_r;
-                    let sulcus_pinch = -0.0005 * gauss(rf - 9.4, 1.05);
+                    let sulcus_pinch = -0.0003 * gauss(rf - 9.4, 1.15);
                     disp += n_local * ((hood_out + min_out + pleat + sulcus_pinch) * sc)
-                        + Vec3::X * (side * (hood_tuck_lat + min_lat) * sc);
+                        + Vec3::X * (side * min_lat * sc);
                 }
                 // Center sagittal col `c = 3`: Smoothly feathered overhanging Clitoral Hood
                 // sheltering nested Clitoral Glans, softly closed cleft & smooth Perineum.
                 3 => {
-                    let hood_arch = gauss(rf - 3.30, 0.95) * smootherstep(1.2, 2.4, rf);
-                    let hood_out = (0.0036 + 0.0018 * eng - 0.0006 * pf_tone) * hood_arch;
-                    let hood_overhang = (-0.0012 + 0.0030 * eng) * hood_arch;
+                    let hood_arch = gauss(rf - 3.60, 1.15) * smootherstep(1.8, 3.0, rf);
+                    let hood_out = (0.0020 + 0.0014 * eng - 0.0004 * pf_tone) * hood_arch;
+                    let hood_overhang = (-0.0008 + 0.0024 * eng) * hood_arch;
                     disp += n_local * (hood_out * sc) + row_tan * (hood_overhang * sc);
 
-                    // Clitoral Glans tubercle at `r = 4`: sheltered cleanly underneath at Rest.
-                    let glans_w = gauss(rf - 4.0, 0.58);
+                    // Clitoral Glans tubercle at `r = 4`: sheltered smoothly underneath at Rest.
+                    let glans_w = gauss(rf - 4.2, 0.72);
                     let glans_out =
-                        (0.0012 + 0.0046 * eng + 0.0014 * perf - 0.0010 * pf_tone) * glans_w;
-                    let glans_nest = 0.0008 * (1.0 - eng) * glans_w;
+                        (0.0014 + 0.0038 * eng + 0.0012 * perf - 0.0008 * pf_tone) * glans_w;
+                    let glans_nest = 0.0006 * (1.0 - eng) * glans_w;
                     disp += n_local * (glans_out * sc) + row_tan * (glans_nest * sc);
 
-                    // Gentle upper vestibule cleft at `r = 5`.
-                    let upper_cleft = gauss(rf - 5.0, 0.58);
-                    disp += n_local * ((-0.0022 - 0.0012 * eng + 0.0006 * pf_tone) * upper_cleft * sc);
+                    // Soft upper vestibule transition at `r = 5` (gentle roll, zero dark pit!).
+                    let upper_cleft = gauss(rf - 5.1, 0.68);
+                    disp += n_local * ((-0.0008 - 0.0010 * eng + 0.0004 * pf_tone) * upper_cleft * sc);
 
                     // Smooth Perineal Body (`r = 10..11`) flowing gently toward anal dimple (no horizontal shelf!).
                     let perin_out = (0.0008 - 0.0018 * pf_tone) * perineum_r
-                        - 0.0008 * gauss(rf - 11.4, 0.65);
+                        - 0.0006 * gauss(rf - 11.4, 0.72);
                     disp += n_local * (perin_out * sc);
                 }
                 _ => {}
@@ -2247,16 +2325,16 @@ pub(crate) fn sculpt_native_pelvis(
                 if env > 1e-4 {
                     if facing > 1e-4 {
                         // Soft feathered fatty mons pubis mound tapering seamlessly across r=0 (no moustache crease).
-                        let mons = (0.0024 + 0.0008 * eng)
-                            * gauss(ax, 0.052)
-                            * gauss(lz - 0.068, 0.042)
+                        let mons = (0.0022 + 0.0007 * eng)
+                            * gauss(ax, 0.056)
+                            * gauss(lz - 0.068, 0.046)
                             * facing
                             * env;
-                        // Subtle post-CC interlabial sulcus groove right between majora (`ax ≈ 14mm`)
-                        // and minora (`ax ≈ 7mm`) along `ax ≈ 10.2mm` (never touching outer crease `12.5mm`)!
-                        let sulcus_x = 0.0100 + 0.0005 * eng - 0.0009 * pf_tone;
-                        let sulcus_z = gauss(lz - 0.008, 0.025) * (1.0 - smootherstep(0.012, 0.028, -lz));
-                        let sulcus = -0.0018 * gauss(ax - sulcus_x, 0.0026) * sulcus_z * facing * env;
+                        // Very gentle wide interlabial roll (no razor-narrow 2.6 mm trench that
+                        // creates dark painted outlines on smooth skin!).
+                        let sulcus_x = 0.0110 + 0.0005 * eng - 0.0008 * pf_tone;
+                        let sulcus_z = gauss(lz - 0.002, 0.020) * (1.0 - smootherstep(0.010, 0.024, -lz));
+                        let sulcus = -0.00045 * gauss(ax - sulcus_x, 0.0052) * sulcus_z * facing * env;
 
                         let n_sag = vec3(0.0, n.y, n.z).normalize_or(out_ax);
                         let sculpt_dir = (n_sag * 0.40 + out_ax * 0.60).normalize_or(out_ax);
@@ -2293,35 +2371,38 @@ pub(crate) fn sculpt_native_pelvis(
                     let clit_muc = (1.0 - smootherstep(0.0016, 0.0046, d_clit))
                         * under_hood
                         * (0.18 + 0.82 * eng);
-                    let minora_muc = gauss(ax, 0.0086 + 0.0026 * eng - 0.0012 * pf_tone)
-                        * gauss(lz - 0.008, 0.023)
-                        * (1.0 - smootherstep(0.012, 0.028, -lz))
+                    let minora_muc = gauss(ax, 0.0058 + 0.0022 * eng - 0.0010 * pf_tone)
+                        * gauss(lz + 0.002, 0.015)
+                        * (1.0 - smootherstep(0.012, 0.024, lz))
+                        * (1.0 - smootherstep(0.012, 0.026, -lz))
                         * env;
 
                     // Clear Rest -> MidArousal -> PeakPlateau vascular flush progression:
                     // subtle muted natural rose inside the closed cleft at Rest, deepening into
-                    // rich warm vascular rose-crimson at arousal!
+                    // rich warm vascular rose-crimson at arousal (strictly inside vestibule/minora,
+                    // NEVER bleeding red-brown onto the front mons or outer labia majora!).
                     let arousal_tint = 0.34 + 0.66 * flush;
-                    mucosa = ((minora_muc * 0.82 + in_vest_cavity * 0.96 + clit_muc * 0.84) * arousal_tint
-                        + in_anus * 0.38)
+                    mucosa = ((minora_muc * 0.78 + in_vest_cavity * 0.96 + clit_muc * 0.82) * arousal_tint
+                        + in_anus * 0.34)
                         .clamp(0.0, 0.96);
 
                     // Soft natural cavity shading (gentle closed cleft & tucked dimple at rest,
                     // deepening naturally as vestibule parts on arousal).
-                    let vest_shade = (0.28 + 0.36 * eng) * deep_vest;
-                    let anus_shade = 0.26 * deep_anus;
-                    cavity_dark = (vest_shade + anus_shade).clamp(0.0, 0.66);
+                    let vest_shade = (0.24 + 0.32 * eng) * deep_vest;
+                    let anus_shade = 0.22 * deep_anus;
+                    cavity_dark = (vest_shade + anus_shade).clamp(0.0, 0.62);
 
-                    // Subtle natural physiological hyperpigmentation on labia majora outer skin,
-                    // interlabial crease, and perianal rosette.
+                    // Ultra-subtle natural skin warmth on labia majora & perianal verge
+                    // (clean creamy skin continuity matching reference models, zero dark smudge!).
                     let maj_pig = gauss(ax - 0.0155, 0.0085)
-                        * gauss(lz - 0.008, 0.032)
-                        * (1.0 - smootherstep(0.018, 0.044, -lz))
+                        * gauss(lz + 0.002, 0.022)
+                        * (1.0 - smootherstep(0.014, 0.028, lz))
+                        * (1.0 - smootherstep(0.018, 0.040, -lz))
                         * env;
                     let perianal_pig = (1.0 - smootherstep(0.010, 0.024, anus_rad))
                         * gauss(lz + 0.044, 0.014)
                         * env;
-                    hyperpig = (maj_pig * 0.34 + perianal_pig * 0.55).clamp(0.0, 0.65);
+                    hyperpig = (maj_pig * 0.09 + perianal_pig * 0.32).clamp(0.0, 0.45);
                 }
             }
             PelvicAnatomyKind::Male => {
