@@ -567,10 +567,10 @@ impl MaleDartosSdf {
         //    Uses `softplus_pos(-d)` + `soft_cap(...)` + continuous `move_safety_scale`
         //    so every vertex trajectory is `C^2`-smooth in `engorgement` & `pf_tone`
         //    (preserving < 1.0 mm `PelvicLiveDriver` 9-node LUT parity!).
-        let max_step = 0.0031 * sc;
+        let max_step = 0.0033 * sc;
         let soft_eps = 0.0022 * sc;
         for step in 0..2 {
-            let strength = if step == 0 { 0.46 } else { 0.32 };
+            let strength = if step == 0 { 0.48 } else { 0.33 };
             let mut deltas = Vec::with_capacity(active.len());
             for &(vi, w) in &active {
                 let p = pos[vi];

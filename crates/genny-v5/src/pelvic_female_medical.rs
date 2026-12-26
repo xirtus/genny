@@ -72,14 +72,14 @@ impl Default for FemaleVulvarMorphometry {
             majora_crest_x_m: 0.0225,
             majora_length_m: 0.0800,
             sulcus_center_x_m: 0.0112,
-            sulcus_depth_m: 0.0048,
-            minora_crest_x_m: 0.0068,
+            sulcus_depth_m: 0.0046,
+            minora_crest_x_m: 0.0066,
             minora_length_m: 0.0440,
             minora_lr_asymmetry: 0.07,
-            clitoral_glans_width_m: 0.0052,
-            clitoral_glans_length_m: 0.0062,
-            hood_overhang_recess_m: 0.0036,
-            glans_to_urethra_m: 0.0205,
+            clitoral_glans_width_m: 0.0050,
+            clitoral_glans_length_m: 0.0058,
+            hood_overhang_recess_m: 0.0032,
+            glans_to_urethra_m: 0.0200,
             harts_line_width_m: 0.0022,
         }
     }
@@ -1065,7 +1065,7 @@ pub(crate) fn sculpt_female_medical_cage(
     //   k=4: 11.0 mm (Dedicated Interlabial Sulcus valley!)
     //   k=5: 14.1 mm (Inner Labia Majora shoulder)
     //   k=6: 16.5 mm (Anchored Stage-2 boundary — medial crest of Labia Majora!)
-    const COL_FRAC_MID: [f32; 7] = [0.00, 0.142, 0.256, 0.390, 0.615, 0.825, 1.00];
+    const COL_FRAC_MID: [f32; 7] = [0.00, 0.160, 0.268, 0.390, 0.615, 0.825, 1.00];
 
     let mut base_s2 = orig_s2.clone();
     for gr in 1..s2_rows {
@@ -1105,7 +1105,7 @@ pub(crate) fn sculpt_female_medical_cage(
         // Start labia minora cleanly below the hood pocket cul-de-sac (`gr >= 7`) so Peak
         // engorgement never slams a vertical minora wall sideways into the recessed pocket!
         let minora_ap = smootherstep(7.0, 10.2, grf) * (1.0 - smootherstep(19.0, 22.2, grf));
-        let sulcus_ap = smootherstep(3.5, 7.0, grf) * (1.0 - smootherstep(19.5, 22.8, grf));
+        let sulcus_ap = smootherstep(5.6, 8.8, grf) * (1.0 - smootherstep(19.5, 22.8, grf));
         let mons_ap = smootherstep(0.2, 2.0, grf) * (1.0 - smootherstep(2.8, 5.4, grf));
 
         for gc in 0..=s2_cols {
@@ -1146,10 +1146,11 @@ pub(crate) fn sculpt_female_medical_cage(
             }
 
             // B. Dedicated Interlabial Sulcus Valley (`k = 4`, `|x| ≈ 11.2 mm`):
-            //    Crisp continuous 4.8 mm valley separating outer majora (`k=5,6`) from minora (`k=3`)!
+            //    Smooth anatomical groove starting cleanly below the anterior commissure
+            //    so the anterior labia majora softly cradle the hood with zero dark side canyons!
             if k == 4 && sulcus_ap > 1e-4 {
                 let sulcus_d =
-                    (morph.sulcus_depth_m + 0.0006 * eng - 0.0005 * pf_tone) * sulcus_ap;
+                    (morph.sulcus_depth_m + 0.0005 * eng - 0.0004 * pf_tone) * sulcus_ap;
                 disp -= n_local * (sulcus_d * sc);
             } else if k == 5 && sulcus_ap > 1e-4 {
                 // Plump medial cushion wall of labia majora rising smoothly out of the sulcus.
@@ -1157,99 +1158,102 @@ pub(crate) fn sculpt_female_medical_cage(
                 disp += n_local * (shoulder_out * sc);
             }
 
-            // C. Distinct 3D Sculpted Labia Minora Folds (`k = 2, 3` — NEVER eaten by `vest_loop`!)
+            // C. Delicate 3D Sculpted Labia Minora Folds (`k = 2, 3`, tucked neatly inside majora!)
             if k == 3 && minora_ap > 1e-4 {
                 let scallop = 1.0
-                    + 0.075 * ((grf - 10.0) * 0.55 + side * 0.7).sin()
-                    + 0.040 * ((grf - 8.0) * 1.15 - side * 0.4).cos();
-                let arch_env = (0.68 + 0.36 * gauss(grf - 13.0, 5.0)) * minora_ap;
-                let crest_out = (0.0046 + 0.0066 * eng + 0.0012 * perf - 0.0010 * pf_tone)
+                    + 0.065 * ((grf - 10.0) * 0.55 + side * 0.7).sin()
+                    + 0.035 * ((grf - 8.0) * 1.15 - side * 0.4).cos();
+                let arch_env = (0.68 + 0.34 * gauss(grf - 13.0, 5.0)) * minora_ap;
+                let crest_out = (0.0036 + 0.0060 * eng + 0.0010 * perf - 0.0008 * pf_tone)
                     * arch_env
                     * lr_asym
                     * scallop;
-                let crest_lat = (-0.0009 + 0.0032 * eng + 0.0009 * comp_open - 0.0007 * pf_tone)
+                let crest_lat = (-0.0012 + 0.0024 * eng + 0.0007 * comp_open - 0.0006 * pf_tone)
                     * minora_ap
                     * lr_asym;
                 disp += n_local * (crest_out * sc) + Vec3::X * (side * crest_lat * sc);
             } else if k == 2 && minora_ap > 1e-4 {
-                let wall_out = (0.0014 + 0.0036 * eng + 0.0008 * perf - 0.0006 * pf_tone)
+                let wall_out = (0.0012 + 0.0028 * eng + 0.0006 * perf - 0.0005 * pf_tone)
                     * minora_ap
                     * lr_asym;
                 let wall_lat =
-                    (-0.0005 + 0.0024 * eng + 0.0006 * comp_open - 0.0005 * pf_tone) * minora_ap;
+                    (-0.0007 + 0.0018 * eng + 0.0005 * comp_open - 0.0004 * pf_tone) * minora_ap;
                 disp += n_local * (wall_out * sc) + Vec3::X * (side * wall_lat * sc);
             }
 
-            // D. True 3D Overhanging Clitoral Hood (Prepuce) + Sub-Preputial Pocket
-            //    + Distinct Clitoral Glans Dome (`~5.0–5.7 mm` W × `~6.2 mm` L) + Bilateral Frenulum!
+            // D. Compact, Sleek, Tucked Overhanging Clitoral Hood (Prepuce) + Sub-Preputial Pocket
+            //    + Delicate Clitoral Glans (`~4.5–5.2 mm` W) + Bilateral Frenulum:
+            //    Proportioned to match Kreklau et al. (2018) & V_and_A reference morphometry —
+            //    hood stays low, narrow, and nestled flush inside the anterior commissure rather
+            //    than protruding outward and parting the anterior labia!
             if k <= 3 && (2..=12).contains(&gr) {
                 let hood_h_x = match k {
                     0 => 1.00f32,
-                    1 => 0.94,
-                    2 => 0.78,
-                    _ => 0.42,
+                    1 => 0.78,
+                    2 => 0.36,
+                    _ => 0.08,
                 };
                 let hood_z_x = match k {
                     0 => 1.00f32,
-                    1 => 0.94,
-                    2 => 0.76,
-                    _ => 0.38,
+                    1 => 0.82,
+                    2 => 0.42,
+                    _ => 0.10,
                 };
                 let pocket_z_x = match k {
                     0 => 1.00f32,
-                    1 => 0.94,
-                    2 => 0.76,
-                    _ => 0.38,
+                    1 => 0.86,
+                    2 => 0.48,
+                    _ => 0.14,
                 };
-                let retract_z = 0.0018 * eng;
+                let retract_z = 0.0014 * eng;
 
                 match gr {
                     2 => {
-                        disp += out_ax * ((0.0048 + 0.0005 * eng) * hood_h_x * sc)
-                            + z_ax * ((-0.0006 + 0.25 * retract_z) * hood_z_x * sc);
+                        disp += out_ax * ((0.0024 + 0.0003 * eng) * hood_h_x * sc)
+                            + z_ax * ((-0.0004 + 0.25 * retract_z) * hood_z_x * sc);
                     }
                     3 => {
-                        disp += out_ax * ((0.0104 + 0.0010 * eng - 0.0004 * pf_tone) * hood_h_x * sc)
-                            + z_ax * ((-0.0044 + 0.65 * retract_z) * hood_z_x * sc);
+                        disp += out_ax * ((0.0060 + 0.0007 * eng - 0.0003 * pf_tone) * hood_h_x * sc)
+                            + z_ax * ((-0.0038 + 0.65 * retract_z) * hood_z_x * sc);
                     }
                     4 => {
-                        disp += out_ax * ((0.0096 + 0.0009 * eng - 0.0004 * pf_tone) * hood_h_x * sc)
-                            + z_ax * ((-0.0086 + retract_z) * hood_z_x * sc);
+                        disp += out_ax * ((0.0056 + 0.0006 * eng - 0.0003 * pf_tone) * hood_h_x * sc)
+                            + z_ax * ((-0.0080 + retract_z) * hood_z_x * sc);
                     }
                     5 => {
-                        disp += out_ax * ((0.0072 + 0.0005 * eng) * hood_h_x * sc)
-                            + z_ax * ((-0.0044 + 0.70 * retract_z) * hood_z_x * sc);
+                        disp += out_ax * ((0.0040 + 0.0004 * eng) * hood_h_x * sc)
+                            + z_ax * ((-0.0038 + 0.70 * retract_z) * hood_z_x * sc);
                     }
                     6 => {
-                        disp += out_ax * ((0.0042 + 0.0003 * eng) * hood_h_x * sc)
-                            + z_ax * ((0.0024 - 0.30 * retract_z) * pocket_z_x * sc);
+                        disp += out_ax * ((0.0020 + 0.0002 * eng) * hood_h_x * sc)
+                            + z_ax * ((0.0030 - 0.30 * retract_z) * pocket_z_x * sc);
                     }
                     7 => {
-                        disp += out_ax * ((0.0014 + 0.0004 * eng) * hood_h_x * sc)
-                            + z_ax * ((0.0058 - 0.40 * retract_z) * pocket_z_x * sc);
+                        disp += out_ax * ((0.0006 + 0.0003 * eng) * hood_h_x * sc)
+                            + z_ax * ((0.0066 - 0.40 * retract_z) * pocket_z_x * sc);
                     }
                     8 => {
                         let glans_x = match k {
                             0 => 1.00f32,
                             1 => 0.86,
-                            2 => 0.14,
+                            2 => 0.10,
                             _ => 0.0,
                         };
-                        let floor_h = (0.0024 + 0.0036 * eng + 0.0008 * perf - 0.0003 * pf_tone)
-                            * glans_x.max(0.22 * pocket_z_x);
-                        let floor_z = (0.0020 - 0.0007 * eng) * pocket_z_x;
+                        let floor_h = (0.0018 + 0.0028 * eng + 0.0007 * perf - 0.0002 * pf_tone)
+                            * glans_x.max(0.20 * pocket_z_x);
+                        let floor_z = (0.0022 - 0.0006 * eng) * pocket_z_x;
                         disp += out_ax * (floor_h * sc) + z_ax * (floor_z * sc);
                     }
                     9 => {
                         let glans_x = match k {
                             0 => 1.00f32,
-                            1 => 0.86,
-                            2 => 0.14,
+                            1 => 0.88,
+                            2 => 0.10,
                             _ => 0.0,
                         };
                         if glans_x > 0.0 {
                             let dome_h =
-                                (0.0056 + 0.0054 * eng + 0.0012 * perf - 0.0005 * pf_tone)
+                                (0.0046 + 0.0044 * eng + 0.0010 * perf - 0.0004 * pf_tone)
                                     * glans_x;
                             let nest_z = (0.0006 - 0.0004 * eng) * glans_x;
                             disp += out_ax * (dome_h * sc) + z_ax * (nest_z * sc);

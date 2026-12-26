@@ -438,10 +438,14 @@ fn m2_female_kintsugi_teardrop_majora_and_smooth_concentric_anus() {
         let mut best_out = f32::NEG_INFINITY;
         let mut best_x = 0.0f32;
         for (i, &p) in h.positions.iter().enumerate() {
+            let uv = h.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            // Scope strictly to the anterior vulvar UV patch (matching `pelvis_qa.rs`),
+            // excluding flanking upper-thigh and lower-abdomen vertices.
+            let in_vulvar_uv = (0.515..=0.600).contains(&uv[1]) && (uv[0] <= 0.62 || uv[0] >= 0.88);
             let pel = h.bones[i][0] == HumanBone::Pelvis as u8 && h.weights[i][0] > 0.65;
             let lz = (p - pf).dot(z_ax) / sc;
             let ax = p.x.abs();
-            if pel && lz >= z_lo && lz <= z_hi && ax >= 0.006 * sc && ax <= 0.028 * sc {
+            if pel && in_vulvar_uv && lz >= z_lo && lz <= z_hi && ax >= 0.006 * sc && ax <= 0.028 * sc {
                 let d_out = (p - pf).dot(out_ax);
                 if d_out > best_out {
                     best_out = d_out;
