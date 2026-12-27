@@ -193,7 +193,7 @@ pub const FACE_CHANNEL_NAMES: [&str; FACE_MUSCLE_CHANNELS] = [
 /// Returns `true` for signed bipolar channels clamped to `-1.0..=1.0`.
 #[must_use]
 pub const fn is_bipolar_channel(idx: usize) -> bool {
-    matches!(idx, 52..=55 | 59 | 61 | 63 | 64)
+    matches!(idx, 52..=55 | 59 | 61..=64)
 }
 
 #[inline]
@@ -1366,24 +1366,13 @@ impl FaceInstinct {
         }
 
         let mut h = [0.0f32; FACE_HIDDEN_DIM];
-        for i in 0..FACE_HIDDEN_DIM {
-            let row = &self.w1[i * FACE_CONTEXT_DIM..(i + 1) * FACE_CONTEXT_DIM];
-            let mut sum = self.b1[i];
-            for j in 0..FACE_CONTEXT_DIM {
-                sum += row[j] * x[j];
-            }
-            h[i] = sum.tanh();
+        crate::instinct::matvec_f32_rows4(&self.w1, &self.b1, &x, &mut h, false);
+        for v in &mut h {
+            *v = v.tanh();
         }
 
         let mut out = FaceMuscleState::neutral();
-        for o in 0..FACE_MUSCLE_CHANNELS {
-            let row = &self.w2[o * FACE_HIDDEN_DIM..(o + 1) * FACE_HIDDEN_DIM];
-            let mut sum = self.b2[o];
-            for i in 0..FACE_HIDDEN_DIM {
-                sum += row[i] * h[i];
-            }
-            out.values[o] = sum;
-        }
+        crate::instinct::matvec_f32_rows4(&self.w2, &self.b2, &h, &mut out.values, false);
         out.sanitized();
         out
     }
@@ -2135,7 +2124,7 @@ mod tests {
         assert_eq!(FACE_CHANNEL_NAMES[64], "tongue_up");
 
         for i in 0..FACE_MUSCLE_CHANNELS {
-            let bipolar = matches!(i, 52..=55 | 59 | 61 | 63 | 64);
+            let bipolar = matches!(i, 52..=55 | 59 | 61..=64);
             assert_eq!(is_bipolar_channel(i), bipolar);
         }
 
@@ -2578,5 +2567,110 @@ mod tests {
         v1_bytes.truncate(v1_bytes.len() - FACE_MUSCLE_CHANNELS * 4);
         let decoded_v1 = FaceInstinct::from_bytes(&v1_bytes).expect("decode legacy v1");
         assert_eq!(decoded_v1.channel_tau_s, default_channel_tau_s(trained.tau_s));
+    }
+
+    #[test]
+    fn face_instinct_predict_simd_matches_scalar_reference_and_zero_nan() {
+        let model = FaceInstinct::train_default_starter();
+
+        let predict_scalar_ref = |m: &FaceInstinct, ctx: &FaceContext| -> FaceMuscleState {
+            let raw = ctx.sanitized().to_array();
+            let mut x = [0.0f32; FACE_CONTEXT_DIM];
+            for i in 0..FACE_CONTEXT_DIM {
+                let std = m.in_std[i].max(1e-6);
+                x[i] = (raw[i] - m.in_mean[i]) / std;
+            }
+            let mut h = [0.0f32; FACE_HIDDEN_DIM];
+            for i in 0..FACE_HIDDEN_DIM {
+                let row = &m.w1[i * FACE_CONTEXT_DIM..(i + 1) * FACE_CONTEXT_DIM];
+                let mut sum = m.b1[i];
+                for j in 0..FACE_CONTEXT_DIM {
+                    sum += row[j] * x[j];
+                }
+                h[i] = sum.tanh();
+            }
+            let mut out = FaceMuscleState::neutral();
+            for o in 0..FACE_MUSCLE_CHANNELS {
+                let row = &m.w2[o * FACE_HIDDEN_DIM..(o + 1) * FACE_HIDDEN_DIM];
+                let mut sum = m.b2[o];
+                for i in 0..FACE_HIDDEN_DIM {
+                    sum += row[i] * h[i];
+                }
+                out.values[o] = sum;
+            }
+            out.sanitized();
+            out
+        };
+
+        let contexts = [
+            FaceContext::default(),
+            FaceContext {
+                valence: 0.9,
+                arousal: 0.75,
+                social_smile: 1.0,
+                gaze_x: -0.4,
+                gaze_y: 0.3,
+                ..Default::default()
+            },
+            FaceContext {
+                valence: -0.95,
+                arousal: 0.85,
+                dominance: 0.95,
+                pain: 0.6,
+                effort: 0.9,
+                heart_norm: 0.95,
+                breath_phase: 0.5,
+                speech_energy: 0.8,
+                speech_open: 0.7,
+                ..Default::default()
+            },
+            FaceContext {
+                surprise: 0.95,
+                disgust: 0.45,
+                fatigue: 0.7,
+                fear: 0.8,
+                ..Default::default()
+            },
+        ];
+
+        let mut max_diff = 0.0f32;
+        for ctx in &contexts {
+            let simd = model.predict(ctx);
+            let scalar = predict_scalar_ref(&model, ctx);
+            for c in 0..FACE_MUSCLE_CHANNELS {
+                assert!(simd.values[c].is_finite(), "channel {c} must be finite");
+                let diff = (simd.values[c] - scalar.values[c]).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff < 1e-5,
+                    "SIMD vs scalar mismatch at ch={c}: simd={} scalar={} diff={diff}",
+                    simd.values[c],
+                    scalar.values[c]
+                );
+            }
+        }
+        assert!(max_diff < 1e-5);
+
+        // Non-finite inputs must produce strictly finite, sanitized muscle outputs.
+        let bad_ctx = FaceContext {
+            valence: f32::NAN,
+            arousal: f32::INFINITY,
+            dominance: f32::NEG_INFINITY,
+            social_smile: f32::NAN,
+            effort: f32::INFINITY,
+            pain: f32::NEG_INFINITY,
+            surprise: f32::NAN,
+            disgust: f32::INFINITY,
+            heart_norm: f32::NAN,
+            breath_phase: f32::INFINITY,
+            fatigue: f32::NEG_INFINITY,
+            fear: f32::NAN,
+            gaze_x: f32::INFINITY,
+            gaze_y: f32::NEG_INFINITY,
+            speech_energy: f32::NAN,
+            speech_open: f32::INFINITY,
+        };
+        let safe = model.predict(&bad_ctx);
+        assert!(safe.values.iter().all(|v| v.is_finite()));
     }
 }

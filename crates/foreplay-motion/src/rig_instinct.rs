@@ -11,9 +11,10 @@
 //! - `/rig/biped/anatomy` ([`RigClass::BipedAnatomy`]): pelvic, chest, soft-tissue,
 //!   and anatomical extra bones on a biped.
 //! - `/rig/biped/face` ([`RigClass::BipedFace`]): 65-channel scalar FACS facial
-//!   muscle controller (`FPFACE01`, strictly excluded from `BipedAnatomy`).
-//! - `/rig/biped/aux` ([`RigClass::BipedAux`]): fingers, jaw, eyes, ears, hair,
-//!   cloth, and non-anatomy extra bones on a biped.
+//!   muscle controller (`FPFACE01`, including jaw, eyes, lips, brows; strictly
+//!   excluded from `BipedAnatomy`).
+//! - `/rig/biped/aux` ([`RigClass::BipedAux`]): fingers, ears, hair, cloth, and
+//!   non-anatomy, non-face extra bones on a biped.
 //! - `/rig/quadruped` ([`RigClass::Quadruped`]): horses, dogs, wolves, deer, etc.
 //! - `/rig/arachnid` ([`RigClass::Arachnid`]): 8-legged spiders and similar rigs.
 //! - `/rig/avian` ([`RigClass::Avian`]): birds and winged creatures.
@@ -23,11 +24,24 @@
 //! and [`RigInstinct::apply_checked`] (and multi-bus routing via [`InstinctBus`]):
 //! signals from one `RigClass` or schema **never** mutate a different rig class.
 
-use crate::instinct::{bend, turn};
+use crate::instinct::{dot_f32_unrolled4, matvec_f32_rows4, silu, turn};
 use crate::skeleton::Skeleton;
 use bevy_math::{Quat, Vec3};
-use std::collections::HashSet;
 use std::fmt;
+
+/// Stack scratch width for zero-alloc forward passes.
+const STACK_SCRATCH: usize = 256;
+
+#[inline(always)]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
 
 /// Binary magic header for generalized rig instinct payloads.
 pub const RIG_INSTINCT_MAGIC: &[u8; 8] = b"FPINST02";
@@ -65,18 +79,103 @@ impl RigClass {
         }
     }
 
+    /// Compact static label for built-in rig classes (zero allocations).
+    #[must_use]
+    pub const fn as_static_label(&self) -> Option<&'static str> {
+        match self {
+            Self::BipedCore => Some("biped_core"),
+            Self::BipedAnatomy => Some("biped_anatomy"),
+            Self::BipedAux => Some("biped_aux"),
+            Self::BipedFace => Some("biped_face"),
+            Self::Quadruped => Some("quadruped"),
+            Self::Arachnid => Some("arachnid"),
+            Self::Avian => Some("avian"),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Compact static OSC namespace for built-in rig classes (zero allocations).
+    #[must_use]
+    pub const fn as_static_namespace(&self) -> Option<&'static str> {
+        match self {
+            Self::BipedCore => Some("/rig/biped/core"),
+            Self::BipedAnatomy => Some("/rig/biped/anatomy"),
+            Self::BipedAux => Some("/rig/biped/aux"),
+            Self::BipedFace => Some("/rig/biped/face"),
+            Self::Quadruped => Some("/rig/quadruped"),
+            Self::Arachnid => Some("/rig/arachnid"),
+            Self::Avian => Some("/rig/avian"),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Zero-alloc feed of this class's canonical label bytes into a streaming hasher.
+    fn feed_label_hash(&self, mut mix: impl FnMut(&[u8])) {
+        if let Some(lbl) = self.as_static_label() {
+            mix(&(lbl.len() as u32).to_le_bytes());
+            mix(lbl.as_bytes());
+            return;
+        }
+        let Self::Custom(raw) = self else { return };
+        // Compute slugified byte length without allocating.
+        let mut slug_len = 0u32;
+        let mut prev_dash = false;
+        let mut saw_any = false;
+        let mut pending_dash = false;
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() {
+                if pending_dash {
+                    slug_len += 1;
+                    pending_dash = false;
+                }
+                slug_len += 1;
+                prev_dash = false;
+                saw_any = true;
+            } else if !prev_dash && saw_any {
+                pending_dash = true;
+                prev_dash = true;
+            }
+        }
+        let total_len = if slug_len == 0 {
+            "custom:rig".len() as u32
+        } else {
+            "custom:".len() as u32 + slug_len
+        };
+        mix(&total_len.to_le_bytes());
+        mix(b"custom:");
+        if slug_len == 0 {
+            mix(b"rig");
+            return;
+        }
+        let mut prev_dash = false;
+        let mut saw_any = false;
+        let mut pending_dash = false;
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() {
+                if pending_dash {
+                    mix(b"-");
+                    pending_dash = false;
+                }
+                let lo = b.to_ascii_lowercase();
+                mix(std::slice::from_ref(&lo));
+                prev_dash = false;
+                saw_any = true;
+            } else if !prev_dash && saw_any {
+                pending_dash = true;
+                prev_dash = true;
+            }
+        }
+    }
+
     /// Compact stable label stored in binary headers and JSON manifests.
     #[must_use]
     pub fn as_label(&self) -> String {
-        match self {
-            Self::BipedCore => "biped_core".into(),
-            Self::BipedAnatomy => "biped_anatomy".into(),
-            Self::BipedAux => "biped_aux".into(),
-            Self::BipedFace => "biped_face".into(),
-            Self::Quadruped => "quadruped".into(),
-            Self::Arachnid => "arachnid".into(),
-            Self::Avian => "avian".into(),
-            Self::Custom(s) => format!("custom:{}", slugify_segment(s)),
+        if let Some(lbl) = self.as_static_label() {
+            lbl.into()
+        } else if let Self::Custom(s) = self {
+            format!("custom:{}", slugify_segment(s))
+        } else {
+            String::new()
         }
     }
 
@@ -185,6 +284,8 @@ pub enum RigError {
     SchemaMismatch { expected: u64, got: u64 },
     BusNotFound(String),
     BusMuted(String),
+    BufferTooSmall { needed: usize, got: usize },
+    InvalidNetwork,
 }
 
 impl fmt::Display for RigError {
@@ -201,6 +302,10 @@ impl fmt::Display for RigError {
             }
             Self::BusNotFound(ns) => write!(f, "rig bus not found: {ns}"),
             Self::BusMuted(ns) => write!(f, "rig bus is muted: {ns}"),
+            Self::BufferTooSmall { needed, got } => {
+                write!(f, "output buffer too small: need {needed} floats, got {got}")
+            }
+            Self::InvalidNetwork => write!(f, "rig instinct network topology is invalid"),
         }
     }
 }
@@ -302,7 +407,9 @@ impl RigSchema {
     }
 
     /// Deterministic FNV-1a 64-bit hash identifying this exact rig contract
-    /// `(rig_class, namespace, root, tips, channels)`.
+    /// `(rig_class, namespace, root, scale_m, tips, channels + rest poses)`.
+    ///
+    /// Zero allocations; normalizes `-0.0` to `+0.0` before mixing float bits.
     #[must_use]
     pub fn schema_hash(&self) -> u64 {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -318,9 +425,10 @@ impl RigSchema {
             mix(hash, &(s.len() as u32).to_le_bytes());
             mix(hash, s.as_bytes());
         };
-        mix_str(&mut h, &self.rig_class.as_label());
+        self.rig_class.feed_label_hash(|bytes| mix(&mut h, bytes));
         mix_str(&mut h, &self.namespace);
         mix_str(&mut h, &self.root);
+        mix(&mut h, &canonical_f32_bits(self.scale_m).to_le_bytes());
         mix(&mut h, &(self.tips.len() as u32).to_le_bytes());
         for t in &self.tips {
             mix_str(&mut h, t);
@@ -331,6 +439,12 @@ impl RigSchema {
             mix_str(&mut h, &ch.name);
             mix_str(&mut h, &ch.parent);
             mix(&mut h, &[u8::from(ch.predict_pos)]);
+            for &v in &ch.rest_local_pos {
+                mix(&mut h, &canonical_f32_bits(v).to_le_bytes());
+            }
+            for &v in &ch.rest_local_rot {
+                mix(&mut h, &canonical_f32_bits(v).to_le_bytes());
+            }
         }
         h
     }
@@ -362,8 +476,11 @@ impl RigSchema {
     /// Checks structural invariants, OSC namespace agreement, and finiteness.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        let expected_ns = self.rig_class.namespace();
-        if self.namespace != expected_ns
+        let ns_ok = match self.rig_class.as_static_namespace() {
+            Some(expected) => self.namespace == expected,
+            None => self.namespace == self.rig_class.namespace(),
+        };
+        if !ns_ok
             || self.root.is_empty()
             || !self.scale_m.is_finite()
             || self.scale_m <= 0.0
@@ -377,12 +494,13 @@ impl RigSchema {
         if self.tips.iter().any(|t| t.is_empty() || t.len() > MAX_NAME_BYTES) {
             return false;
         }
-        let prefix = format!("{}/", self.namespace);
+        let ns_len = self.namespace.len();
         for ch in &self.channels {
             if ch.name.is_empty()
                 || ch.name.len() > MAX_NAME_BYTES
                 || ch.parent.len() > MAX_NAME_BYTES
-                || !ch.address.starts_with(&prefix)
+                || !ch.address.starts_with(self.namespace.as_str())
+                || ch.address.as_bytes().get(ns_len) != Some(&b'/')
                 || !ch.rest_local_pos.iter().all(|v| v.is_finite())
                 || !ch.rest_local_rot.iter().all(|v| v.is_finite())
             {
@@ -426,7 +544,217 @@ pub struct RigInstinct {
     pub sources: String,
 }
 
+fn predict_into_stack<const N: usize>(
+    rig: &RigInstinct,
+    root: (Vec3, Quat),
+    tips: &[Vec3],
+    out: &mut [f32],
+) -> Result<usize, RigError> {
+    let last = rig.layers.len() - 1;
+    let in_dim = rig.schema.input_dim();
+    let out_dim = rig.schema.output_dim();
+    let mut buf_a = [0.0f32; N];
+    let mut buf_b = [0.0f32; N];
+
+    let inv_scale = 1.0 / rig.schema.scale_m.max(1e-5);
+    let back = root.1.inverse();
+    let tip_count = rig.schema.tips.len();
+    for k in 0..tip_count {
+        let base = k * 3;
+        let raw = if let Some(&t) = tips.get(k) {
+            ((back * (t - root.0)) * inv_scale).to_array()
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        buf_a[base] = (raw[0] - rig.mean[base]) * rig.scale[base];
+        buf_a[base + 1] = (raw[1] - rig.mean[base + 1]) * rig.scale[base + 1];
+        buf_a[base + 2] = (raw[2] - rig.mean[base + 2]) * rig.scale[base + 2];
+    }
+    let up = (back * Vec3::Y).to_array();
+    let up_base = tip_count * 3;
+    buf_a[up_base] = (up[0] - rig.mean[up_base]) * rig.scale[up_base];
+    buf_a[up_base + 1] = (up[1] - rig.mean[up_base + 1]) * rig.scale[up_base + 1];
+    buf_a[up_base + 2] = (up[2] - rig.mean[up_base + 2]) * rig.scale[up_base + 2];
+
+    let mut cur_len = in_dim;
+    let mut a_is_src = true;
+    for (l, (w, b)) in rig.layers.iter().enumerate() {
+        let l_out = b.len();
+        if cur_len == 0 || l_out == 0 || w.len() < cur_len.saturating_mul(l_out) {
+            return Err(RigError::InvalidNetwork);
+        }
+        if l == last {
+            if l_out < out_dim {
+                return Err(RigError::InvalidNetwork);
+            }
+            let src = if a_is_src {
+                &buf_a[..cur_len]
+            } else {
+                &buf_b[..cur_len]
+            };
+            matvec_f32_rows4(w, b, src, &mut out[..out_dim], false);
+            return Ok(out_dim);
+        }
+        if a_is_src {
+            matvec_f32_rows4(w, b, &buf_a[..cur_len], &mut buf_b[..l_out], true);
+        } else {
+            matvec_f32_rows4(w, b, &buf_b[..cur_len], &mut buf_a[..l_out], true);
+        }
+        cur_len = l_out;
+        a_is_src = !a_is_src;
+    }
+    Err(RigError::InvalidNetwork)
+}
+
+#[cold]
+fn predict_into_heap(
+    rig: &RigInstinct,
+    root: (Vec3, Quat),
+    tips: &[Vec3],
+    out: &mut [f32],
+) -> Result<usize, RigError> {
+    let Some(last) = rig.layers.len().checked_sub(1) else {
+        return Err(RigError::InvalidNetwork);
+    };
+    let in_dim = rig.mean.len().min(rig.scale.len());
+    let out_dim = rig.schema.output_dim();
+    if in_dim == 0 || out_dim == 0 {
+        return Err(RigError::InvalidNetwork);
+    }
+    if out.len() < out_dim {
+        return Err(RigError::BufferTooSmall {
+            needed: out_dim,
+            got: out.len(),
+        });
+    }
+    let q = rig.schema.encode_query(root, tips);
+    let mut cur: Vec<f32> = (0..in_dim)
+        .map(|i| (q.get(i).copied().unwrap_or(0.0) - rig.mean[i]) * rig.scale[i])
+        .collect();
+    let mut next = Vec::new();
+    for (l, (w, b)) in rig.layers.iter().enumerate() {
+        let cur_len = cur.len();
+        let l_out = b.len();
+        if cur_len == 0 || l_out == 0 || w.len() < cur_len.saturating_mul(l_out) {
+            return Err(RigError::InvalidNetwork);
+        }
+        if l == last {
+            if l_out < out_dim {
+                return Err(RigError::InvalidNetwork);
+            }
+            for (o, &bias) in b[..out_dim].iter().enumerate() {
+                let row = &w[o * cur_len..(o + 1) * cur_len];
+                out[o] = dot_f32_unrolled4(row, &cur) + bias;
+            }
+            return Ok(out_dim);
+        }
+        next.resize(l_out, 0.0);
+        for (o, (&bias, dst)) in b.iter().zip(next.iter_mut()).enumerate() {
+            let row = &w[o * cur_len..(o + 1) * cur_len];
+            *dst = silu(dot_f32_unrolled4(row, &cur) + bias);
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    Err(RigError::InvalidNetwork)
+}
+
+struct Fpinst02Reader<'a>(&'a [u8]);
+
+impl<'a> Fpinst02Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+    fn read_u32(&mut self) -> Option<usize> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
+    }
+    fn read_u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn read_f32(&mut self) -> Option<f32> {
+        let v = f32::from_le_bytes(self.take(4)?.try_into().ok()?);
+        v.is_finite().then_some(v)
+    }
+    fn read_str(&mut self, max: usize) -> Option<String> {
+        let len = self.read_u32()?;
+        if len > max {
+            return None;
+        }
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+    fn read_f32_vec(&mut self, n: usize) -> Option<Vec<f32>> {
+        let bytes = self.take(n.checked_mul(4)?)?;
+        let mut v = Vec::with_capacity(n);
+        for chunk in bytes.chunks_exact(4) {
+            let arr: [u8; 4] = chunk.try_into().ok()?;
+            let x = f32::from_le_bytes(arr);
+            if !x.is_finite() {
+                return None;
+            }
+            v.push(x);
+        }
+        Some(v)
+    }
+}
+
+fn read_fpinst02_schema(r: &mut Fpinst02Reader<'_>) -> Option<RigSchema> {
+    let rig_class = RigClass::parse(&r.read_str(MAX_NAME_BYTES)?)?;
+    let namespace = r.read_str(MAX_NAME_BYTES)?;
+    let root = r.read_str(MAX_NAME_BYTES)?;
+    let scale_m = r.read_f32()?;
+    let tip_count = r.read_u32()?;
+    if tip_count == 0 || tip_count > MAX_TIPS {
+        return None;
+    }
+    let mut tips = Vec::with_capacity(tip_count);
+    for _ in 0..tip_count {
+        tips.push(r.read_str(MAX_NAME_BYTES)?);
+    }
+    let channel_count = r.read_u32()?;
+    if channel_count == 0 || channel_count > MAX_CHANNELS {
+        return None;
+    }
+    let mut channels = Vec::with_capacity(channel_count);
+    for _ in 0..channel_count {
+        let address = r.read_str(MAX_NAME_BYTES)?;
+        let name = r.read_str(MAX_NAME_BYTES)?;
+        let parent = r.read_str(MAX_NAME_BYTES)?;
+        let pred_flag = r.read_u8()?;
+        if pred_flag > 1 {
+            return None;
+        }
+        let rest_local_pos = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let rest_local_rot = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        channels.push(RigChannel {
+            address,
+            name,
+            parent,
+            predict_pos: pred_flag == 1,
+            rest_local_pos,
+            rest_local_rot,
+        });
+    }
+    let schema = RigSchema {
+        rig_class,
+        namespace,
+        root,
+        scale_m,
+        tips,
+        channels,
+    };
+    schema.is_valid().then_some(schema)
+}
+
 impl RigInstinct {
+    /// Inspects only the `FPINST02` header schema without decoding weights.
+    pub(crate) fn inspect_schema_header(bytes: &[u8]) -> Option<(String, u64)> {
+        let mut r = Fpinst02Reader(bytes.strip_prefix(RIG_INSTINCT_MAGIC)?);
+        let schema = read_fpinst02_schema(&mut r)?;
+        let hash = schema.schema_hash();
+        Some((schema.namespace, hash))
+    }
+
     #[must_use]
     pub fn rig_class(&self) -> &RigClass {
         &self.schema.rig_class
@@ -442,10 +770,11 @@ impl RigInstinct {
         self.schema.schema_hash()
     }
 
-    /// Validates that a caller's target rig class (and optional namespace /
-    /// schema hash) strictly matches this bus.
-    pub fn check_route(
+    /// Validates route using a precomputed schema hash (used by [`InstinctBus`]).
+    #[inline]
+    pub fn check_route_with_cached_hash(
         &self,
+        cached_hash: u64,
         target_class: &RigClass,
         target_namespace: Option<&str>,
         expected_hash: Option<u64>,
@@ -465,15 +794,30 @@ impl RigInstinct {
             }
         }
         if let Some(h) = expected_hash {
-            let actual = self.schema.schema_hash();
-            if actual != h {
+            if cached_hash != h {
                 return Err(RigError::SchemaMismatch {
-                    expected: actual,
+                    expected: cached_hash,
                     got: h,
                 });
             }
         }
         Ok(())
+    }
+
+    /// Validates that a caller's target rig class (and optional namespace /
+    /// schema hash) strictly matches this bus.
+    pub fn check_route(
+        &self,
+        target_class: &RigClass,
+        target_namespace: Option<&str>,
+        expected_hash: Option<u64>,
+    ) -> Result<(), RigError> {
+        let actual = if expected_hash.is_some() {
+            self.schema.schema_hash()
+        } else {
+            0
+        };
+        self.check_route_with_cached_hash(actual, target_class, target_namespace, expected_hash)
     }
 
     /// Builds the normalized pose query vector for `(root, tips)`.
@@ -485,45 +829,134 @@ impl RigInstinct {
     /// Runs the MLP forward pass on a query vector produced by [`Self::ask`].
     #[must_use]
     pub fn answer(&self, x: &[f32]) -> Vec<f32> {
-        let in_dim = self.mean.len();
-        let mut v: Vec<f32> = (0..in_dim)
-            .map(|i| {
-                let val = x.get(i).copied().unwrap_or(0.0);
-                (val - self.mean[i]) * self.scale[i]
-            })
-            .collect();
-        let last = self.layers.len().saturating_sub(1);
-        for (l, (w, b)) in self.layers.iter().enumerate() {
-            v = w
-                .chunks_exact(v.len())
-                .zip(b)
-                .map(|(row, bias)| {
-                    let s = row.iter().zip(&v).map(|(a, b)| a * b).sum::<f32>() + bias;
-                    if l == last { s } else { bend(s).0 }
-                })
-                .collect();
+        let Some(last) = self.layers.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        let in_dim = self.mean.len().min(self.scale.len());
+        if in_dim == 0 {
+            return Vec::new();
         }
-        v
+        let mut cur: Vec<f32> = (0..in_dim)
+            .map(|i| (x.get(i).copied().unwrap_or(0.0) - self.mean[i]) * self.scale[i])
+            .collect();
+        let mut next = Vec::new();
+        for (l, (w, b)) in self.layers.iter().enumerate() {
+            let cur_len = cur.len();
+            let out_len = b.len();
+            if cur_len == 0 || out_len == 0 || w.len() < cur_len.saturating_mul(out_len) {
+                return Vec::new();
+            }
+            next.resize(out_len, 0.0);
+            if l == last {
+                for (o, (&bias, dst)) in b.iter().zip(next.iter_mut()).enumerate() {
+                    let row = &w[o * cur_len..(o + 1) * cur_len];
+                    *dst = dot_f32_unrolled4(row, &cur) + bias;
+                }
+            } else {
+                for (o, (&bias, dst)) in b.iter().zip(next.iter_mut()).enumerate() {
+                    let row = &w[o * cur_len..(o + 1) * cur_len];
+                    *dst = silu(dot_f32_unrolled4(row, &cur) + bias);
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+        }
+        cur
+    }
+
+    /// Zero-alloc raw output prediction into `out`.
+    ///
+    /// Uses stack `[f32; 256]` ping-pong scratch when `input_dim` and all hidden
+    /// layer widths are `<= 256` (falling back to heap only for wider networks).
+    pub fn predict_into(
+        &self,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+        out: &mut [f32],
+    ) -> Result<usize, RigError> {
+        let Some(last) = self.layers.len().checked_sub(1) else {
+            return Err(RigError::InvalidNetwork);
+        };
+        let in_dim = self.schema.input_dim();
+        let out_dim = self.schema.output_dim();
+        if in_dim == 0
+            || out_dim == 0
+            || self.mean.len() < in_dim
+            || self.scale.len() < in_dim
+        {
+            return Err(RigError::InvalidNetwork);
+        }
+        if out.len() < out_dim {
+            return Err(RigError::BufferTooSmall {
+                needed: out_dim,
+                got: out.len(),
+            });
+        }
+        let max_w = self.layers[..last]
+            .iter()
+            .map(|(_, b)| b.len())
+            .fold(in_dim, usize::max);
+        if max_w <= 64 {
+            predict_into_stack::<64>(self, root, tips, out)
+        } else if max_w <= 128 {
+            predict_into_stack::<128>(self, root, tips, out)
+        } else if max_w <= STACK_SCRATCH {
+            predict_into_stack::<STACK_SCRATCH>(self, root, tips, out)
+        } else {
+            predict_into_heap(self, root, tips, out)
+        }
+    }
+
+    /// Class-checked zero-alloc raw prediction into `out`.
+    pub fn predict_checked_into(
+        &self,
+        target_class: &RigClass,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+        out: &mut [f32],
+    ) -> Result<usize, RigError> {
+        self.check_route(target_class, None, None)?;
+        self.predict_into(root, tips, out)
     }
 
     /// Predicts parent-relative `(local_rot, optional_local_pos)` for every
-    /// channel in `self.schema.channels`.
+    /// channel in `self.schema.channels`. Gracefully falls back to rest poses
+    /// if the network is empty or produces a short vector.
     #[must_use]
     pub fn predict(&self, root: (Vec3, Quat), tips: &[Vec3]) -> Vec<(Quat, Option<Vec3>)> {
-        let x = self.ask(root, tips);
-        let y = self.answer(&x);
+        let out_dim = self.schema.output_dim();
+        let mut stack_buf = [0.0f32; STACK_SCRATCH];
+        let mut heap_buf = Vec::new();
+        let raw_slice: &[f32] = if out_dim <= STACK_SCRATCH {
+            if self.predict_into(root, tips, &mut stack_buf[..out_dim]).is_ok() {
+                &stack_buf[..out_dim]
+            } else {
+                &[]
+            }
+        } else {
+            heap_buf.resize(out_dim, 0.0);
+            if self.predict_into(root, tips, &mut heap_buf).is_ok() {
+                &heap_buf[..]
+            } else {
+                &[]
+            }
+        };
         let mut out = Vec::with_capacity(self.schema.channels.len());
         let mut off = 0usize;
         for ch in &self.schema.channels {
-            let q = turn(&y[off..off + 6]);
-            let pos = if ch.predict_pos {
-                let d = Vec3::new(y[off + 6], y[off + 7], y[off + 8]) * self.schema.scale_m;
-                Some(ch.rest_pos() + d)
+            let w = ch.output_width();
+            if let Some(seg) = raw_slice.get(off..off + w) {
+                let q = turn(&seg[..6]);
+                let pos = if ch.predict_pos {
+                    let d = Vec3::new(seg[6], seg[7], seg[8]) * self.schema.scale_m;
+                    Some(ch.rest_pos() + d)
+                } else {
+                    None
+                };
+                out.push((q, pos));
             } else {
-                None
-            };
-            off += ch.output_width();
-            out.push((q, pos));
+                out.push((ch.rest_rot(), ch.predict_pos.then(|| ch.rest_pos())));
+            }
+            off += w;
         }
         out
     }
@@ -539,6 +972,63 @@ impl RigInstinct {
         Ok(self.predict(root, tips))
     }
 
+    /// Resolves each channel's skeleton joint index once (exact match preferred,
+    /// ASCII case-insensitive fallback in a single scan per channel).
+    #[must_use]
+    pub fn channel_indices_for(&self, sk: &Skeleton) -> Vec<Option<usize>> {
+        self.schema
+            .channels
+            .iter()
+            .map(|ch| find_joint_single_pass(&sk.names, &ch.name))
+            .collect()
+    }
+
+    /// Zero-alloc application using pre-resolved `channel_indices` from
+    /// [`Self::channel_indices_for`].
+    pub fn apply_to_skeleton_indexed(
+        &self,
+        channel_indices: &[Option<usize>],
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+        rot: &mut [Quat],
+        mut local_pos: Option<&mut [Vec3]>,
+    ) {
+        let out_dim = self.schema.output_dim();
+        let mut stack_buf = [0.0f32; STACK_SCRATCH];
+        let mut heap_buf = Vec::new();
+        let raw_slice: &[f32] = if out_dim <= STACK_SCRATCH {
+            if self.predict_into(root, tips, &mut stack_buf[..out_dim]).is_err() {
+                return;
+            }
+            &stack_buf[..out_dim]
+        } else {
+            heap_buf.resize(out_dim, 0.0);
+            if self.predict_into(root, tips, &mut heap_buf).is_err() {
+                return;
+            }
+            &heap_buf[..]
+        };
+
+        let mut off = 0usize;
+        for (ch, idx_opt) in self.schema.channels.iter().zip(channel_indices.iter()) {
+            let w = ch.output_width();
+            if let (Some(j), Some(seg)) = (*idx_opt, raw_slice.get(off..off + w)) {
+                if let Some(slot) = rot.get_mut(j) {
+                    *slot = turn(&seg[..6]);
+                }
+                if ch.predict_pos {
+                    if let Some(pos_slice) = local_pos.as_deref_mut() {
+                        if let Some(slot) = pos_slice.get_mut(j) {
+                            let d = Vec3::new(seg[6], seg[7], seg[8]) * self.schema.scale_m;
+                            *slot = ch.rest_pos() + d;
+                        }
+                    }
+                }
+            }
+            off += w;
+        }
+    }
+
     /// Applies predicted parent-relative transforms onto matching joints of `sk`.
     pub fn apply_to_skeleton(
         &self,
@@ -548,22 +1038,39 @@ impl RigInstinct {
         rot: &mut [Quat],
         mut local_pos: Option<&mut [Vec3]>,
     ) {
-        let preds = self.predict(root, tips);
-        for (ch, (q, p_opt)) in self.schema.channels.iter().zip(preds) {
-            let idx = sk
-                .names
-                .iter()
-                .position(|n| n == &ch.name)
-                .or_else(|| sk.names.iter().position(|n| n.eq_ignore_ascii_case(&ch.name)));
-            let Some(j) = idx else { continue };
-            if let Some(slot) = rot.get_mut(j) {
-                *slot = q;
+        let out_dim = self.schema.output_dim();
+        let mut stack_buf = [0.0f32; STACK_SCRATCH];
+        let mut heap_buf = Vec::new();
+        let raw_slice: &[f32] = if out_dim <= STACK_SCRATCH {
+            if self.predict_into(root, tips, &mut stack_buf[..out_dim]).is_err() {
+                return;
             }
-            if let (Some(pos_slice), Some(p)) = (local_pos.as_deref_mut(), p_opt) {
-                if let Some(slot) = pos_slice.get_mut(j) {
-                    *slot = p;
+            &stack_buf[..out_dim]
+        } else {
+            heap_buf.resize(out_dim, 0.0);
+            if self.predict_into(root, tips, &mut heap_buf).is_err() {
+                return;
+            }
+            &heap_buf[..]
+        };
+
+        let mut off = 0usize;
+        for ch in &self.schema.channels {
+            let w = ch.output_width();
+            if let (Some(j), Some(seg)) = (find_joint_single_pass(&sk.names, &ch.name), raw_slice.get(off..off + w)) {
+                if let Some(slot) = rot.get_mut(j) {
+                    *slot = turn(&seg[..6]);
+                }
+                if ch.predict_pos {
+                    if let Some(pos_slice) = local_pos.as_deref_mut() {
+                        if let Some(slot) = pos_slice.get_mut(j) {
+                            let d = Vec3::new(seg[6], seg[7], seg[8]) * self.schema.scale_m;
+                            *slot = ch.rest_pos() + d;
+                        }
+                    }
                 }
             }
+            off += w;
         }
     }
 
@@ -639,93 +1146,8 @@ impl RigInstinct {
     /// Decodes and validates an `FPINST02` byte slice.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        struct Reader<'a>(&'a [u8]);
-        impl<'a> Reader<'a> {
-            fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-                let (head, rest) = self.0.split_at_checked(n)?;
-                self.0 = rest;
-                Some(head)
-            }
-            fn read_u32(&mut self) -> Option<usize> {
-                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
-            }
-            fn read_u8(&mut self) -> Option<u8> {
-                Some(self.take(1)?[0])
-            }
-            fn read_f32(&mut self) -> Option<f32> {
-                let v = f32::from_le_bytes(self.take(4)?.try_into().ok()?);
-                v.is_finite().then_some(v)
-            }
-            fn read_str(&mut self, max: usize) -> Option<String> {
-                let len = self.read_u32()?;
-                if len > max {
-                    return None;
-                }
-                String::from_utf8(self.take(len)?.to_vec()).ok()
-            }
-            fn read_f32_vec(&mut self, n: usize) -> Option<Vec<f32>> {
-                let bytes = self.take(n.checked_mul(4)?)?;
-                let mut v = Vec::with_capacity(n);
-                for chunk in bytes.chunks_exact(4) {
-                    let arr: [u8; 4] = chunk.try_into().ok()?;
-                    let x = f32::from_le_bytes(arr);
-                    if !x.is_finite() {
-                        return None;
-                    }
-                    v.push(x);
-                }
-                Some(v)
-            }
-        }
-
-        let mut r = Reader(bytes.strip_prefix(RIG_INSTINCT_MAGIC)?);
-        let rig_class = RigClass::parse(&r.read_str(MAX_NAME_BYTES)?)?;
-        let namespace = r.read_str(MAX_NAME_BYTES)?;
-        let root = r.read_str(MAX_NAME_BYTES)?;
-        let scale_m = r.read_f32()?;
-        let tip_count = r.read_u32()?;
-        if tip_count == 0 || tip_count > MAX_TIPS {
-            return None;
-        }
-        let mut tips = Vec::with_capacity(tip_count);
-        for _ in 0..tip_count {
-            tips.push(r.read_str(MAX_NAME_BYTES)?);
-        }
-        let channel_count = r.read_u32()?;
-        if channel_count == 0 || channel_count > MAX_CHANNELS {
-            return None;
-        }
-        let mut channels = Vec::with_capacity(channel_count);
-        for _ in 0..channel_count {
-            let address = r.read_str(MAX_NAME_BYTES)?;
-            let name = r.read_str(MAX_NAME_BYTES)?;
-            let parent = r.read_str(MAX_NAME_BYTES)?;
-            let pred_flag = r.read_u8()?;
-            if pred_flag > 1 {
-                return None;
-            }
-            let rest_local_pos = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
-            let rest_local_rot = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-            channels.push(RigChannel {
-                address,
-                name,
-                parent,
-                predict_pos: pred_flag == 1,
-                rest_local_pos,
-                rest_local_rot,
-            });
-        }
-        let schema = RigSchema {
-            rig_class,
-            namespace,
-            root,
-            scale_m,
-            tips,
-            channels,
-        };
-        if !schema.is_valid() {
-            return None;
-        }
+        let mut r = Fpinst02Reader(bytes.strip_prefix(RIG_INSTINCT_MAGIC)?);
+        let schema = read_fpinst02_schema(&mut r)?;
 
         let in_dim = schema.input_dim();
         let out_dim = schema.output_dim();
@@ -766,36 +1188,95 @@ impl RigInstinct {
     }
 }
 
+#[inline]
+fn find_joint_single_pass(names: &[String], target: &str) -> Option<usize> {
+    let mut ci_match = None;
+    for (i, n) in names.iter().enumerate() {
+        if n == target {
+            return Some(i);
+        }
+        if ci_match.is_none() && n.eq_ignore_ascii_case(target) {
+            ci_match = Some(i);
+        }
+    }
+    ci_match
+}
+
 /// Multi-bus OSC/MIDI-style router guaranteeing zero cross-class signal bleed.
 ///
-/// Each bus owns its own namespace, [`RigClass`], schema hash, and mute state.
+/// Each bus owns its own namespace, [`RigClass`], cached schema hash, and mute
+/// state (`u64` bitmask for the first 64 buses, fallback `Vec<String>` beyond).
 #[derive(Clone, Debug, Default)]
 pub struct InstinctBus {
     buses: Vec<RigInstinct>,
-    muted: HashSet<String>,
+    cached_hashes: Vec<u64>,
+    muted_mask: u64,
+    muted_overflow: Vec<String>,
 }
 
 impl InstinctBus {
     #[must_use]
     pub fn new(buses: Vec<RigInstinct>) -> Self {
+        let cached_hashes = buses.iter().map(RigInstinct::schema_hash).collect();
         Self {
             buses,
-            muted: HashSet::new(),
+            cached_hashes,
+            muted_mask: 0,
+            muted_overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_index_muted(&self, idx: usize, namespace: &str) -> bool {
+        if idx < 64 {
+            (self.muted_mask & (1u64 << idx)) != 0
+        } else {
+            self.muted_overflow.iter().any(|s| s == namespace)
         }
     }
 
     /// Mutes or unmutes a bus by its OSC namespace (e.g. `"/rig/biped/anatomy"`).
     pub fn set_muted(&mut self, namespace: &str, muted: bool) {
-        if muted {
-            self.muted.insert(namespace.to_string());
-        } else {
-            self.muted.remove(namespace);
+        let mut matched_any = false;
+        let mut needs_overflow = false;
+        for (idx, bus) in self.buses.iter().enumerate() {
+            if bus.namespace() == namespace {
+                matched_any = true;
+                if idx < 64 {
+                    if muted {
+                        self.muted_mask |= 1u64 << idx;
+                    } else {
+                        self.muted_mask &= !(1u64 << idx);
+                    }
+                } else {
+                    needs_overflow = true;
+                }
+            }
+        }
+        if !matched_any || needs_overflow {
+            if muted {
+                if !self.muted_overflow.iter().any(|s| s == namespace) {
+                    self.muted_overflow.push(namespace.to_string());
+                }
+            } else {
+                self.muted_overflow.retain(|s| s != namespace);
+            }
         }
     }
 
     #[must_use]
     pub fn is_muted(&self, namespace: &str) -> bool {
-        self.muted.contains(namespace)
+        for (idx, bus) in self.buses.iter().enumerate() {
+            if bus.namespace() == namespace {
+                return self.is_index_muted(idx, namespace);
+            }
+        }
+        self.muted_overflow.iter().any(|s| s == namespace)
+    }
+
+    #[must_use]
+    pub fn cached_schema_hash(&self, idx: usize) -> Option<u64> {
+        self.cached_hashes.get(idx).copied()
     }
 
     #[must_use]
@@ -813,21 +1294,45 @@ impl InstinctBus {
         self.buses.iter().find(|b| b.namespace() == namespace)
     }
 
-    /// Resolves an unmuted bus by OSC namespace and verifies target class + optional hash.
+    /// Resolves an unmuted bus by OSC namespace and verifies target class +
+    /// optional schema hash using the cached hash table (0 allocations on happy path).
+    #[inline]
     pub fn route_checked(
         &self,
         namespace: &str,
         target_class: &RigClass,
         expected_hash: Option<u64>,
     ) -> Result<&RigInstinct, RigError> {
-        let bus = self
-            .get(namespace)
-            .ok_or_else(|| RigError::BusNotFound(namespace.to_string()))?;
-        if self.is_muted(namespace) {
+        let mut found = None;
+        for (idx, bus) in self.buses.iter().enumerate() {
+            if bus.schema.namespace == namespace {
+                found = Some((idx, bus));
+                break;
+            }
+        }
+        let Some((idx, bus)) = found else {
+            return Err(RigError::BusNotFound(namespace.to_string()));
+        };
+        if self.is_index_muted(idx, namespace) {
             return Err(RigError::BusMuted(namespace.to_string()));
         }
-        bus.check_route(target_class, Some(namespace), expected_hash)?;
+        let cached_hash = self.cached_hashes.get(idx).copied().unwrap_or(0);
+        bus.check_route_with_cached_hash(cached_hash, target_class, None, expected_hash)?;
         Ok(bus)
+    }
+
+    /// Zero-alloc checked route + forward prediction into `out`.
+    pub fn route_and_predict_into(
+        &self,
+        namespace: &str,
+        target_class: &RigClass,
+        expected_hash: Option<u64>,
+        root: (Vec3, Quat),
+        tips: &[Vec3],
+        out: &mut [f32],
+    ) -> Result<usize, RigError> {
+        let bus = self.route_checked(namespace, target_class, expected_hash)?;
+        bus.predict_into(root, tips, out)
     }
 
     /// Applies one named bus after verifying mute state, [`RigClass`], namespace,
@@ -860,8 +1365,8 @@ impl InstinctBus {
         mut local_pos: Option<&mut [Vec3]>,
     ) -> usize {
         let mut applied = 0usize;
-        for bus in &self.buses {
-            if bus.rig_class() != target_class || self.is_muted(bus.namespace()) {
+        for (idx, bus) in self.buses.iter().enumerate() {
+            if bus.rig_class() != target_class || self.is_index_muted(idx, bus.namespace()) {
                 continue;
             }
             bus.apply_to_skeleton(sk, root, tips, rot, local_pos.as_deref_mut());
@@ -1054,5 +1559,91 @@ mod tests {
         assert!(is_biped_face_bone("cheek_raiser.L"));
         assert!(!is_biped_anatomy_bone("cheek_raiser.L"));
         assert!(is_biped_anatomy_bone("butt_cheek.L"));
+    }
+
+    #[test]
+    fn schema_hash_catches_scale_and_rest_mismatch_and_predict_into_guards_short_buf() {
+        let a = make_bus(
+            RigClass::BipedAnatomy,
+            "pelvis",
+            "LeftHand",
+            "Vulva",
+            Quat::from_rotation_x(0.25),
+        );
+        let mut b = a.clone();
+        b.schema.scale_m = 0.86;
+        assert_ne!(a.schema_hash(), b.schema_hash());
+
+        let mut c = a.clone();
+        c.schema.channels[0].rest_local_pos[0] = 0.03;
+        assert_ne!(a.schema_hash(), c.schema_hash());
+
+        let mut d = a.clone();
+        d.schema.channels[0].rest_local_rot = [0.1, 0.0, 0.0, 0.99498744];
+        assert_ne!(a.schema_hash(), d.schema_hash());
+
+        // -0.0 normalizes identically to +0.0.
+        let mut z_neg = a.clone();
+        z_neg.schema.channels[0].rest_local_rot[0] = -0.0;
+        assert_eq!(a.schema_hash(), z_neg.schema_hash());
+
+        // predict_into rejects short buffer cleanly.
+        let mut short = [0.0f32; 4];
+        assert_eq!(
+            a.predict_into((Vec3::ZERO, Quat::IDENTITY), &[Vec3::Y], &mut short)
+                .unwrap_err(),
+            RigError::BufferTooSmall { needed: 9, got: 4 }
+        );
+
+        // Empty-layer RigInstinct never panics in predict/answer.
+        let mut empty = a.clone();
+        empty.layers.clear();
+        assert!(empty.answer(&[0.0; 6]).is_empty());
+        let preds = empty.predict((Vec3::ZERO, Quat::IDENTITY), &[Vec3::Y]);
+        assert_eq!(preds.len(), 1);
+        assert_eq!(
+            empty
+                .predict_into((Vec3::ZERO, Quat::IDENTITY), &[Vec3::Y], &mut [0.0; 9])
+                .unwrap_err(),
+            RigError::InvalidNetwork
+        );
+
+        // Over-64 buses mute overflow fallback works cleanly.
+        let many: Vec<RigInstinct> = (0..70)
+            .map(|i| {
+                make_bus(
+                    RigClass::Custom(format!("species-{i}")),
+                    "Root",
+                    "Tip",
+                    "Bone",
+                    Quat::IDENTITY,
+                )
+            })
+            .collect();
+        let mut router = InstinctBus::new(many);
+        router.set_muted("/rig/custom/species-68", true);
+        assert!(router.is_muted("/rig/custom/species-68"));
+        assert!(!router.is_muted("/rig/custom/species-67"));
+        assert_eq!(
+            router
+                .route_checked(
+                    "/rig/custom/species-68",
+                    &RigClass::Custom("species-68".into()),
+                    None,
+                )
+                .unwrap_err(),
+            RigError::BusMuted("/rig/custom/species-68".into())
+        );
+        router.set_muted("/rig/custom/species-68", false);
+        assert!(!router.is_muted("/rig/custom/species-68"));
+        assert!(
+            router
+                .route_checked(
+                    "/rig/custom/species-68",
+                    &RigClass::Custom("species-68".into()),
+                    None,
+                )
+                .is_ok()
+        );
     }
 }

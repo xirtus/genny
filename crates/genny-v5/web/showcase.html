@@ -118,6 +118,20 @@
     padding: 6px 7px; border-radius: 7px; background: rgba(4, 8, 15, 0.8);
     border: 1px solid rgba(52, 211, 153, 0.25); color: #a7f3d0; word-break: break-word;
   }
+  .spectral-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .spectral-swatch {
+    width: 28px; height: 18px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.28);
+    box-shadow: inset 0 1px 2px rgba(255,255,255,0.25);
+    background: rgb(210, 165, 145); flex-shrink: 0;
+  }
+  .crowd-card {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.45;
+    padding: 7px 8px; border-radius: 8px; background: rgba(7, 11, 20, 0.78);
+    border: 1px solid rgba(56, 189, 248, 0.25); color: #cbd5e1;
+  }
+  .crowd-card b { color: #f8fafc; }
   .organ-card {
     padding: 7px 8px; border-radius: 8px; background: rgba(251, 113, 133, 0.08);
     border: 1px solid rgba(251, 113, 133, 0.25); font-size: 11px; line-height: 1.45;
@@ -293,6 +307,27 @@
     </div>
 
     <div class="sec">
+      <div class="sec-title"><span>8-Band Spectral Skin Optics</span><span id="vSpecRough" style="color:var(--accent)">Rgh --</span></div>
+      <div class="spectral-head">
+        <div class="spectral-swatch" id="spectralSwatch" title="Live 8-band Beer-Lambert skin albedo"></div>
+        <div style="flex:1;font-size:10.5px;color:#cbd5e1;font-variant-numeric:tabular-nums">
+          <div>Burley MFP: <b id="vBurleyMfp" style="color:#fda4af">-- / -- / -- mm</b></div>
+          <div style="color:var(--muted);font-size:9.5px" id="vSpecRgb">Linear RGB: --, --, --</div>
+        </div>
+      </div>
+      <div class="bar-row">
+        <span class="bar-name">Cyanosis</span>
+        <div class="bar-track"><div class="bar-fill" id="barCyanosis" style="width:0%;background:linear-gradient(90deg,#38bdf8,#6366f1)"></div></div>
+        <span class="bar-num" id="vCyanosis">0%</span>
+      </div>
+      <div class="bar-row">
+        <span class="bar-name">Erythema</span>
+        <div class="bar-track"><div class="bar-fill" id="barErythema" style="width:0%;background:linear-gradient(90deg,#fb7185,#e11d48)"></div></div>
+        <span class="bar-num" id="vErythema">0%</span>
+      </div>
+    </div>
+
+    <div class="sec">
       <div class="sec-title"><span>7-Group Muscle Fatigue</span><span>Heitsman 3-Comp</span></div>
       <div id="fatigueBars" style="display:flex;flex-direction:column;gap:4px"></div>
     </div>
@@ -307,6 +342,15 @@
       <div id="instinctBars" style="display:flex;flex-direction:column;gap:4px"></div>
       <button id="btnCrossClass" class="danger">Fire Quadruped Signal (Test Cross-Class Rail)</button>
       <div class="safety-box" id="safetyBox">Isolated: /rig/biped/anatomy accepts RigClass::BipedAnatomy only</div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-title"><span>1,024-Agent 4-Species Crowd</span><span id="vCrowdFirewall" style="color:var(--emerald)">READY</span></div>
+      <button id="btnCrowdProbe">Run 1,024-Agent 4-Species Crowd Probe</button>
+      <div class="crowd-card" id="crowdProbeCard">
+        512 Biped · 256 Quad · 128 Avian · 128 Arachnid<br/>
+        Click to benchmark live <code>CrowdVitalsSoA</code> + <code>CrowdInstinctBank</code> &amp; <code>ClassMismatch</code> firewall.
+      </div>
     </div>
 
     <div class="sec">
@@ -445,6 +489,8 @@ const state = {
 
 let charRoot = null;
 let bodySkinned = null;
+let skinBaseColor = null;
+let skinBaseSpectralRgb = null;
 let extraSkinMeshes = [];
 let bonesSkinned = null;
 let musclesSkinned = null;
@@ -571,7 +617,7 @@ async function loadCharacter() {
     charRoot = null;
   }
   if (skeletonHelper) { scene.remove(skeletonHelper); skeletonHelper = null; }
-  bodySkinned = null; extraSkinMeshes = []; bonesSkinned = null; musclesSkinned = null;
+  bodySkinned = null; skinBaseColor = null; skinBaseSpectralRgb = null; extraSkinMeshes = []; bonesSkinned = null; musclesSkinned = null;
   fasciaSkinned = null; organMeshes = []; coreBones = []; microBones = [];
   restBoneQuats = []; restBonePos = []; glbMorphMap.clear();
 
@@ -607,6 +653,8 @@ async function loadCharacter() {
         if (obj.material) {
           obj.material.roughness = 0.56;
           obj.material.metalness = 0.0;
+          if (obj.material.color) skinBaseColor = obj.material.color.clone();
+          if (obj.material.emissive) obj.material.emissive.setRGB(0, 0, 0);
           obj.material.needsUpdate = true;
         }
       } else if (obj.isMesh) {
@@ -870,6 +918,43 @@ function applyTelemetryToScene(data) {
     }
     colAttr.needsUpdate = true;
   }
+
+  // 6. Modulate live Three.js skin PBR material from 8-band spectral skin optics!
+  if (bodySkinned && bodySkinned.material && data.spectral_skin) {
+    const sp = data.spectral_skin;
+    const mats = Array.isArray(bodySkinned.material) ? bodySkinned.material : [bodySkinned.material];
+    const [sr, sg, sb] = sp.albedo_rgb;
+    if (!skinBaseSpectralRgb) skinBaseSpectralRgb = [sr, sg, sb];
+    const baseR = Math.max(0.05, skinBaseSpectralRgb[0]);
+    const baseG = Math.max(0.05, skinBaseSpectralRgb[1]);
+    const baseB = Math.max(0.05, skinBaseSpectralRgb[2]);
+    const cyan = sp.cyanosis_index || 0;
+    const ery = sp.erythema_index || 0;
+
+    // Combine relative Beer-Lambert albedo shift with subtle cyanotic/erythema physiological tint
+    const tintR = Math.max(0.62, Math.min(1.18, (sr / baseR) * (1.0 + ery * 0.14 - cyan * 0.24)));
+    const tintG = Math.max(0.62, Math.min(1.15, (sg / baseG) * (1.0 - ery * 0.12 - cyan * 0.14)));
+    const tintB = Math.max(0.65, Math.min(1.24, (sb / baseB) * (1.0 - ery * 0.10 + cyan * 0.22)));
+
+    mats.forEach(mat => {
+      mat.roughness = Math.max(0.16, Math.min(0.68, sp.specular_roughness));
+      if (mat.color && skinBaseColor) {
+        mat.color.setRGB(
+          skinBaseColor.r * tintR,
+          skinBaseColor.g * tintG,
+          skinBaseColor.b * tintB,
+        );
+      }
+      if (mat.emissive) {
+        const mfpR = (sp.burley_mfp_mm ? sp.burley_mfp_mm[0] : 3.5) / 4.0;
+        const emR = Math.min(0.22, (0.025 * mfpR + ery * 0.14) * (1.0 - 0.55 * cyan));
+        const emG = Math.min(0.14, 0.012 * mfpR + cyan * 0.04);
+        const emB = Math.min(0.22, 0.008 * mfpR + cyan * 0.16);
+        mat.emissive.setRGB(emR, emG, emB);
+        mat.emissiveIntensity = 0.85;
+      }
+    });
+  }
 }
 
 // ============================================================================
@@ -942,6 +1027,24 @@ function updateHud(d) {
   document.getElementById('barPooled').style.width = `${Math.min(100, (v.pooled_blood_l / 0.5) * 100)}%`;
 
   drawEcg(d.cardiac_phase);
+
+  if (d.spectral_skin) {
+    const sp = d.spectral_skin;
+    const toSrgb = x => Math.round(Math.max(0, Math.min(1, Math.pow(Math.max(0, x), 1 / 2.2))) * 255);
+    const [r, g, b] = sp.albedo_rgb;
+    document.getElementById('spectralSwatch').style.background = `rgb(${toSrgb(r)}, ${toSrgb(g)}, ${toSrgb(b)})`;
+    document.getElementById('vBurleyMfp').textContent =
+      `${sp.burley_mfp_mm[0].toFixed(2)} / ${sp.burley_mfp_mm[1].toFixed(2)} / ${sp.burley_mfp_mm[2].toFixed(2)} mm`;
+    document.getElementById('vSpecRgb').textContent =
+      `Linear RGB: ${r.toFixed(3)}, ${g.toFixed(3)}, ${b.toFixed(3)}`;
+    document.getElementById('vSpecRough').textContent = `Rgh ${sp.specular_roughness.toFixed(2)}`;
+    const cyanPct = Math.max(0, Math.min(100, sp.cyanosis_index * 100));
+    const eryPct = Math.max(0, Math.min(100, sp.erythema_index * 100));
+    document.getElementById('barCyanosis').style.width = `${cyanPct.toFixed(1)}%`;
+    document.getElementById('vCyanosis').textContent = `${cyanPct.toFixed(0)}%`;
+    document.getElementById('barErythema').style.width = `${eryPct.toFixed(1)}%`;
+    document.getElementById('vErythema').textContent = `${eryPct.toFixed(0)}%`;
+  }
 
   renderBarList('fatigueBars', v.fatigue.map(g => ({
     label: g.name,
@@ -1191,6 +1294,31 @@ document.getElementById('btnCrossClass').onclick = async () => {
   const r = await fetch('/api/test-cross-class', { method: 'POST' });
   const j = await r.json();
   document.getElementById('safetyBox').textContent = j.message;
+};
+
+document.getElementById('btnCrowdProbe').onclick = async () => {
+  const btn = document.getElementById('btnCrowdProbe');
+  const card = document.getElementById('crowdProbeCard');
+  const badge = document.getElementById('vCrowdFirewall');
+  btn.disabled = true;
+  btn.textContent = 'Running 1,024-Agent Probe...';
+  try {
+    const r = await fetch('/api/crowd_probe', { method: 'POST' });
+    const j = await r.json();
+    const sc = j.species_counts || {};
+    badge.textContent = j.class_mismatch_blocked ? 'FIREWALL OK' : 'BREACH';
+    badge.style.color = j.class_mismatch_blocked ? 'var(--emerald)' : 'var(--rose)';
+    card.innerHTML =
+      `<div><b>${j.agents} Agents</b> · Vitals: <b>${j.vitals_us.toFixed(1)} µs</b> · Crowd: <b>${j.crowd_us.toFixed(1)} µs</b></div>` +
+      `<div>Species: ${sc.biped} Biped · ${sc.quadruped} Quad · ${sc.avian} Avian · ${sc.arachnid} Arach</div>` +
+      `<div>Mean HR: <b>${j.mean_hr_bpm.toFixed(1)} bpm</b> · Mean SpO₂: <b>${(j.mean_spo2 * 100).toFixed(2)}%</b></div>` +
+      `<div style="color:${j.class_mismatch_blocked ? '#34d399' : '#fb7185'}">Spoof Rail: ${j.class_mismatch_blocked ? 'BLOCKED' : 'FAILED'} (${j.spoof_error})</div>`;
+  } catch (err) {
+    card.textContent = 'Crowd probe error: ' + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Run 1,024-Agent 4-Species Crowd Probe';
+  }
 };
 
 document.querySelectorAll('.cam-btn').forEach(b => {

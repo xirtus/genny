@@ -37,7 +37,10 @@ use std::time::Instant;
 
 use bevy_math::{Quat, Vec3, vec3};
 use foreplay_anatomy::{AnatomyAsset, AnatomyDna, MorphPreset, generate_anatomy};
-use foreplay_motion::face_instinct::FaceMuscleState;
+use foreplay_motion::crowd_instinct::{
+    Activation, CrowdInstinctBank, CrowdLod, CrowdVitalsSoA, QuantizedLayer8, QuantizedMlp8,
+};
+use foreplay_motion::face_instinct::{FaceContext, FaceInstinct, FaceMuscleState};
 use foreplay_motion::rig_instinct::{InstinctBus, RigClass, RigError};
 use foreplay_physiology::fatigue::{GROUPS as FATIGUE_GROUPS, Group as FatigueGroup};
 use foreplay_physiology::plugin::PelvicTissueDrive;
@@ -72,6 +75,7 @@ use crate::pelvic_subsurface::{
 };
 use crate::presets::{Archetype, GennyV5Basis};
 use crate::retarget::{ANATOMY_NAMESPACE, GennyInstinctRouter};
+use crate::spectral_skin::{BiophysicalChromophores, BurleyDiffusionProfile};
 
 /// Magic 4 bytes for the compact showcase multi-layer binary packet (`GSLY`).
 pub const SHOWCASE_LAYERS_MAGIC: &[u8; 4] = b"GSLY";
@@ -1371,6 +1375,280 @@ impl CharacterRigState {
     }
 }
 
+/// Live 8-band spectral skin optics telemetry computed from `spectral_skin.rs`.
+#[derive(Clone, Copy, Debug)]
+struct LiveSpectralSkin {
+    albedo_rgb: [f32; 3],
+    burley_mfp_mm: [f32; 3],
+    cyanosis_index: f32,
+    erythema_index: f32,
+    specular_roughness: f32,
+    blood_volume: f32,
+    oxygen_sat: f32,
+    eumelanin: f32,
+    water_sheen: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_live_spectral_skin(
+    sex: &str,
+    spo2: f32,
+    core_c: f32,
+    hr_bpm: f32,
+    perfusion: f32,
+    moisture: f32,
+    arousal: f32,
+    fear: f32,
+    cold: f32,
+) -> LiveSpectralSkin {
+    let base = BiophysicalChromophores::fitzpatrick(if sex == "male" { 3 } else { 2 });
+    let sat = if spo2.is_finite() {
+        spo2.clamp(0.0, 1.0)
+    } else {
+        base.oxygen_sat
+    };
+    let core_warm = ((core_c - 36.8) / 1.4).clamp(0.0, 1.0);
+    let effort_flush = ((hr_bpm - 65.0) / 115.0).clamp(0.0, 1.0);
+    let arousal_flush = (perfusion.clamp(0.0, 1.0) * 0.55 + arousal.clamp(0.0, 1.0) * 0.35).clamp(0.0, 1.0);
+    let constrict = (fear.clamp(0.0, 1.0) * 0.55 + cold.clamp(0.0, 1.0) * 0.65).clamp(0.0, 1.0);
+    let dermal_flush = (core_warm * 0.55 + effort_flush * 0.50 + arousal_flush * 0.45 - constrict).clamp(-1.0, 1.0);
+
+    let thermal_sweat = ((core_c - 37.0) / 1.2).clamp(0.0, 1.0);
+    let effort_sweat = ((hr_bpm - 95.0) / 95.0).clamp(0.0, 1.0) * 0.65;
+    let sweat = (thermal_sweat * 0.70 + effort_sweat + moisture.clamp(0.0, 1.0) * 0.45).clamp(0.0, 1.0);
+
+    let live = base.modulate_from_living(dermal_flush, sat, sweat);
+    let burley = BurleyDiffusionProfile::from_chromophores(&live);
+    let burley_mfp_mm = [
+        burley.mfp_m[0] * 1000.0,
+        burley.mfp_m[1] * 1000.0,
+        burley.mfp_m[2] * 1000.0,
+    ];
+    let deoxy = (1.0 - live.oxygen_sat).clamp(0.0, 1.0);
+    let cyanosis_index = ((deoxy - 0.03).max(0.0) / 0.32 * (0.75 + 0.25 * live.blood_volume)).clamp(0.0, 1.0);
+    let erythema_index = ((live.blood_volume - base.blood_volume).max(0.0)
+        / (1.0 - base.blood_volume).max(1e-4)
+        * live.oxygen_sat)
+        .clamp(0.0, 1.0);
+    let specular_roughness = (0.58 - 0.38 * live.water_sheen).clamp(0.16, 0.65);
+
+    LiveSpectralSkin {
+        albedo_rgb: burley.albedo_rgb,
+        burley_mfp_mm,
+        cyanosis_index,
+        erythema_index,
+        specular_roughness,
+        blood_volume: live.blood_volume,
+        oxygen_sat: live.oxygen_sat,
+        eumelanin: live.eumelanin,
+        water_sheen: live.water_sheen,
+    }
+}
+
+fn deterministic_species_mlp(in_dim: usize, hidden_dim: usize, out_dim: usize, seed: u64) -> QuantizedMlp8 {
+    let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut next_f32 = || -> f32 {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let bits = ((s >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+        (bits - 0.5) * 0.45
+    };
+    let mut w0 = Vec::with_capacity(hidden_dim * in_dim);
+    for _ in 0..(hidden_dim * in_dim) {
+        w0.push(next_f32());
+    }
+    let mut b0 = Vec::with_capacity(hidden_dim);
+    for _ in 0..hidden_dim {
+        b0.push(next_f32() * 0.15);
+    }
+    let mut w1 = Vec::with_capacity(out_dim * hidden_dim);
+    for _ in 0..(out_dim * hidden_dim) {
+        w1.push(next_f32());
+    }
+    let mut b1 = Vec::with_capacity(out_dim);
+    for _ in 0..out_dim {
+        b1.push(next_f32() * 0.1);
+    }
+    let l0 = QuantizedLayer8::from_row_major_f32(in_dim, hidden_dim, &w0, &b0, Some(Activation::Silu));
+    let l1 = QuantizedLayer8::from_row_major_f32(hidden_dim, out_dim, &w1, &b1, None);
+    QuantizedMlp8 {
+        in_mean: vec![0.0; in_dim],
+        in_scale: vec![1.0; in_dim],
+        layers: vec![l0, l1],
+        in_dim,
+        out_dim,
+        max_hidden_dim: hidden_dim,
+    }
+}
+
+/// Lazily initialized 1,024-agent 4-species crowd probe (`512 Biped + 256 Quadruped + 128 Avian + 128 Arachnid`).
+struct CrowdProbeState {
+    bank: CrowdInstinctBank,
+    vitals_bench: CrowdVitalsSoA,
+    sp_biped: usize,
+    sp_quad: usize,
+    sp_avian: usize,
+    sp_arach: usize,
+    h_biped: u64,
+    h_quad: u64,
+    h_avian: u64,
+    h_arach: u64,
+}
+
+impl CrowdProbeState {
+    const BIPED_COUNT: usize = 512;
+    const QUADRUPED_COUNT: usize = 256;
+    const AVIAN_COUNT: usize = 128;
+    const ARACHNID_COUNT: usize = 128;
+    const TOTAL_AGENTS: usize =
+        Self::BIPED_COUNT + Self::QUADRUPED_COUNT + Self::AVIAN_COUNT + Self::ARACHNID_COUNT;
+
+    fn new() -> Self {
+        let face = FaceInstinct::neutral("genny-showcase-crowd");
+        let mut bank = CrowdInstinctBank::new(&face);
+        let sp_biped = bank.register_species(
+            RigClass::BipedCore,
+            deterministic_species_mlp(24, 32, 24, 0xB19E_D001),
+        );
+        let sp_quad = bank.register_species(
+            RigClass::Quadruped,
+            deterministic_species_mlp(24, 32, 24, 0x0AD0_0002),
+        );
+        let sp_avian = bank.register_species(
+            RigClass::Avian,
+            deterministic_species_mlp(20, 24, 20, 0xA71A_0003),
+        );
+        let sp_arach = bank.register_species(
+            RigClass::Arachnid,
+            deterministic_species_mlp(28, 32, 28, 0xA8AC_0004),
+        );
+        bank.reserve_agents(Self::TOTAL_AGENTS);
+
+        let h_biped = bank.species_schema_hash(sp_biped).unwrap_or(0);
+        let h_quad = bank.species_schema_hash(sp_quad).unwrap_or(0);
+        let h_avian = bank.species_schema_hash(sp_avian).unwrap_or(0);
+        let h_arach = bank.species_schema_hash(sp_arach).unwrap_or(0);
+
+        let mut vitals_bench = CrowdVitalsSoA::with_capacity(Self::TOTAL_AGENTS);
+        let specs = [
+            (sp_biped, RigClass::BipedCore, Self::BIPED_COUNT, 24usize),
+            (sp_quad, RigClass::Quadruped, Self::QUADRUPED_COUNT, 24usize),
+            (sp_avian, RigClass::Avian, Self::AVIAN_COUNT, 20usize),
+            (sp_arach, RigClass::Arachnid, Self::ARACHNID_COUNT, 28usize),
+        ];
+        let mut global_idx = 0usize;
+        for (sp_id, cls, count, in_dim) in specs {
+            let input = vec![0.15f32; in_dim];
+            for local_i in 0..count {
+                let lod = if local_i < count / 8 {
+                    CrowdLod::HeroLod0
+                } else if local_i < count / 2 {
+                    CrowdLod::MidLod1
+                } else {
+                    CrowdLod::CrowdLod2
+                };
+                let effort = ((global_idx % 10) as f32) * 0.095;
+                let fear = if global_idx % 7 == 0 { 0.35 } else { 0.05 };
+                let arousal = ((global_idx % 5) as f32) * 0.15;
+                let mut ctx = FaceContext::default();
+                ctx.effort = effort;
+                ctx.fear = fear;
+                ctx.arousal = arousal;
+                ctx.heart_norm = (0.15 + effort * 0.55).clamp(0.0, 1.0);
+                let agent_id = bank
+                    .add_agent_checked(
+                        sp_id,
+                        &cls,
+                        lod,
+                        &input,
+                        ctx,
+                        (global_idx as u64).wrapping_add(1),
+                    )
+                    .expect("validated species registration");
+                let _ = bank.set_agent_drive(agent_id, effort, fear, arousal);
+                vitals_bench.push_agent(
+                    effort,
+                    fear,
+                    arousal,
+                    (global_idx as f32 * 0.031) % 1.0,
+                    effort * 0.25,
+                    66.0 + effort * 68.0,
+                );
+                global_idx += 1;
+            }
+        }
+
+        Self {
+            bank,
+            vitals_bench,
+            sp_biped,
+            sp_quad,
+            sp_avian,
+            sp_arach,
+            h_biped,
+            h_quad,
+            h_avian,
+            h_arach,
+        }
+    }
+
+    fn run_probe_json(&mut self) -> String {
+        let dt_s = 1.0 / 60.0;
+        let t_vit = Instant::now();
+        self.vitals_bench.step_all(dt_s);
+        let vitals_us = t_vit.elapsed().as_secs_f64() * 1e6;
+
+        let good_routes = [
+            (self.sp_biped, "/rig/biped/core", &RigClass::BipedCore, Some(self.h_biped)),
+            (self.sp_quad, "/rig/quadruped", &RigClass::Quadruped, Some(self.h_quad)),
+            (self.sp_avian, "/rig/avian", &RigClass::Avian, Some(self.h_avian)),
+            (self.sp_arach, "/rig/arachnid", &RigClass::Arachnid, Some(self.h_arach)),
+        ];
+        let t_crowd = Instant::now();
+        let stats = self
+            .bank
+            .step_multi_species_checked(dt_s, &good_routes)
+            .expect("valid 4-species routes");
+        let crowd_us = t_crowd.elapsed().as_secs_f64() * 1e6;
+
+        // Deliberate cross-class spoof: dispatch Quadruped bucket onto /rig/biped/anatomy!
+        let spoof_routes = [
+            (self.sp_biped, "/rig/biped/core", &RigClass::BipedCore, Some(self.h_biped)),
+            (self.sp_quad, ANATOMY_NAMESPACE, &RigClass::BipedAnatomy, None),
+        ];
+        let spoof_res = self.bank.step_multi_species_checked(dt_s, &spoof_routes);
+        let (class_mismatch_blocked, spoof_error) = match spoof_res {
+            Err(RigError::ClassMismatch { expected, got }) => (
+                true,
+                format!("ClassMismatch {{ expected: {expected:?}, got: {got:?} }}"),
+            ),
+            Err(other) => (false, format!("UnexpectedError({other:?})")),
+            Ok(_) => (false, "UNEXPECTED_ALLOW".to_string()),
+        };
+
+        let vitals = self.bank.vitals();
+        let n = vitals.len().max(1) as f64;
+        let mean_hr_bpm = vitals.heart_bpm.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+        let mean_spo2 = vitals.sp_o2.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+
+        format!(
+            "{{\"agents\":{},\"species_counts\":{{\"biped\":{},\"quadruped\":{},\"avian\":{},\"arachnid\":{}}},\"vitals_us\":{:.2},\"crowd_us\":{:.2},\"body_evaluated\":{},\"face_evaluated\":{},\"class_mismatch_blocked\":{},\"spoof_error\":\"{}\",\"mean_hr_bpm\":{:.2},\"mean_spo2\":{:.4}}}",
+            stats.total_agents,
+            Self::BIPED_COUNT,
+            Self::QUADRUPED_COUNT,
+            Self::AVIAN_COUNT,
+            Self::ARACHNID_COUNT,
+            vitals_us,
+            crowd_us,
+            stats.body_evaluated,
+            stats.face_evaluated,
+            class_mismatch_blocked,
+            escape_json(&spoof_error),
+            mean_hr_bpm,
+            mean_spo2,
+        )
+    }
+}
+
 /// Live stateful Rust showcase engine driving both Female and Male characters,
 /// whole-body `foreplay-physiology`, `PelvisInstinctBridge` (`FPACK02`), and
 /// strict OSC/MIDI cross-class safety checks.
@@ -1381,6 +1659,7 @@ pub struct ShowcaseEngine {
     schema_hash: u64,
     cross_class_blocked_count: u64,
     last_safety_msg: String,
+    crowd_probe: Option<CrowdProbeState>,
 }
 
 impl std::fmt::Debug for ShowcaseEngine {
@@ -1427,7 +1706,17 @@ impl ShowcaseEngine {
             schema_hash,
             cross_class_blocked_count: 0,
             last_safety_msg: "Isolated: /rig/biped/anatomy accepts RigClass::BipedAnatomy only".to_string(),
+            crowd_probe: None,
         }
+    }
+
+    /// Lazily initializes the 1,024-agent 4-species crowd probe (`512 Biped + 256 Quadruped + 128 Avian + 128 Arachnid`),
+    /// runs one live timed `CrowdVitalsSoA::step_all` + `CrowdInstinctBank::step_multi_species_checked`,
+    /// verifies `RigError::ClassMismatch` on a cross-class spoof, and returns JSON telemetry.
+    pub fn run_crowd_probe_json(&mut self) -> String {
+        self.crowd_probe
+            .get_or_insert_with(CrowdProbeState::new)
+            .run_probe_json()
     }
 
     pub fn get_glb(&mut self, sex: &str, include_pelvis: bool, include_hair: bool) -> Result<Vec<u8>, String> {
@@ -1594,6 +1883,17 @@ impl ShowcaseEngine {
 
         let phys = &st.rig.physiology;
         let sub_tel = st.rig.last_subsurface_telemetry().unwrap_or_default();
+        let spectral = compute_live_spectral_skin(
+            req.sex,
+            phys.sao2,
+            phys.core_c,
+            phys.blood.heart_bpm,
+            drive.perfusion,
+            drive.moisture,
+            req.arousal,
+            req.fear,
+            req.cold,
+        );
 
         let mut out = String::with_capacity(2048);
         out.push('{');
@@ -1691,6 +1991,25 @@ impl ShowcaseEngine {
             hip_coup.rectus_femoris_bulge_mm,
             hip_coup.adductor_cord_mm,
             st.hip_muscles.influence_count(),
+        );
+
+        // Live 8-band spectral skin optics telemetry
+        let _ = write!(
+            out,
+            "\"spectral_skin\":{{\"albedo_rgb\":[{:.4},{:.4},{:.4}],\"burley_mfp_mm\":[{:.3},{:.3},{:.3}],\"cyanosis_index\":{:.4},\"erythema_index\":{:.4},\"specular_roughness\":{:.4},\"blood_volume\":{:.4},\"oxygen_sat\":{:.4},\"eumelanin\":{:.4},\"water_sheen\":{:.4}}},",
+            spectral.albedo_rgb[0],
+            spectral.albedo_rgb[1],
+            spectral.albedo_rgb[2],
+            spectral.burley_mfp_mm[0],
+            spectral.burley_mfp_mm[1],
+            spectral.burley_mfp_mm[2],
+            spectral.cyanosis_index,
+            spectral.erythema_index,
+            spectral.specular_roughness,
+            spectral.blood_volume,
+            spectral.oxygen_sat,
+            spectral.eumelanin,
+            spectral.water_sheen,
         );
 
         // 21 Core Bone Quaternions + root_offset + 10 Micro-Rig Joint Quaternions
@@ -2053,6 +2372,13 @@ fn handle_client(mut stream: TcpStream, engine: &Arc<Mutex<ShowcaseEngine>>) {
             };
             write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
         }
+        ("GET" | "POST", "/api/crowd_probe") => {
+            let json = {
+                let mut eng = engine.lock().expect("showcase lock");
+                eng.run_crowd_probe_json()
+            };
+            write_http_response(&mut stream, "200 OK", "application/json", json.as_bytes());
+        }
         _ => {
             write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found");
         }
@@ -2101,4 +2427,166 @@ pub fn run_showcase_server(port: u16) -> Result<(), String> {
         handle_client(stream, &eng);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_json_f32(json: &str, key: &str) -> f32 {
+        let needle = format!("\"{key}\":");
+        let idx = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing key {key} in {json}"));
+        let rest = json[idx + needle.len()..].trim_start();
+        let end = rest
+            .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+            .unwrap_or(rest.len());
+        rest[..end]
+            .parse::<f32>()
+            .unwrap_or_else(|e| panic!("bad float for {key}: {e} in {}", &rest[..end]))
+    }
+
+    fn extract_json_f32_array3(json: &str, key: &str) -> [f32; 3] {
+        let needle = format!("\"{key}\":[");
+        let idx = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing array {key} in {json}"));
+        let rest = &json[idx + needle.len()..];
+        let end = rest.find(']').expect("closing bracket");
+        let parts: Vec<f32> = rest[..end]
+            .split(',')
+            .map(|s| s.trim().parse::<f32>().expect("array float"))
+            .collect();
+        assert_eq!(parts.len(), 3, "expected 3 elements for {key}");
+        [parts[0], parts[1], parts[2]]
+    }
+
+    #[test]
+    fn showcase_step_spectral_skin_normoxic_vs_hypoxic_and_wet_roughness() {
+        let mut eng = ShowcaseEngine::new();
+
+        // 1. Calm sea-level normoxic rest
+        let rest_req = ShowcaseStepRequest {
+            sex: "female",
+            pelvis_enabled: true,
+            dt_s: 1.0,
+            activity: "rest".to_string(),
+            pose: "idle".to_string(),
+            altitude_m: 0.0,
+            arousal: 0.0,
+            ..ShowcaseStepRequest::default()
+        };
+        let rest_json = eng.step_json(&rest_req);
+        assert!(rest_json.contains("\"spectral_skin\":{"));
+        let mfp_rest = extract_json_f32_array3(&rest_json, "burley_mfp_mm");
+        let rgb_rest = extract_json_f32_array3(&rest_json, "albedo_rgb");
+        let cyan_rest = extract_json_f32(&rest_json, "cyanosis_index");
+        let ery_rest = extract_json_f32(&rest_json, "erythema_index");
+        let rough_rest = extract_json_f32(&rest_json, "specular_roughness");
+
+        for &v in mfp_rest.iter().chain(rgb_rest.iter()) {
+            assert!(v.is_finite() && v > 0.0, "expected finite positive spectral value, got {v}");
+        }
+        assert!(
+            mfp_rest[0] > mfp_rest[1] && mfp_rest[1] >= mfp_rest[2] && mfp_rest[2] > 0.0,
+            "expected Burley MFP R > G >= B > 0, got {mfp_rest:?}"
+        );
+        assert!(rough_rest.is_finite() && (0.16..=0.65).contains(&rough_rest));
+
+        // 2. High-altitude hypoxia (5,500 m) -> SpO2 drops -> cyanosis rises
+        let hypo_req = ShowcaseStepRequest {
+            sex: "female",
+            pelvis_enabled: true,
+            dt_s: 2.0,
+            activity: "rest".to_string(),
+            pose: "idle".to_string(),
+            altitude_m: 5500.0,
+            arousal: 0.0,
+            ..ShowcaseStepRequest::default()
+        };
+        let mut hypo_json = String::new();
+        for _ in 0..30 {
+            hypo_json = eng.step_json(&hypo_req);
+        }
+        let mfp_hypo = extract_json_f32_array3(&hypo_json, "burley_mfp_mm");
+        let rgb_hypo = extract_json_f32_array3(&hypo_json, "albedo_rgb");
+        let cyan_hypo = extract_json_f32(&hypo_json, "cyanosis_index");
+        let spo2_hypo = extract_json_f32(&hypo_json, "oxygen_sat");
+        assert!(
+            mfp_hypo[0] > mfp_hypo[1] && mfp_hypo[1] >= mfp_hypo[2] && mfp_hypo[2] > 0.0,
+            "hypoxic Burley MFP invariant violated: {mfp_hypo:?}"
+        );
+        assert!(
+            cyan_hypo > cyan_rest + 0.05,
+            "expected hypoxic cyanosis increase: rest={cyan_rest}, hypo={cyan_hypo} (spo2={spo2_hypo})"
+        );
+        assert!(
+            rgb_hypo[0] / rgb_hypo[2] < rgb_rest[0] / rgb_rest[2],
+            "expected red/blue spectral shift under hypoxia: rest={rgb_rest:?}, hypo={rgb_hypo:?}"
+        );
+
+        // 3. Sea-level sprint + arousal -> erythema flush + wet sweat specular roughness drop
+        eng.reset("female");
+        let wet_req = ShowcaseStepRequest {
+            sex: "female",
+            pelvis_enabled: true,
+            dt_s: 2.0,
+            activity: "run".to_string(),
+            pose: "run".to_string(),
+            altitude_m: 0.0,
+            arousal: 1.0,
+            ..ShowcaseStepRequest::default()
+        };
+        let mut wet_json = String::new();
+        for _ in 0..30 {
+            wet_json = eng.step_json(&wet_req);
+        }
+        let ery_wet = extract_json_f32(&wet_json, "erythema_index");
+        let rough_wet = extract_json_f32(&wet_json, "specular_roughness");
+        let sheen_wet = extract_json_f32(&wet_json, "water_sheen");
+        assert!(
+            ery_wet > ery_rest + 0.05,
+            "expected sprint+arousal erythema increase: rest={ery_rest}, wet={ery_wet}"
+        );
+        assert!(
+            rough_wet < rough_rest - 0.02,
+            "expected wet sweat roughness drop: rest={rough_rest}, wet={rough_wet} (sheen={sheen_wet})"
+        );
+
+        println!(
+            "SPECTRAL_TEST rest={{mfp:{mfp_rest:?},rgb:{rgb_rest:?},cyan:{cyan_rest:.4},ery:{ery_rest:.4},rough:{rough_rest:.4}}} hypo={{spo2:{spo2_hypo:.4},cyan:{cyan_hypo:.4},rgb:{rgb_hypo:?}}} wet={{ery:{ery_wet:.4},rough:{rough_wet:.4},sheen:{sheen_wet:.4}}}"
+        );
+    }
+
+    #[test]
+    fn showcase_crowd_probe_1024_multi_species_and_class_mismatch_firewall() {
+        let mut eng = ShowcaseEngine::new();
+        // Run twice to verify lazy init on first call and steady-state fast path on second.
+        let _first = eng.run_crowd_probe_json();
+        let json = eng.run_crowd_probe_json();
+
+        assert!(json.contains("\"agents\":1024"), "expected 1024 agents: {json}");
+        assert!(
+            json.contains("\"biped\":512,\"quadruped\":256,\"avian\":128,\"arachnid\":128"),
+            "expected exact 4-species breakdown: {json}"
+        );
+        assert!(
+            json.contains("\"class_mismatch_blocked\":true"),
+            "expected ClassMismatch firewall active: {json}"
+        );
+        assert!(json.contains("ClassMismatch"), "expected ClassMismatch diagnostic: {json}");
+
+        let vitals_us = extract_json_f32(&json, "vitals_us");
+        let crowd_us = extract_json_f32(&json, "crowd_us");
+        let mean_hr = extract_json_f32(&json, "mean_hr_bpm");
+        let mean_spo2 = extract_json_f32(&json, "mean_spo2");
+
+        assert!(vitals_us.is_finite() && vitals_us >= 0.0, "vitals_us={vitals_us}");
+        assert!(crowd_us.is_finite() && crowd_us > 0.0, "crowd_us={crowd_us}");
+        assert!(mean_hr.is_finite() && (50.0..=180.0).contains(&mean_hr), "mean_hr={mean_hr}");
+        assert!(mean_spo2.is_finite() && (0.85..=1.0).contains(&mean_spo2), "mean_spo2={mean_spo2}");
+
+        println!("CROWD_PROBE_JSON {json}");
+    }
 }
