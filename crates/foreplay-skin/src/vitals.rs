@@ -227,6 +227,16 @@ fn ease(x: &mut f32, to: f32, dt: f32, (up, down): (f32, f32)) {
     let seconds = if to > *x { up } else { down };
     *x += (to - *x) * (1.0 - (-dt / seconds).exp());
 }
+/// Moves `x` towards `to` using precomputed exponential factors `1 - exp(-dt / tau)`.
+#[inline]
+fn ease_with(x: &mut f32, to: f32, (up_k, down_k): (f32, f32)) {
+    let k = if to > *x { up_k } else { down_k };
+    *x += (to - *x) * k;
+}
+#[inline]
+fn decay_factor(dt: f32, tau: f32) -> f32 {
+    1.0 - (-dt / tau).exp()
+}
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -347,14 +357,28 @@ impl Vitals {
             * (1.0 + 0.6 * self.pump))
             .min(most)
             + 60.0 * self.fear;
-        let spread = PerRegion::of(|r| r.traits().sweat).mean();
+        let mut total = 0.0f32;
+        let mut sweat_sum = 0.0f32;
+        for r in SkinRegion::ALL {
+            let t = r.traits();
+            total += t.area;
+            sweat_sum += t.sweat;
+        }
+        let spread = sweat_sum / SkinRegion::ALL.len() as f32;
         // Heat made: 20.9 kJ per litre of oxygen.
         let made = self.vo2 * self.who.mass_kg * 1.0e-3 * 20_900.0 / 60.0 / area;
-        let breath_loss = 0.0014 * made * (34.0 - air.air_c) + 0.0173 * made * (5.87 - air.humidity * vapour_kpa(air.air_c));
+        let vapour_air = air.humidity * vapour_kpa(air.air_c);
+        let breath_loss = 0.0014 * made * (34.0 - air.air_c) + 0.0173 * made * (5.87 - vapour_air);
         let mut to_skin = 0.0;
         let wind = (air.wind_ms * air.wind_ms + drive.airflow_ms * drive.airflow_ms).sqrt();
-        let vapour_air = air.humidity * vapour_kpa(air.air_c);
-        let total: f32 = SkinRegion::ALL.iter().map(|r| r.traits().area).sum();
+        // Hoist loop-invariant transcendental and constant terms outside the 17-region loop.
+        let fat_k = 5.28 * (22.0 / fat).sqrt();
+        let conv_base = (8.3 * wind.powf(0.6)).max(3.1);
+        let drip_k = decay_factor(dt, 8.0);
+        let skin_store = 0.97 * 3600.0 * shell * self.who.mass_kg / area;
+        let core_c = self.core_c;
+        let mut sweat_added = 0.0f32;
+        let mut dripped_added = 0.0f32;
         for r in SkinRegion::ALL {
             let t = r.traits();
             let share = t.area / total;
@@ -364,10 +388,10 @@ impl Vitals {
             let flow = ((6.3 + 120.0 * warm_core * t.flow.sqrt())
                 / (1.0 + 0.5 * t.flow * t.flow * (0.7 * cold_skin + 0.3 * local_cold)))
                 .clamp(0.5, 90.0);
-            let k = 5.28 * (22.0 / fat).sqrt() + 1.163 * flow;
-            let in_w = k * (self.core_c - skin);
+            let k = fat_k + 1.163 * flow;
+            let in_w = k * (core_c - skin);
             to_skin += in_w * share;
-            let conv = (8.3 * wind.powf(0.6)).max(3.1) * t.airing;
+            let conv = conv_base * t.airing;
             let dress = 0.155 * air.clothes[r];
             let dry = (skin - air.air_c) / (1.0 / (conv + 4.7) + dress);
             // Water: sweat and rain in, evaporation and drips out.
@@ -378,16 +402,17 @@ impl Vitals {
             let dries = (to_vapour * covered / LATENT).min(*water / dt + rate);
             *water += (rate + air.rain - dries) * dt;
             // Runs off faster the more there is above what beads hold.
-            let over = (*water - DRIP_G_M2).max(0.0) * (1.0 - (-dt / 8.0).exp());
+            let over = (*water - DRIP_G_M2).max(0.0) * drip_k;
             *water = (*water - over).max(0.0);
-            self.sweat_g += rate * dt * area * share;
-            self.dripped_g += over * area * share;
+            sweat_added += rate * dt * area * share;
+            dripped_added += over * area * share;
             let wet = dries * LATENT + 0.06 * to_vapour * (1.0 - covered);
             // Rain and pool water are cooler than skin.
             let douse = air.rain * 4.18 * (skin - air.air_c);
-            let store = 0.97 * 3600.0 * shell * self.who.mass_kg / area;
-            self.skin_c[r] = (skin + (in_w - dry - wet - douse) * dt / store).clamp(2.0, 42.0);
+            self.skin_c[r] = (skin + (in_w - dry - wet - douse) * dt / skin_store).clamp(2.0, 42.0);
         }
+        self.sweat_g += sweat_added;
+        self.dripped_g += dripped_added;
         let store = 0.97 * 3600.0 * (1.0 - shell) * self.who.mass_kg / area;
         self.core_c += (made + self.shiver_w - breath_loss - to_skin) * dt / store;
     }
@@ -398,12 +423,23 @@ impl Vitals {
         let effort = ((self.vo2 - REST_VO2) / self.who.vo2_max()).clamp(0.0, 1.0);
         // Goosebumps come over a person in waves.
         let wave = 0.82 + 0.18 * (self.clock * 0.21).sin();
+        // Hoist dt-dependent exponential decay factors and region-invariant terms.
+        let flush_k = (decay_factor(dt, 14.0), decay_factor(dt, 45.0));
+        let nip_d = decay_factor(dt, 40.0);
+        let nip_k = (nip_d, nip_d);
+        let goose_k = (decay_factor(dt, 1.6), decay_factor(dt, 7.0));
+        let vein_k = (decay_factor(dt, 20.0), decay_factor(dt, 120.0));
+        let hot = smooth(0.1, 1.6, warm_core) * 0.75 + 0.45 * smooth(0.35, 1.0, effort);
+        let chill_mean = 0.9 * smooth(31.8, 29.2, mean);
+        let vein_base = 0.12 + 0.55 * smooth(0.1, 1.4, warm_core);
+        let embarr = drive.embarrassment.clamp(0.0, 1.0);
+        let fear = self.fear;
+        let pump = self.pump;
         for r in SkinRegion::ALL {
             let t = r.traits();
             let skin = self.skin_c[r];
-            let hot = smooth(0.1, 1.6, warm_core) * 0.75 + 0.45 * smooth(0.35, 1.0, effort);
             let cold = smooth(31.5, 24.0, skin) * (0.45 + 0.25 * t.flow.min(1.6));
-            let blush = drive.embarrassment.clamp(0.0, 1.0)
+            let blush = embarr
                 * match r {
                     SkinRegion::Face => 1.0,
                     SkinRegion::Neck => 0.8,
@@ -411,9 +447,9 @@ impl Vitals {
                     SkinRegion::Chest => 0.45,
                     _ => 0.0,
                 };
-            let pale = 0.55 * self.fear * f32::from(u8::from(r as u8 <= SkinRegion::Neck as u8));
+            let pale = 0.55 * fear * f32::from(u8::from(r as u8 <= SkinRegion::Neck as u8));
             let flush = ((hot * (1.0 - cold)).max(blush) * t.blush.max(0.25) - cold - pale).clamp(-1.0, 1.0);
-            ease(&mut self.skin.flush[r], flush, dt, (14.0, 45.0));
+            ease_with(&mut self.skin.flush[r], flush, flush_k);
             let raw = match r {
                 SkinRegion::Face => 1.0,
                 SkinRegion::Hands => 0.8,
@@ -421,16 +457,15 @@ impl Vitals {
                 SkinRegion::Feet => 0.5,
                 _ => 0.0,
             };
-            ease(&mut self.skin.nip[r], raw * smooth(28.0, 18.0, skin), dt, (40.0, 40.0));
-            let chill = smooth(31.0, 27.5, skin).max(0.9 * smooth(31.8, 29.2, mean));
-            let bumps = (chill * wave).max(self.fear * 0.9) * t.goose;
-            ease(&mut self.skin.goose[r], bumps, dt, (1.6, 7.0));
+            ease_with(&mut self.skin.nip[r], raw * smooth(28.0, 18.0, skin), nip_k);
+            let chill = smooth(31.0, 27.5, skin).max(chill_mean);
+            let bumps = (chill * wave).max(fear * 0.9) * t.goose;
+            ease_with(&mut self.skin.goose[r], bumps, goose_k);
             let limb = f32::from(u8::from(r as u8 >= SkinRegion::UpperArms as u8 || r == SkinRegion::Neck));
-            let full = (0.12 + 0.55 * smooth(0.1, 1.4, warm_core) + 0.6 * self.pump * (0.4 + 0.6 * limb)
-                - 0.5 * smooth(31.0, 25.0, skin))
-            .clamp(0.0, 1.0)
+            let full = (vein_base + 0.6 * pump * (0.4 + 0.6 * limb) - 0.5 * smooth(31.0, 25.0, skin))
+                .clamp(0.0, 1.0)
                 * t.vein;
-            ease(&mut self.skin.veins[r], full, dt, (20.0, 120.0));
+            ease_with(&mut self.skin.veins[r], full, vein_k);
         }
     }
 
@@ -447,11 +482,19 @@ impl Vitals {
     /// Breathing, shivering and pump for the body-motion system.
     #[must_use]
     pub fn motion(&self) -> BodyMotion {
+        self.motion_at(self.breath_phase)
+    }
+
+    /// [`Self::motion`] at another point of the breath, 0..1 from its start:
+    /// for a game whose body lives faster than its clock, which counts its own
+    /// breaths with [`Self::breaths_per_min`].
+    #[must_use]
+    pub fn motion_at(&self, breath: f32) -> BodyMotion {
         let depth = self.tidal_l() / (0.62 * self.who.lungs_l());
         // At rest breathing out takes longer than in; panting evens it out.
         let pant = smooth(18.0, 90.0, self.ventilation);
         let rise = 0.38 + 0.1 * pant;
-        let p = self.breath_phase;
+        let p = breath.rem_euclid(1.0);
         let wave = if p < rise {
             0.5 - 0.5 * (PI * p / rise).cos()
         } else {

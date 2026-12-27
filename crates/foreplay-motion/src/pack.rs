@@ -29,7 +29,7 @@
 
 use crate::face_instinct::{FACE_INSTINCT_MAGIC, FaceInstinct};
 use crate::instinct::Instinct;
-use crate::rig_instinct::{InstinctBus, RIG_INSTINCT_MAGIC, RigClass, RigInstinct};
+use crate::rig_instinct::{InstinctBus, RigClass, RigInstinct};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
@@ -814,6 +814,7 @@ impl InstinctPack {
         }
         let mut seen_core = false;
         let mut seen_face = false;
+        let mut seen_buses: HashSet<(String, u64)> = HashSet::new();
         for (kind, payload) in sections {
             match kind {
                 SECTION_CORE => {
@@ -826,8 +827,13 @@ impl InstinctPack {
                     }
                 }
                 SECTION_AUX | SECTION_UNIVERSAL | SECTION_BUS => {
-                    if !payload.starts_with(RIG_INSTINCT_MAGIC) {
-                        return Err(PackError::InvalidInstinct);
+                    let key = RigInstinct::inspect_schema_header(payload)
+                        .ok_or(PackError::InvalidInstinct)?;
+                    if !seen_buses.insert(key.clone()) {
+                        return Err(PackError::DuplicateBus {
+                            namespace: key.0,
+                            schema_hash: key.1,
+                        });
                     }
                 }
                 SECTION_FACE => {
@@ -1491,5 +1497,30 @@ mod tests {
         let (inspected, checksum) = InstinctPack::inspect_bytes(&bytes).expect("inspect with face");
         assert_eq!(inspected.name, pack.metadata().name);
         assert_ne!(checksum, 0);
+    }
+
+    #[test]
+    fn inspect_bytes_enforces_same_duplicate_bus_check_as_from_bytes() {
+        let anat = sample_rig_bus(
+            RigClass::BipedAnatomy,
+            "pelvis",
+            &["LeftHand", "RightHand"],
+            "Vulva.001",
+        );
+        let expected_ns = anat.namespace().to_string();
+        let expected_hash = anat.schema_hash();
+        let pack = InstinctPack::new_multi_bus(sample_meta(), None, vec![anat.clone(), anat]);
+        let bytes = pack.to_bytes();
+
+        let err_from = InstinctPack::from_bytes(&bytes).unwrap_err();
+        let err_inspect = InstinctPack::inspect_bytes(&bytes).unwrap_err();
+        assert_eq!(
+            err_from,
+            PackError::DuplicateBus {
+                namespace: expected_ns.clone(),
+                schema_hash: expected_hash,
+            }
+        );
+        assert_eq!(err_inspect, err_from);
     }
 }
