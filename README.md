@@ -1,15 +1,42 @@
 # Genny
 
 **Realistic procedural people with real anatomy, in Rust.** Genny builds a human from the inside out:
-skeleton, 86 muscles, fat and fascia, a soft-tissue solver on the GPU, and a skin that comes from
-scans of real people. A game gets varied, rigged, animated adults with faces in a few lines of code.
+skeleton, 86 muscles, fat and fascia, a soft-tissue solver on the GPU, spectral Beer-Lambert skin,
+and barycentric hair/brow/lash grooms. Start with **`genny-v5`** for the modern all-quad watertight
+character pipeline and GLB exporter, or drop down to **`foreplay-people`** for the lower-level
+`MPL-2.0` MHR crowd runtime.
+
+## Start here (`genny-v5`)
+
+```sh
+# Build one of the 5 neutral archetypes (OBJ + MapSynth PBR skin manifest):
+cargo run --release -p genny-v5 --bin genny_v5 -- build \
+  --archetype slim_athletic_female --expression smile --out /tmp/genny-v5-out
+
+# Export a rigged, morph-targeted, PBR-textured glTF 2.0 (.glb) with strand hair:
+cargo run --release -p genny-v5 --bin genny_v5 -- export-glb \
+  --archetype slim_athletic_female --hair long_waves --hair-color chestnut \
+  --out /tmp/genny-v5-out/slim.glb
+
+# Strict multi-angle & extreme-pose QA gate:
+cargo run --release -p genny-v5 --bin genny_v5 -- qa-pelvis \
+  --out /tmp/genny-v5-qa --fidelity --strict
+
+# Interactive Three.js full-physiology showcase (or export static bundle with --export-dir):
+cargo run --release -p genny-v5 --bin genny_v5 -- showcase --port 8765
+```
+
+Lower-level `MPL-2.0` crowd/MHR API (`foreplay-people`, defaults to `Outfit::base_body()` — plain
+skin, real toes, no painted clothes or hair cap; use `Person::new_painted` / `Person::painted_crowd`
+for street-distance painted crowd colours, or `LooseGarment::outfit(&person)` for draped cloth):
 
 ![Crowd walking](docs/renders/people_lineup_walk.jpg)
 
 ```rust
 use foreplay_people::{Expression, Motion, Person, PersonRecipe};
 
-let crowd = Person::crowd(12, 7)?;                         // 12 different everyday adults
+let crowd = Person::crowd(12, 7)?;                         // 12 plain base-body adults
+let painted = Person::painted_crowd(12, 7)?;               // opt-in painted street-distance crowd
 let mut hero = Person::new(&PersonRecipe::woman(42, 1.68, 61.0))?;
 hero.set_face(&Expression::Smile.muscles());               // or any mix of named face muscles
 let skin = hero.animate(Motion::Walk, t)?;                 // Idle / Walk / Run / any PoseSpec
@@ -20,7 +47,8 @@ let mesh = hero.mesh(&skin);                               // positions, normals
 
 | Crate | What it does |
 | --- | --- |
-| [`foreplay-people`](crates/foreplay-people) | **Start here.** `Person::random(seed)`, `Person::crowd(n, seed)`, `Person::new(&recipe)` (sex, height, mass, body fat, muscle, skin tone). Bodies and face shapes from Meta's MHR scan space (Apache-2.0, shipped cooked in the crate); every head starts from Blender Studio's CC0 artist-sculpted realistic female/male heads wrapped onto that mesh (crisper noses, jaws and lids than the scan average), matched to the height and mass you ask for, rigged onto Genny's skeleton. Face controls named after the facial muscles (FACS: frontalis, corrugator, orbicularis oculi/oris, zygomaticus major, levator labii, depressor anguli oris, risorius, mentalis, jaw) plus 11 ready expressions, and [scanned faces and expressions](docs/people/gnm.md) from Google's GNM (Apache-2.0). Idle, walk and run. Painted everyday clothes and hair so a crowd reads as dressed. Also ships BodyParts3D inner anatomy (CC-BY-4.0, see `data/LICENSE-BODYPARTS3D.txt`). |
+| [`genny-v5`](crates/genny-v5) | **Start here.** **`GPL-3.0-only`**, `#![forbid(unsafe_code)]`. 100% procedural all-quad watertight human generator built on Blender Studio's CC0 Public Domain base cage (`data/genny_v5_base.fpv5`, 10,582 verts, 0 boundary/non-manifold edges) with 5 neutral morph archetypes (`presets.rs`: `slim_athletic_female`, `curvy_female`, `hourglass_female`, `muscular_male`, `lean_male`), Catmull-Clark subdivision + `FastSubdStencil`, `spectral_skin.rs` (8-band Beer-Lambert chromophores + Burley diffusion + cornea Fresnel), `hair_groom.rs` (barycentric scalp/brow/lash strands), `hydrostatic_tissue.rs` (pressurized incompressible profiles + dorsal vein relief), `oral.rs`, `face_muscles.rs`, `wiggy_xpbd.rs`, `glb_export.rs` (zero-dep rigged glTF 2.0 `.glb` + PBR textures + morph targets), `pelvis_qa.rs` strict extreme-pose QA, and the `genny_v5` factory CLI (`build`, `export-glb`, `train-face-pack`, `train-pelvis-instinct`, `speak`, `qa-pelvis`, `showcase`, `bench`). |
+| [`foreplay-people`](crates/foreplay-people) | **`MPL-2.0` lower-level crowd/MHR runtime.** `Person::random(seed)`, `Person::crowd(n, seed)`, `Person::new(&recipe)` (sex, height, mass, body fat, muscle, skin tone). Bodies and face shapes from Meta's MHR scan space (Apache-2.0, shipped cooked in the crate); every head starts from Blender Studio's CC0 artist-sculpted realistic female/male heads wrapped onto that mesh, matched to the height and mass you ask for, rigged onto Genny's skeleton. Defaults to `Outfit::base_body()` (plain skin, real toes, zero painted clothes or hair cap); `LooseGarment::outfit(&person)` still cuts garments via `Outfit::garment_regions(&rest)`, and `Person::new_painted` / `Person::painted_crowd` opt back into painted street-distance crowd colours. Face controls named after the facial muscles (FACS) plus 11 ready expressions, and [scanned faces and expressions](docs/people/gnm.md) from Google's GNM (Apache-2.0). Also ships BodyParts3D inner anatomy (CC-BY-4.0, see `data/LICENSE-BODYPARTS3D.txt`). |
 | [`foreplay-anatomy`](crates/foreplay-anatomy) | The anatomy generator. A 64-byte `AnatomyDna` becomes an `AnatomyAsset`: 222 bones, 86 muscle lofts with fibre directions, 17 fascia/tissue groups, a tetrahedral tissue cage and a skin bound to it. Forward kinematics and protocol poses (`pose`), and the bridge that maps a scanned body onto the skeleton (`rigged`). No external assets. |
 | [`foreplay-motion`](crates/foreplay-motion) | Movement learned from example clips: it picks the moment that best fits where the person wants to go, and plants the feet. Ships with our own walking and running motion, reads BVH clips, and supports shareable `.fipack` (`FPACK02`) packs with `FPINST02` OSC/MIDI rig-class isolation (`RigClass`, `RigSchema`, `RigInstinct`, `InstinctBus`, `RigError::ClassMismatch`). |
 | [`foreplay-drape`](crates/foreplay-drape) | MPL-2.0. Pattern-cut, sewn, and draped clothing solver over a moving body (dependency of `foreplay-people`). |
@@ -37,10 +65,16 @@ the licence boundary with permissive `MPL-2.0` crates (`foreplay-skin`, `forepla
 ## Try it
 
 ```sh
-# Crowd lineup (idle + walking) and 3 women / 3 men through every expression, CPU only:
-cargo run --release -p foreplay-people --example people_showcase -- out 10 7
+# Modern all-quad watertight character build & rigged GLB export (genny-v5):
+cargo run --release -p genny-v5 --bin genny_v5 -- build \
+  --archetype slim_athletic_female --expression neutral --out /tmp/genny-v5-out
+cargo run --release -p genny-v5 --bin genny_v5 -- export-glb \
+  --archetype slim_athletic_female --hair long_waves --hair-color chestnut \
+  --out /tmp/genny-v5-out/slim.glb
+cargo run --release -p genny-v5 --bin genny_v5 -- bench
 
-# Per-frame cost of one person:
+# Lower-level foreplay-people crowd lineup and per-frame benchmark (CPU only):
+cargo run --release -p foreplay-people --example people_showcase -- out 10 7
 cargo run --release -p foreplay-people --example people_bench
 
 # Tissue solver through T-pose, bicep curl, squat and run on a scanned body (needs Vulkan;
@@ -68,8 +102,9 @@ Measured in a cloud container (one CPU core, release build):
 - The tissue solver on a scanned body: under 2 mm error in T-pose; in a deep squat, 41 mm of tissue
   motion at most and 5 mm on average, with no tearing (`docs/renders/persona_*.jpg`).
 
-Every person has hands with knuckles, tendons and nails, and `Outfit::barefoot` shows feet with real
-toes. Both are our own anatomy skins that ride on the body, so they fit every shape and pose. Heads are
+Every person has hands with knuckles, tendons and nails, and `Person::new` defaults to
+`Outfit::base_body()` (`plain: true, barefoot: true`), showing plain skin and feet with real toes.
+Both are our own anatomy skins that ride on the body, so they fit every shape and pose. Heads are
 an adult's size (7.2 to 8 heads tall).
 
 `PersonRecipe::body` has a slider for each area of the body (waist, hips, chest, thighs and more), and
@@ -79,7 +114,7 @@ stops a person from a stick or AI wish, and keeps planted feet still.
 Known gaps, in the order we plan to close them:
 
 1. **Eyes**: the lod1 scan mesh has flat eye regions. A real eyeball, lids and lashes are next.
-2. **Hair and clothes**: painted on for now. Strand hair and real cloth come from the Persona layer.
+2. **Hair and clothes in `foreplay-people`**: `genny-v5` ships barycentric scalp/brow/lash strand hair (`hair_groom.rs`). In `foreplay-people`, `Person::new` now defaults to `Outfit::base_body()` with draped cloth via `LooseGarment::outfit(&person)` (painted street-distance crowd colors are opt-in via `Person::new_painted` / `Person::painted_crowd`).
 3. **Face muscles**: today they are a control layer that mixes learned expression shapes. Next is a
    physical face-muscle simulation driving the same controls.
 4. **Tissue detail**: the 599-vertex tissue cage gives broad bulges only. A finer cage with skin
@@ -113,7 +148,8 @@ If you want people in your game, you are in the right place. If you want them to
 
 ## Licences
 
-- Genny's `genny-tissue`, `genny-pelvis`, and `foreplay-physiology` crates are **GPL-3.0-only** ([LICENSE](LICENSE)).
+- Genny's `genny-v5`, `genny-tissue`, `genny-pelvis`, and `foreplay-physiology` crates are **GPL-3.0-only** ([LICENSE](LICENSE)).
+- `crates/genny-v5/data/genny_v5_base.fpv5` derives from Blender Studio's **CC0 Public Domain** Human Base Meshes topology; `genny_v5_basis.fpb5` stores compact quantized archetype deltas conformed onto that cage.
 - Synced engine crates `foreplay-anatomy`, `foreplay-drape`, `foreplay-motion`, `foreplay-skin`, and
   the code of `foreplay-people` carry **MPL-2.0** from Foreplay (github.com/xirtus/Foreplay).
 - `crates/foreplay-people/data/mhr_people.fpb` is derived from Meta's Momentum Human Rig (MHR)

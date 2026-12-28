@@ -122,8 +122,25 @@ impl Outfit {
     }
 
     /// Region of every vertex of `rest` (positions in the basis vertex order,
-    /// rest pose, +Y up, facing +Z).
+    /// rest pose, +Y up, facing +Z). When `self.plain` is true (see
+    /// [`Outfit::base_body`]), every vertex is [`Region::Skin`] with no
+    /// painted clothes or hair cap.
     pub fn regions(&self, rest: &[[f32; 3]]) -> Vec<Region> {
+        if self.plain {
+            return vec![Region::Skin; rest.len()];
+        }
+        self.partition_regions(rest, self.barefoot)
+    }
+
+    /// Full clothing, hair, and footwear partition ignoring `plain` and
+    /// `barefoot`, so mesh garment cutters (such as
+    /// [`crate::LooseGarment::outfit`]) still resolve shirt, trousers, and
+    /// shoes on a [`Outfit::base_body`] person.
+    pub fn garment_regions(&self, rest: &[[f32; 3]]) -> Vec<Region> {
+        self.partition_regions(rest, false)
+    }
+
+    fn partition_regions(&self, rest: &[[f32; 3]], barefoot: bool) -> Vec<Region> {
         let b = Basis::builtin();
         let dominant = |v: usize| {
             let w = &b.skin_weights[v];
@@ -177,16 +194,13 @@ impl Outfit {
                         Region::Skin
                     };
                 }
-                if self.plain {
-                    return Region::Skin;
-                }
                 if has("foot")
                     || has("ball")
                     || has("talocrural")
                     || has("subtalar")
                     || has("transversetarsal")
                 {
-                    return if self.barefoot {
+                    return if barefoot {
                         Region::Skin
                     } else {
                         Region::Shoes

@@ -303,7 +303,10 @@ pub struct Person {
     pub height_m: f32,
     /// Tape measurements of the finished body, in its scan rest pose.
     pub tape: BodyTape,
-    /// Painted-on clothes and hair (change it, then call [`Person::set_outfit`]).
+    /// Outfit and appearance (`Outfit::base_body` by default: plain skin and
+    /// real toes, with no painted clothes or hair cap). Change it, then call
+    /// [`Person::set_outfit`], or construct via [`Person::new_painted`] /
+    /// [`Person::painted_crowd`] for street-distance painted crowd colours.
     pub outfit: Outfit,
     /// Hands with knuckles, tendons and nails in [`Person::mesh`] (on by
     /// default); off gives the scan's smooth gloves, for far-away crowds.
@@ -414,14 +417,41 @@ impl Person {
         Self::new(&PersonRecipe::random(seed))
     }
 
-    /// A crowd of `n` different people.
+    /// A crowd of `n` different people (plain `base_body()` default).
     pub fn crowd(n: usize, seed: u64) -> Result<Vec<Self>, PersonError> {
         (0..n)
             .map(|i| Self::random(seed.wrapping_mul(1_000_003).wrapping_add(i as u64)))
             .collect()
     }
 
-    /// Build a person from a recipe (about 10-30 ms).
+    /// Build a person with painted-on street-distance crowd clothes and hair.
+    ///
+    /// # Errors
+    /// If the anatomy fit fails.
+    pub fn new_painted(recipe: &PersonRecipe) -> Result<Self, PersonError> {
+        let mut person = Self::new(recipe)?;
+        person.set_outfit(Outfit::random(recipe.seed, recipe.sex));
+        Ok(person)
+    }
+
+    /// A crowd of `n` different people with painted-on street-distance crowd
+    /// clothes and hair (opt-in legacy colour pass).
+    ///
+    /// # Errors
+    /// If the anatomy fit fails for any member.
+    pub fn painted_crowd(n: usize, seed: u64) -> Result<Vec<Self>, PersonError> {
+        (0..n)
+            .map(|i| {
+                Self::new_painted(&PersonRecipe::random(
+                    seed.wrapping_mul(1_000_003).wrapping_add(i as u64),
+                ))
+            })
+            .collect()
+    }
+
+    /// Build a person from a recipe (about 10-30 ms). Defaults to
+    /// [`Outfit::base_body`] (plain skin, real toes, no painted clothes or
+    /// hair cap). Use [`Person::new_painted`] for painted crowd colours.
     pub fn new(recipe: &PersonRecipe) -> Result<Self, PersonError> {
         let (body_c, _) = recipe.coefficients();
         Self::build(recipe, body_c, recipe.mass_kg, None, None, true)
@@ -702,7 +732,7 @@ impl Person {
         let body = GennyBody::from_rigged(&anatomy, &rig)?;
         let (glo, ghi) = y_range(&body.rest_positions);
         let head_scale = (ghi - glo) / recipe.height_m;
-        let outfit = Outfit::random(recipe.seed, recipe.sex);
+        let outfit = Outfit::random(recipe.seed, recipe.sex).base_body();
         let regions = outfit.regions(&body.rest_positions);
         Ok(Person {
             recipe: *recipe,
