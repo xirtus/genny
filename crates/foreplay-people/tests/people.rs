@@ -228,12 +228,13 @@ fn real_hands_and_feet_follow_every_body_and_pose() {
         }
         // Feet show only without shoes; switched off, the scan mesh comes back.
         let skin = p.rest_skin();
-        let shod = p.mesh(&skin).positions.len();
+        assert!(p.outfit.barefoot);
+        let barefoot = p.mesh(&skin).positions.len();
         let mut o = p.outfit.clone();
-        o.barefoot = true;
+        o.barefoot = false;
         p.set_outfit(o);
-        assert!(p.mesh(&skin).positions.len() > shod);
-        p.outfit.barefoot = false;
+        let shod = p.mesh(&skin).positions.len();
+        assert!(barefoot > shod);
         p.real_hands = false;
         assert_eq!(p.mesh(&skin).indices.len(), 36_874 * 3);
     }
@@ -445,10 +446,20 @@ fn scan_feature_sliders_keep_to_their_own_measurement() {
 
 #[test]
 fn the_base_body_is_plain_skin_with_nothing_painted_on() {
-    let mut p = Person::new(&PersonRecipe::woman(4, 1.68, 62.0)).unwrap();
-    p.set_outfit(p.outfit.base_body());
-    assert!(p.regions().iter().all(|r| matches!(r, Region::Skin | Region::Hair)));
+    let recipe = PersonRecipe::woman(4, 1.68, 62.0);
+    let p = Person::new(&recipe).unwrap();
+    assert!(p.outfit.plain);
     assert!(p.outfit.barefoot);
+    assert!(p.regions().iter().all(|r| *r == Region::Skin));
+    // Garment partition remains intact for mesh clothes (LooseGarment::outfit).
+    let gr = p.outfit.garment_regions(&p.rest_skin());
+    assert!(gr.contains(&Region::Top) && gr.contains(&Region::Bottom) && gr.contains(&Region::Shoes));
+    assert_eq!(foreplay_people::LooseGarment::outfit(&p).len(), 3);
+    // Explicit opt-in restores painted street-distance crowd colours.
+    let painted = Person::new_painted(&recipe).unwrap();
+    assert!(!painted.outfit.plain && !painted.outfit.barefoot);
+    assert!(painted.regions().contains(&Region::Top));
+    assert!(painted.regions().contains(&Region::Hair));
 }
 
 #[test]

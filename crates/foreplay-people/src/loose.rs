@@ -104,8 +104,9 @@ impl LooseGarment {
     }
 
     fn cut(person: &Person, piece: Piece) -> Option<Self> {
-        let rest: Vec<Vec3> = person.rest_skin().iter().map(|p| Vec3::from(*p)).collect();
-        let regions = person.regions();
+        let raw_rest = person.rest_skin();
+        let rest: Vec<Vec3> = raw_rest.iter().map(|p| Vec3::from(*p)).collect();
+        let regions = person.outfit.garment_regions(&raw_rest);
         let height = rest.iter().map(|p| p.y).fold(0.0, f32::max);
         // The painted waistline.
         let mut waist: Vec<f32> = (0..rest.len())
