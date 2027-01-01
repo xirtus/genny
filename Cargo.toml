@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/genny-v5",
     "crates/foreplay-anatomy",
     "crates/foreplay-drape",
     "crates/foreplay-motion",
@@ -9,8 +10,8 @@ members = [
     "crates/foreplay-skin",
     "crates/genny-pelvis",
     "crates/genny-tissue",
-    "crates/genny-v5",
 ]
+default-members = ["crates/genny-v5"]
 
 [workspace.package]
 edition = "2024"
