@@ -1022,6 +1022,30 @@ const fn is_arm_bone(id: usize) -> bool {
         || id == HumanBone::HandR as usize
 }
 
+/// Find points that belong to the forearm or hand even when an A-pose
+/// puts them beside the pelvis or thigh. The distance margin keeps the
+/// correction away from the shoulder and trunk blend.
+fn distal_arm(p: Vec3, skel: &HumanSkeleton) -> Option<[usize; 2]> {
+    let ids = if p.x >= 0.0 {
+        [HumanBone::ForearmL as usize, HumanBone::HandL as usize]
+    } else {
+        [HumanBone::ForearmR as usize, HumanBone::HandR as usize]
+    };
+    let fore = skel.bones[ids[0]];
+    let hand = skel.bones[ids[1]];
+    let axis = fore.tail - fore.head;
+    let along = (p - fore.head).dot(axis) / axis.length_squared().max(1.0e-6);
+    let arm_distance = seg_dist(p, fore.head, fore.tail).min(seg_dist(p, hand.head, hand.tail));
+    let other = skel
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !is_arm_bone(*i))
+        .map(|(_, bone)| seg_dist(p, bone.head, bone.tail))
+        .fold(f32::INFINITY, f32::min);
+    (along > 0.28 && arm_distance + 0.035 < other).then_some(ids)
+}
+
 fn compute_cage_weights(
     pts: &[Vec3],
     neighbors: &[Vec<u32>],
@@ -1031,6 +1055,7 @@ fn compute_cage_weights(
     let nv = pts.len();
     let mut full: Vec<[f32; BONE_COUNT]> = vec![[0.0f32; BONE_COUNT]; nv];
     let hip_y = skel.bones[HumanBone::ThighL as usize].head.y;
+    let distal: Vec<_> = pts.iter().map(|&p| distal_arm(p, skel)).collect();
 
     for (vi, &p) in pts.iter().enumerate() {
         let strip_arm = p.y < crotch_y + 0.16 && p.x.abs() < 0.22;
@@ -1038,9 +1063,12 @@ fn compute_cage_weights(
         let mut least = f32::MAX;
         let mut nearest = 0usize;
         for (i, b) in skel.bones.iter().enumerate() {
+            if distal[vi].is_some_and(|ids| !ids.contains(&i)) {
+                continue;
+            }
             // Strip A-pose arm/hand bone proximity leakage from torso/pelvis/thigh vertices
             // so arm swings during Idle/Walk/Run never tug groin/hip vertices.
-            if strip_arm && is_arm_bone(i) {
+            if strip_arm && distal[vi].is_none() && is_arm_bone(i) {
                 continue;
             }
             let bs = HumanBone::side(i as u8);
@@ -1094,7 +1122,11 @@ fn compute_cage_weights(
                 // Below the crotch, inner thigh belongs clearly to its thigh bone.
                 if p.y < crotch_y - 0.018 {
                     let leg_boost = smoothstep(crotch_y - 0.012, crotch_y - 0.060, p.y);
-                    w = w.max(leg_boost * side_t * 2.5);
+                    // Fade the crease correction through the knee. A permanent
+                    // thigh floor would pull the skinned calf and foot with it.
+                    let knee_y = skel.bones[i].tail.y;
+                    let thigh_zone = smoothstep(knee_y - 0.04, knee_y + 0.12, p.y);
+                    w = w.max(leg_boost * thigh_zone * side_t * 2.5);
                 }
             } else if i == HumanBone::Pelvis as usize {
                 if p.y < crotch_y - 0.045 {
@@ -1197,6 +1229,13 @@ fn compute_cage_weights(
                 row[HumanBone::Pelvis as usize] += lock;
                 row[HumanBone::ThighL as usize] *= 1.0 - lock;
                 row[HumanBone::ThighR as usize] *= 1.0 - lock;
+            }
+            if let Some(ids) = distal[vi] {
+                for (bone, weight) in row.iter_mut().enumerate() {
+                    if !ids.contains(&bone) {
+                        *weight = 0.0;
+                    }
+                }
             }
             let sum: f32 = row.iter().sum();
             if sum > 1e-6 {
